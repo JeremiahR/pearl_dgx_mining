@@ -104,23 +104,34 @@ Measured via [`scripts/bench_concurrent_saturation.py`](scripts/bench_concurrent
 
 ---
 
-### 3. Realistic Daily Yield & Economics (4× DGX Sparks, 500M Tokens/Day)
+### 3. PoUW Economics: Why Inference Beats Standalone Useless Mining
 
-![4x DGX Spark Daily Yield and Net Economics at 500M Tokens/Day](assets/daily-yield-economics-4x-spark.svg)
+![PoUW Economics: Marginal Cost per PRL, Workload Scaling and 4x DGX Spark Hybrid Strategy](assets/daily-yield-economics-4x-spark.svg)
 
-Modeling a realistic developer / lab cluster running **~25% active inference utilization (`500M tokens/day` ≈ `475M` prefill + `25M` decode over ~6h/day)** and **75% idle (`18h/day`)** at live market parameters (**`PRL = $1.35`**, network **`104 E-MAC/s`**, **`0.008905 PRL/day per T-MAC/s`**, local electricity **`$0.145/kWh`**, quiet idle floor **`50.3 W`**):
+At first glance, running `100%` idle mining for 18 unused hours/day produces more raw monthly dollars (`+$53.2/mo`) than `500M tokens/day` of inference mining (`+$3.31/mo`). **Comparing marginal cost per PRL and hardware amortization explains why inference PoUW still wins structurally** (at **`PRL = $1.35`**, **`104 E-MAC/s`**, **`0.008905 PRL/day per T-MAC/s`**, **`$0.145/kWh`**):
 
-- **Inference PoUW alone (`500M tokens/day`)**: `475M × 3.723 GFLOPs/tok + 25M decode ≈ 1,775,000 TFLOPs/day` = **`20.54 TFLOP/s` (`10.27 T-MAC/s`) 24h average** → **`0.091 PRL/day` (`$3.70/mo`)** at **`+$0.39/mo`** incremental electricity (**89% net margin!**).
-- **Combined with configurable Idle Power-Cap (`18h/day` idle, `< 2 ms` preemption)**:
+1. **You would never buy DGX Sparks for standalone useless mining:** Dedicated `24/7` useless mining (`267.9 T-MAC/s` at `339.3 W` wall power) grosses `$96.62/mo`, pays `$35.42/mo` in power (**`$0.49/PRL`**), and faces **`$438/mo` (`$14.61/day`) in hardware depreciation** (`~$16K / 3yr`) — a **`-$377/mo` (`-$12.57/day`) net loss**.
+2. **Inference PoUW is `3.5×–5.4×` cheaper per coin (`$0.09–$0.14/PRL`) with zero extra capex:** Because your AI GPUs and baseline power are already paid for, `v0.2.0` inference mining earns **`89%–93%` net margin** and **survives `9.6×–15×` higher network difficulty (or `PRL` down to `$0.09–$0.14`)**, whereas useless mining goes unprofitable around `PRL = $0.42–$0.49` (`~3×` difficulty).
+3. **Why `500M tok/day` on `DeepSeek-V4.1-Flash` (`+$3.31/mo`) is the floor, not the ceiling:** That scenario is only **25% cluster utilization** on a **sparse MXFP4 MoE + CED** model exposing just `23%` FP8 FLOPs:
 
-| Operating Profile (4× DGX Spark) | Idle Cluster Power (`ΔW` vs `50.3W`) | 24h Avg Hashrate (Infer + Idle) | Daily PRL | Monthly Gross (`$1.35/PRL`) | Incremental Elec (`$0.145/kWh`) | **Net Monthly Profit** |
+| Inference-Only Workload (Zero Useless Mining, 4× DGX Spark) | Avg Hashrate | Monthly Gross | Δ Power Cost | **Net Monthly** | **Power Cost / PRL** | Margin |
+|---|---:|---:|---:|---:|---:|---:|
+| **`500M tok/day` DeepSeek-V4.1-Flash** (25% active, **measured**) | `10.3 T-MAC/s` | `$3.70/mo` | `-$0.39/mo` | **`+$3.31/mo`** | **`$0.14/PRL`** | **89.4%** |
+| **`100%` Saturated Prefill DeepSeek-V4.1-Flash** (`38.8 TF/s`, **measured**) | `19.4 T-MAC/s` | `$7.00/mo` | `-$1.85/mo` | **`+$5.16/mo`** | **`$0.36/PRL`** | **73.6%** |
+| **`80%` Active DeepSeek-V4.1-Flash + Future FP4/Shared PoUW** (`~85%` FLOPs, proj.) | `56.0 T-MAC/s` | `$20.20/mo` | `-$2.09/mo` | **`+$18.11/mo`** | **`$0.14/PRL`** | **89.7%** |
+| **`80%` Active Dense FP8 70B LLM** (same `v0.2` kernels, proj.) | `106.0 T-MAC/s` | `$38.23/mo` | `-$2.51/mo` | **`+$35.72/mo`** | **`$0.09/PRL`** | **93.4%** |
+| *Reference: Dedicated `24/7` Standalone Useless Rig (`339.3 W` wall + `$438/mo` HW)* | *`267.9 T-MAC/s`* | *`$96.62/mo`* | *`-$35.42/mo`* | ***`-$377/mo`*** *(incl. HW)* | *`$0.49/PRL`* | *negative ROI* |
+
+4. **Practical Hybrid Strategy (`25%` Active / `75%` Idle):** It's not either/or — leave **Inference PoUW always ON** (`$0.14/PRL`, zero idle heat/noise), then optionally dial the live idle slider (`0% / 20% / 50% / 100%`) to monetize the **18 idle hours/day** whenever `PRL > $0.42`:
+
+| 4× Spark Hybrid Profile (`500M tok/day` + 18h Idle Cap) | Idle Power (`ΔW` vs `50.3W`) | 24h Avg Hashrate (Infer + Idle) | Daily PRL | Monthly Gross | Δ Elec (`$0.145/kWh`) | **Net Monthly** |
 |---|---:|---:|---:|---:|---:|---:|
 | **`0%` Idle (Inference PoUW Only)** | `50.3 W` (`+0 W` idle, `+15 W` × 6h) | `10.3 + 0.0` = **`10.3 T-MAC/s`** | `0.091 PRL` | `$3.70/mo` | `-$0.39/mo` | **`+$3.31/mo`** (`89%`) |
 | **`20%` Idle (Quiet · `54°C`)** | `96.6 W` (`+46.3 W` × 18h) | `10.3 + 34.2` = **`44.5 T-MAC/s`** | `0.396 PRL` | `$16.0/mo` | `-$4.0/mo` | **`+$12.0/mo`** (`75%`) |
 | **`50%` Idle (Balanced · `62°C`)** | `263.4 W` (`+213.1 W` × 18h) | `10.3 + 142.6` = **`152.8 T-MAC/s`** | `1.361 PRL` | `$55.1/mo` | `-$17.1/mo` | **`+$38.0/mo`** (`69%`) |
 | **`100%` Idle (Max · `69°C`)** | `339.3 W` (`+289.0 W` × 18h) | `10.3 + 200.9` = **`211.2 T-MAC/s`** | `1.881 PRL` | `$76.2/mo` | `-$23.0/mo` | **`+$53.2/mo`** (`70%`) |
 
-> *Notes:* Idle rows use measured live Peryn V3 INT7 mainnet power-cap sweep numbers (`45.6 / 190.1 / 267.9 T-MAC/s`). Once Pearl V4 FP8 launches on mainnet (`~295 T-MAC/s` / `590 TF/s` cluster at 100% idle), idle yield rises an additional **`~10%`**. Values scale linearly with `PRL` price, network difficulty, and token volume (e.g., `2B tokens/day` on a dense FP8 model yields `~4×–8×` higher inference-only PoUW).
+> *Notes:* Idle rows use measured live Peryn V3 INT7 mainnet power-cap sweep numbers (`45.6 / 190.1 / 267.9 T-MAC/s`). Once Pearl V4 FP8 launches on mainnet (`~295 T-MAC/s` / `590 TF/s` cluster at 100% idle), idle yield rises an additional **`~10%`**.
 
 ---
 
