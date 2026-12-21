@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MIA_REPO="${MIA_REPO:-$HOME/code/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks}"
-CONF="${ROOT}/scripts/pearl.conf"
+CONF="${PEARL_CONF:-${ROOT}/scripts/pearl.conf}"
 [[ -f "${CONF}" ]] && source "${CONF}"
 
 PEARL_ENABLE="${PEARL_ENABLE:-1}"
@@ -51,7 +51,7 @@ if [[ ! -x "${BIN}" ]]; then
   "${ROOT}/scripts/build-ds41f-pearl.sh"
 fi
 
-if [[ "${PEARL_ENABLE}" == "1" ]]; then
+if [[ "${PEARL_ENABLE}" == "1" && "${PEARL_SKIP_SETUP:-0}" != "1" ]]; then
   bash "${ROOT}/scripts/setup-pearl-node.sh" "${PEARL_NETWORK}"
 fi
 

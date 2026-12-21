@@ -1,0 +1,207 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 710" width="1200" height="710" role="img" aria-label="2x2 Factorial Economic Crossover: Duplex vs Standalone Idle V4 FP8 PoUW across 36 Equal Windows">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0a0f1a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="dupGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="idleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="winGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="loseGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#dc2626"/>
+      <stop offset="100%" stop-color="#f87171"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="710" rx="18" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1198" height="708" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="46" class="sans" font-size="22.5" font-weight="700" fill="#f8fafc">2×2 Factorial Crossover: Can Useful Mining Price Out Standalone Idle?</text>
+  <text x="40" y="71" class="sans" font-size="13.5" fill="#94a3b8">36 Fixed 45.0s Windows (N=3/cell) · Same Pearl V4 FP8 Protocol (cert_version=4) · 2 Hz 4-Spark NVML Energy Integration · $0.145/kWh</text>
+
+  <!-- KPI Strip -->
+  <g transform="translate(40, 88)">
+    <rect x="0" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#065f46"/>
+    <text x="18" y="24" class="sans" font-size="11.5" font-weight="600" fill="#34d399">LOW-UTIL MIXED (26% ACT)</text>
+    <text x="18" y="54" class="mono" font-size="22" font-weight="700" fill="#34d399">DUPLEX WINS</text>
+    <text x="166" y="53" class="mono" font-size="11.5" fill="#cbd5e1">0.45 vs 0.58 J/TF</text>
+
+    <rect x="285" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#f59e0b"/>
+    <text x="303" y="24" class="sans" font-size="11.5" font-weight="600" fill="#fde68a">HIGH-UTIL PREFILL (67% ACT)</text>
+    <text x="303" y="54" class="mono" font-size="22" font-weight="700" fill="#fde68a">DEAD HEAT</text>
+    <text x="434" y="53" class="mono" font-size="11.5" fill="#cbd5e1">0.529 vs 0.528</text>
+
+    <rect x="570" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#7f1d1d"/>
+    <text x="588" y="24" class="sans" font-size="11.5" font-weight="600" fill="#fca5a5">HIGH-UTIL MIXED (c=4 DEC)</text>
+    <text x="588" y="54" class="mono" font-size="22" font-weight="700" fill="#f87171">IDLE WINS</text>
+    <text x="720" y="53" class="mono" font-size="11.5" fill="#cbd5e1">0.52 vs 0.98 J/TF</text>
+
+    <rect x="855" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#581c87"/>
+    <text x="873" y="24" class="sans" font-size="11.5" font-weight="600" fill="#c084fc">BOTH &gt; IDLE THRESHOLD</text>
+    <text x="873" y="54" class="mono" font-size="21" font-weight="700" fill="#f3e8ff">&lt;1.8 ms/TF</text>
+    <text x="1008" y="53" class="mono" font-size="11.5" fill="#c084fc">(&gt;550 TF/s)</text>
+  </g>
+
+  <!-- Left Panel: Marginal Energy Cost per FP8 TFLOP (J/TF) across 3 Regimes -->
+  <rect x="40" y="178" width="560" height="330" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="64" y="208" class="sans" font-size="15.5" font-weight="700" fill="#f8fafc">1. Marginal Electricity Cost per FP8 TFLOP (J/TF · Lower Survives Longer)</text>
+  <text x="64" y="227" class="sans" font-size="11.5" fill="#94a3b8">ΔEnergy vs Pure Inference divided by ΔFP8 TFLOPs (mean of N=3 runs per cell)</text>
+
+  <!-- Legend -->
+  <g transform="translate(64, 242)">
+    <rect x="0" y="0" width="12" height="10" rx="2" fill="url(#winGrad)"/>
+    <text x="17" y="9" class="sans" font-size="11" fill="#cbd5e1">Duplex (Beats Idle)</text>
+    <rect x="135" y="0" width="12" height="10" rx="2" fill="url(#dupGrad)"/>
+    <text x="152" y="9" class="sans" font-size="11" fill="#cbd5e1">Duplex (Tie / Loses)</text>
+    <rect x="275" y="0" width="12" height="10" rx="2" fill="url(#idleGrad)"/>
+    <text x="292" y="9" class="sans" font-size="11" fill="#cbd5e1">Standalone Idle V4 FP8</text>
+  </g>
+
+  <!-- Gridlines: 0.0 to 1.0 J/TF -> 340px (340 px per J/TF) at x=210 -->
+  <g stroke="#1e293b" stroke-dasharray="3,4">
+    <line x1="210" y1="266" x2="210" y2="466"/>
+    <line x1="295" y1="266" x2="295" y2="466"/>
+    <line x1="380" y1="266" x2="380" y2="466"/>
+    <line x1="465" y1="266" x2="465" y2="466"/>
+    <line x1="550" y1="266" x2="550" y2="466"/>
+  </g>
+  <g class="mono" font-size="10.5" fill="#64748b" text-anchor="middle">
+    <text x="210" y="484">0.00</text>
+    <text x="295" y="484">0.25</text>
+    <text x="380" y="484">0.50</text>
+    <text x="465" y="484">0.75</text>
+    <text x="550" y="484">1.00 J/TF</text>
+  </g>
+
+  <!-- Regime 1: Low-Util Mixed (26% active) -->
+  <g transform="translate(0, 276)">
+    <text x="200" y="13" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">Low-Util Mixed</text>
+    <text x="200" y="28" class="mono" font-size="10" fill="#94a3b8" text-anchor="end">26% act · c=1</text>
+
+    <rect x="210" y="0" width="152" height="14" rx="3" fill="url(#winGrad)"/>
+    <text x="370" y="11" class="mono" font-size="11" font-weight="700" fill="#34d399">0.447 J/TF ($0.349/PRL) ✓</text>
+
+    <rect x="210" y="18" width="198" height="14" rx="3" fill="url(#idleGrad)"/>
+    <text x="416" y="29" class="mono" font-size="11" fill="#38bdf8">0.582 J/TF ($0.455/PRL)</text>
+  </g>
+
+  <!-- Regime 2: High-Util Prefill (67% active) -->
+  <g transform="translate(0, 344)">
+    <text x="200" y="13" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">High-Util Prefill</text>
+    <text x="200" y="28" class="mono" font-size="10" fill="#94a3b8" text-anchor="end">67% act · c=4</text>
+
+    <rect x="210" y="0" width="180" height="14" rx="3" fill="url(#dupGrad)"/>
+    <text x="398" y="11" class="mono" font-size="11" font-weight="700" fill="#e9d5ff">0.529 J/TF ($0.414/PRL)</text>
+
+    <rect x="210" y="18" width="179.5" height="14" rx="3" fill="url(#idleGrad)"/>
+    <text x="398" y="29" class="mono" font-size="11" fill="#38bdf8">0.528 J/TF ($0.413/PRL)</text>
+  </g>
+
+  <!-- Regime 3: High-Util Mixed (81% active, c=4 decode) -->
+  <g transform="translate(0, 412)">
+    <text x="200" y="13" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">High-Util Mixed</text>
+    <text x="200" y="28" class="mono" font-size="10" fill="#94a3b8" text-anchor="end">81% act · c=4 dec</text>
+
+    <rect x="210" y="0" width="334" height="14" rx="3" fill="url(#loseGrad)"/>
+    <text x="536" y="11" class="mono" font-size="10.5" font-weight="700" fill="#ffffff" text-anchor="end">0.982 J/TF ($0.768/PRL)</text>
+
+    <rect x="210" y="18" width="177" height="14" rx="3" fill="url(#idleGrad)"/>
+    <text x="395" y="29" class="mono" font-size="11" font-weight="700" fill="#38bdf8">0.520 J/TF ($0.407/PRL) ✓</text>
+  </g>
+
+  <!-- Right Panel: Exact Rational Operator Switch-Off Frontier (as PRL Declines) -->
+  <rect x="620" y="178" width="540" height="330" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="644" y="208" class="sans" font-size="15.5" font-weight="700" fill="#f8fafc">2. Rational Switch-Off Order as PRL Revenue Declines</text>
+  <text x="644" y="227" class="sans" font-size="11.5" fill="#94a3b8">Convex-hull optimal mode maximizing R·TF − $0.145/kWh·E (high PRL → $0)</text>
+
+  <!-- Timeline Axis: $1.00 down to $0.00 -> 470px (from x=655 to x=1125; left=$1.00, right=$0.00!) -->
+  <g class="mono" font-size="10.5" fill="#64748b" text-anchor="middle">
+    <text x="655" y="254">$1.00</text>
+    <text x="772" y="254">$0.75</text>
+    <text x="890" y="254">$0.50</text>
+    <text x="1007" y="254">$0.25</text>
+    <text x="1125" y="254">$0.00/PRL</text>
+  </g>
+  <text x="890" y="269" class="sans" font-size="10.5" fill="#94a3b8" text-anchor="middle">← Higher PRL Revenue ························ Declining PRL Revenue →</text>
+
+  <!-- Regime A Strip: Low-Util Mixed -->
+  <!-- x(p) = 655 + (1.0 - p) * 470 -->
+  <!-- $1.00..$0.455 -> x=655..911 (256px) | $0.455..$0.349 -> x=911..961 (50px) | $0.349..$0 -> x=961..1125 (164px) -->
+  <g transform="translate(0, 286)">
+    <text x="655" y="10" class="sans" font-size="12" font-weight="700" fill="#34d399">Low-Util Mixed (c=1): Standalone Idle shuts off FIRST ($0.455), Duplex survives!</text>
+    <rect x="655" y="18" width="256" height="28" rx="4" fill="url(#idleGrad)"/>
+    <text x="783" y="36" class="mono" font-size="11" font-weight="700" fill="#082f49" text-anchor="middle">STANDALONE IDLE (15.4K TF)</text>
+
+    <rect x="912" y="18" width="49" height="28" rx="3" fill="url(#winGrad)"/>
+    <text x="936" y="36" class="mono" font-size="10" font-weight="700" fill="#052e16" text-anchor="middle">DUP</text>
+
+    <rect x="962" y="18" width="163" height="28" rx="4" fill="#1e293b" stroke="#334155"/>
+    <text x="1043" y="36" class="mono" font-size="11" fill="#94a3b8" text-anchor="middle">PURE INFERENCE</text>
+
+    <text x="912" y="59" class="mono" font-size="10" fill="#38bdf8" text-anchor="middle">$0.455</text>
+    <text x="962" y="59" class="mono" font-size="10" fill="#34d399" text-anchor="middle">$0.349</text>
+  </g>
+
+  <!-- Regime B Strip: High-Util Prefill -->
+  <!-- $1.00..$0.413 -> x=655..931 (276px) | $0.413..$0 -> x=931..1125 (194px) -->
+  <g transform="translate(0, 360)">
+    <text x="655" y="10" class="sans" font-size="12" font-weight="700" fill="#fde68a">High-Util Prefill (c=4): Tie at $0.413 vs $0.414 (512-row chunks dilute duplex)</text>
+    <rect x="655" y="18" width="276" height="28" rx="4" fill="url(#idleGrad)"/>
+    <text x="793" y="36" class="mono" font-size="11" font-weight="700" fill="#082f49" text-anchor="middle">STANDALONE IDLE (8.29K TF)</text>
+
+    <rect x="932" y="18" width="193" height="28" rx="4" fill="#1e293b" stroke="#334155"/>
+    <text x="1028" y="36" class="mono" font-size="11" fill="#94a3b8" text-anchor="middle">PURE INFERENCE</text>
+
+    <text x="932" y="59" class="mono" font-size="10" fill="#fde68a" text-anchor="middle">$0.413 (tie: dup=$0.414)</text>
+  </g>
+
+  <!-- Regime C Strip: High-Util Mixed -->
+  <!-- $1.00..$0.407 -> x=655..934 (279px) | $0.407..$0 -> x=934..1125 (191px) -->
+  <g transform="translate(0, 434)">
+    <text x="655" y="10" class="sans" font-size="12" font-weight="700" fill="#fca5a5">High-Util Mixed (c=4 decode): Duplex shuts off FIRST ($0.768), Idle survives!</text>
+    <rect x="655" y="18" width="279" height="28" rx="4" fill="url(#idleGrad)"/>
+    <text x="794" y="36" class="mono" font-size="11" font-weight="700" fill="#082f49" text-anchor="middle">STANDALONE IDLE (4.38K TF)</text>
+
+    <rect x="935" y="18" width="190" height="28" rx="4" fill="#1e293b" stroke="#334155"/>
+    <text x="1030" y="36" class="mono" font-size="11" fill="#94a3b8" text-anchor="middle">PURE INFERENCE</text>
+
+    <line x1="764" y1="16" x2="764" y2="48" stroke="#f87171" stroke-width="2" stroke-dasharray="3,2"/>
+    <text x="764" y="59" class="mono" font-size="10" fill="#f87171" text-anchor="middle">dup off $0.768</text>
+    <text x="935" y="59" class="mono" font-size="10" fill="#38bdf8" text-anchor="middle">idle off $0.407</text>
+  </g>
+
+  <!-- Bottom Panel: The Two Governing Empirical Laws + Exact v0.3 Engineering Targets -->
+  <rect x="40" y="524" width="1120" height="148" rx="14" fill="#0d1526" stroke="#1e3a5f"/>
+  <text x="64" y="553" class="sans" font-size="15" font-weight="700" fill="#38bdf8">The Two Empirical Laws Determining Whether Useful Mining Prices Out Useless Mining</text>
+
+  <g transform="translate(64, 568)">
+    <rect x="0" y="0" width="524" height="86" rx="10" fill="#111827" stroke="#065f46"/>
+    <text x="16" y="22" class="sans" font-size="12.5" font-weight="700" fill="#34d399">Law 1 · Energy Survival (Who shuts off LAST as PRL → 0?)</text>
+    <text x="16" y="42" class="mono" font-size="12" fill="#f8fafc">J/TF_duplex  &lt;  J/TF_idle  (≈ 0.53 J/TF on 4× GB10)</text>
+    <text x="16" y="61" class="sans" font-size="11.5" fill="#cbd5e1">✓ Already beaten in c=1 low-util mixed (0.447 &lt; 0.582 J/TF).</text>
+    <text x="16" y="77" class="sans" font-size="11.5" fill="#94a3b8">✗ Missed in c=4 batched decode (0.982 J/TF) due to +31% decode dilation.</text>
+
+    <rect x="548" y="0" width="524" height="86" rx="10" fill="#111827" stroke="#581c87"/>
+    <text x="564" y="22" class="sans" font-size="12.5" font-weight="700" fill="#c084fc">Law 2 · Opportunity Cost (Does BOTH beat IDLE_ONLY at high PRL?)</text>
+    <text x="564" y="42" class="mono" font-size="12" fill="#f8fafc">TF_duplex / Δt_busy  &gt;  R_idle  (≈ 550 TF/s ⇒ &lt; 1.8 ms/TF)</text>
+    <text x="564" y="61" class="sans" font-size="11.5" fill="#cbd5e1">If duplex adds &gt;1.8 ms/TF, it crowds out more idle TF than it mines!</text>
+    <text x="564" y="77" class="sans" font-size="11.5" fill="#94a3b8">v0.3 fix: skip c=4 batched decode, skip 512-row chunks, add Shared FP8/FP4.</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="40" y="694" class="mono" font-size="10.5" fill="#64748b">Source: benchmarks/e2e_economic_crossover_v02.json (36 trials, all cert_version=4) · PRL yield = 5.153e-8 PRL/TF · Power = $0.145/kWh</text>
+</svg>

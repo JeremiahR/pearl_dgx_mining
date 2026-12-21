@@ -2,7 +2,8 @@
 
 **Blackwell GB10 (`sm_121a`) Pearl V3/V4 Proof-of-Useful-Work (PoUW) mining fused directly into [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) TP=4 inference on 4× NVIDIA DGX Sparks — covering 100% of dense FP8 attention during prefill plus CUDA-graph-native decode-time PoUW.**
 
-[![Version](https://img.shields.io/badge/Release-v0.2.0-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.2.0)
+[![Version](https://img.shields.io/badge/Release-v0.2.1-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.2.1)
+[![Changelog](https://img.shields.io/badge/Changelog-CHANGELOG.md-38bdf8?style=flat-square)](CHANGELOG.md)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash--1214-ffd21e?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 [![Hardware](https://img.shields.io/badge/GPU-4x%20NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76b900?style=flat-square&logo=nvidia&logoColor=white)](#benchmarks)
 [![CUDA](https://img.shields.io/badge/CUDA-13.x%20Blackwell%20MXFP8-059669?style=flat-square)](#5-per-kernel-gb10-sm_121a-optimizations)
@@ -104,7 +105,52 @@ Measured via [`scripts/bench_concurrent_saturation.py`](scripts/bench_concurrent
 
 ---
 
-### 3. PoUW Economics: Why Inference Beats Standalone Useless Mining
+### 3. 2×2 Factorial Economic Crossover: Can Useful Mining Price Out Standalone Idle? (`v0.2.1`)
+
+![2x2 Factorial Economic Crossover: Duplex vs Standalone Idle V4 FP8 PoUW](assets/economic-crossover-2x2.svg)
+
+A sharper systems question arises once AI inference already subsidizes the GPUs: **why run duplex mining *inside* inference instead of serving requests at max speed (`Pure`) and running standalone V4 FP8 mining in the leftover idle gaps (`Standalone Idle Only`)?** Specifically, **as PRL revenue declines toward electricity cost, which mode does an economically rational operator switch off first?**
+
+To answer this empirically, [`scripts/bench_economic_crossover.py`](scripts/bench_economic_crossover.py) replayed identical cold-prefill workloads across **36 fixed `45.0 s` time windows (`N=3` runs/cell)** with **both duplex and standalone idle running Pearl V4 FP8 (`cert_version=4`)**, measuring 2 Hz hardware-integrated GPU energy (`Wh`/`kJ`) and exact 4-Spark FP8 TFLOPs across all 4 modes ([`benchmarks/e2e_economic_crossover_v02.json`](benchmarks/e2e_economic_crossover_v02.json)):
+
+| Workload Regime (`N=3`, `45.0 s` window) | Mode | Busy Time | Energy (`Wh` ± std) | Avg Power | Total FP8 Mined (`dup` / `idle`) | **Marginal `J / TF`** | **Breakeven PRL (`$0.145/kWh`)** | **Switch-Off Order (PRL `∞ → $0`)** |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **Low-Util Mixed** (`~26%` active, `c=1`, `60K→640`) | `pure_inference` | `11.9 s` | `1.015 ± 0.008` | `81.2 W` | `0.0 TF` | — | — | Baseline |
+| | **`duplex_only`** | `14.0 s` | `1.043 ± 0.010` | `83.4 W` | **`225.1 TF`** (`225` / `0`) | **`0.447 J/TF`** ✓ | **`$0.349/PRL`** ✓ | **#2 (Survives longest!)** |
+| | `standalone_idle_only` | `11.6 s` | `3.504 ± 0.189` | `280.3 W` | `15,387 TF` (`0` / `15,387`) | `0.582 J/TF` | `$0.455/PRL` | **#1 (Shuts off FIRST)** |
+| | `both_duplex_and_idle` | `15.1 s` | `2.365 ± 0.260` | `189.2 W` | `7,338 TF` (`225` / `7,113`) | `0.662 J/TF` | `$0.518/PRL` | Dominated (`v0.3` swap/prep fix) |
+| **High-Util Prefill** (`~67%` active, `c=4`, `347K→128`) | `pure_inference` | `30.1 s` | `2.244 ± 0.004` | `179.5 W` | `0.0 TF` | — | — | Baseline |
+| | `duplex_only` | `41.3 s` | `2.434 ± 0.017` | `194.7 W` | `1,294.2 TF` (`1,294` / `0`) | **`0.529 J/TF`** | **`$0.414/PRL`** | **Exact tie** (`512`-row chunk dilation) |
+| | **`standalone_idle_only`** | `29.9 s` | `3.460 ± 0.009` | `276.8 W` | **`8,290.3 TF`** (`0` / `8,290`) | **`0.528 J/TF`** | **`$0.413/PRL`** | **Exact tie** (`3.8×` more TF at high PRL) |
+| | `both_duplex_and_idle` | `41.2 s` | `2.562 ± 0.017` | `205.0 W` | `2,161.4 TF` (`1,294` / `868`) | `0.530 J/TF` | `$0.415/PRL` | Crowded out by `+11.2 s` busy time |
+| **High-Util Mixed** (`~81%` active, `c=4` dec, `96K→2048`) | `pure_inference` | `36.6 s` | `1.790 ± 0.010` | `143.2 W` | `0.0 TF` | — | — | Baseline |
+| | `duplex_only` | `47.9 s` | `1.888 ± 0.097` | `139.0 W` | `361.2 TF` (`361` / `0`) | `0.982 J/TF` | `$0.768/PRL` | **#1 (Shuts off FIRST)** |
+| | **`standalone_idle_only`** | `36.5 s` | `2.423 ± 0.070` | `193.9 W` | **`4,383.4 TF`** (`0` / `4,383`) | **`0.520 J/TF`** ✓ | **`$0.407/PRL`** ✓ | **#2 (Survives longest!)** |
+| | `both_duplex_and_idle` | `48.0 s` | `1.927 ± 0.115` | `141.6 W` | `629.6 TF` (`361` / `268`) | `0.783 J/TF` | `$0.612/PRL` | Crowded out by `+11.3 s` decode |
+
+#### Key Findings & The Two Governing Empirical Laws
+
+1. **Yes — Useful Mining *Can* Price Out Standalone Idle (`low_util_mixed`, `c=1`):** When prefills run in full `12,288`-row chunks, **`duplex_only` achieves `0.447 J/TF` (`$0.349/PRL`) vs `0.582 J/TF` (`$0.455/PRL`) for standalone idle — 23% lower energy cost per TFLOP.** A rational operator switches off **standalone idle FIRST** at `$0.455/PRL` and keeps duplex running down to `$0.349/PRL`.
+2. **But Latency Overhead Can Flip the Result Under Concurrency (`c=4`):** Two concrete `v0.2` bottlenecks showed up clearly:
+   - In **`high_util_mixed` (`c=4` batched decode)**, `R=16` hits `(R % 4) == 0` on every batched decode step, stretching busy time by `+11.3 s` (`+31%`) for `361 TF` (`0.982 J/TF`). A rational operator switches off batched duplex decode **first** and runs standalone idle (`0.520 J/TF`).
+   - In **`high_util_prefill` (`c=4`)**, interleaved `512`-row prefill chunks dilated busy time from `30.1 s → 41.3 s`, producing an exact energy tie (`0.529` vs `0.528 J/TF`) while crowding out `~6,100 TF` of standalone idle work.
+   - In **`both_duplex_and_idle`**, `PEARL_INFER_MINE=1` pushed RAM `2.3 GiB` into swap and contended with `prepare_infer_layers_bg()` on `testnet2` block rotations, halving idle throughput (`189 W` vs `280 W`) — a direct **`v0.3` engineering fix**.
+3. **Two Empirical Inequalities for PoUW Dominance:**
+   - **Energy Survival (who shuts off last as PRL → 0):** $\text{J/TF}_{\text{duplex}} < \text{J/TF}_{\text{idle}} \approx 0.53\text{ J/TF}$.
+   - **Opportunity Cost (when `Both` beats `Standalone Idle Only` at high PRL):** $\text{TF}_{\text{duplex}} / \Delta t_{\text{busy}} > R_{\text{idle}} \approx 550\text{ TF/s}$ (i.e., **`< 1.8 ms` latency overhead per TFLOP mined**).
+
+#### Recommended Idle Power-Cap & Thermal Profiles (4× DGX Spark)
+
+| Profile | `pearl_idle_pct` | Cluster Power | Peak GPU Temp | Idle Hashrate (V3 / V4) | Recommendation |
+|---|---:|---:|---:|---:|---|
+| **`off`** | `0%` | `45–50 W` | `~50°C` | `0` | Inference PoUW only; zero idle heat or fan noise |
+| **`low`** | `20%` | `~97 W` | `~54°C` | `46 T-MAC/s` / `~110 TF/s` | Whisper-quiet office/desk clusters; zero wear |
+| **`med` *(Recommended)*** | **`45–50%`** | **`~230–263 W`** | **`~62–66°C`** | **`190 T-MAC/s` / `~380 TF/s`** | **Best longevity/efficiency sweet spot (`~71%` of max hashrate, well below `82°C` throttle knee, offsets full cluster power bill)** |
+| **`high`** | `100%` | `~339 W` | `~69–82°C` | `268 T-MAC/s` / `~550 TF/s` | Max yield while `PRL > $0.45`; use active airflow (especially on warmer units) |
+
+---
+
+### 4. PoUW Economics: Why Inference Beats Standalone Useless Mining
 
 ![PoUW Economics: Marginal Cost per PRL, Workload Scaling and 4x DGX Spark Hybrid Strategy](assets/daily-yield-economics-4x-spark.svg)
 
