@@ -49,6 +49,8 @@ Measured end-to-end via isolated streaming OpenAI HTTP API (`/v1/chat/completion
 
 > **Quality Parity Note:** Pearl V4 FP8 PoUW leaves a `~4.4%` FP8+peel L2 residual on mined attention projections (`rel_L2 = 0.0435–0.0469`, comparable to standard FP8 vs BF16 quantization). Decode runs 100% stock CUDA graphs (`113–156 tok/s`), and **speculative draft acceptance** tracks Stock Mia across every tier (`4.47 vs 4.52`, `2.23 vs 2.32`, `3.22 vs 3.22`, `2.81 vs 2.58` drafts/step) — confirming that prefill KV-cache logit distributions match the un-mined draft head.
 
+![Sustained Decode Throughput and Speculative Draft Acceptance Parity](assets/decode-and-quality-parity.svg)
+
 ---
 
 ### 2. Per-Kernel GB10 (`sm_121a`) Optimizations
@@ -70,7 +72,9 @@ Committed raw CUDA event timings: [`benchmarks/gb10_kernel_profile.json`](benchm
 
 ---
 
-### 3. Idle Mining Throughput & Live Power-Cap Sweep
+### 3. Context-Scaling Economics, Idle Throughput & Live Power-Cap Sweep
+
+![Context Length Overhead Collapse and Idle Power Cap Curve](assets/scaling-and-power-impact.svg)
 
 Custom pure-CUDA SM121 `128×128×64`, 3-stage (48 KB SMEM), `2×2` warp (`64×64`/warp, 2 CTAs/SM, zero spills) single-sync GEMM with 2D L2 CTA swizzling (`GROUP_N=16`):
 

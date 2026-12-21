@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="Context Length Overhead Collapse and Idle Power Cap Efficiency Curve on 4x DGX Sparks">
+  <defs>
+    <linearGradient id="bgS" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0a0f1a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="areaPurple" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="areaGreen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0.02"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="540" rx="18" fill="url(#bgS)"/>
+  <rect x="1" y="1" width="1198" height="538" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="48" class="sans" font-size="23" font-weight="700" fill="#f8fafc">Scaling Deep Dive — Context-Length Economics &amp; Idle Power-Cap Curve</text>
+  <text x="40" y="73" class="sans" font-size="13.5" fill="#94a3b8">Why huge contexts make FP8 PoUW nearly free (+0.04% TTFT at 82K), plus live PI power-capped idle hashrate across 4× DGX Sparks</text>
+
+  <!-- LEFT PANEL: Context Scaling (Before-Opt vs After-Opt TTFT Overhead % + FP8 Yield) -->
+  <rect x="40" y="96" width="550" height="404" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="64" y="128" class="sans" font-size="16" font-weight="700" fill="#f8fafc">TTFT Overhead % Before vs After CUDA Optimizations</text>
+  <text x="64" y="148" class="sans" font-size="12" fill="#94a3b8">Tensor Core NoisyQuant + 12K chunks collapses TTFT cost to ~0% at 32K–82K</text>
+
+  <!-- Legend -->
+  <g transform="translate(64, 162)">
+    <line x1="0" y1="6" x2="22" y2="6" stroke="#ef4444" stroke-width="3" stroke-dasharray="5,3"/>
+    <text x="28" y="10" class="sans" font-size="11.5" fill="#fca5a5">Before Opts (atomicAdd peel)</text>
+    <line x1="212" y1="6" x2="234" y2="6" stroke="#34d399" stroke-width="3"/>
+    <text x="240" y="10" class="sans" font-size="11.5" fill="#34d399">v0.1.0 After Opts (vs Stock Mia)</text>
+  </g>
+
+  <!-- Axes: y from 440 (0%) to 200 (100%): 2.4 px/% -->
+  <g stroke="#1e293b" stroke-dasharray="3,4">
+    <line x1="94" y1="440" x2="564" y2="440" stroke-dasharray="none" stroke="#334155"/>
+    <line x1="94" y1="380" x2="564" y2="380"/>
+    <line x1="94" y1="320" x2="564" y2="320"/>
+    <line x1="94" y1="260" x2="564" y2="260"/>
+    <line x1="94" y1="200" x2="564" y2="200"/>
+  </g>
+  <g class="mono" font-size="10.5" fill="#64748b" text-anchor="end">
+    <text x="88" y="444">0%</text>
+    <text x="88" y="384">25%</text>
+    <text x="88" y="324">50%</text>
+    <text x="88" y="264">75%</text>
+    <text x="88" y="204">100%</text>
+  </g>
+
+  <!-- X positions: 512 (x=120), 2K (x=205), 8K (x=290), 18K (x=375), 33K (x=460), 82K (x=545) -->
+  <g class="mono" font-size="10.5" fill="#94a3b8" text-anchor="middle">
+    <text x="120" y="462">573</text>
+    <text x="205" y="462">2.2K</text>
+    <text x="290" y="462">8.2K</text>
+    <text x="375" y="462">17.7K</text>
+    <text x="460" y="462">32.8K</text>
+    <text x="545" y="462">82.2K</text>
+  </g>
+  <text x="330" y="484" class="sans" font-size="11" fill="#64748b" text-anchor="middle">Prompt Length (tokens)</text>
+
+  <!-- Before-Opt curve: 573 (+82% -> y=243), 2.2K (+33% -> y=361), 8.2K (+23% -> y=385); >8K was skipped! -->
+  <polyline fill="none" stroke="#ef4444" stroke-width="3" stroke-dasharray="6,4" points="120,243 205,361 290,385"/>
+  <circle cx="120" cy="243" r="5" fill="#ef4444"/>
+  <text x="120" y="232" class="mono" font-size="10.5" font-weight="700" fill="#fca5a5" text-anchor="middle">+82%</text>
+  <circle cx="205" cy="361" r="5" fill="#ef4444"/>
+  <text x="205" y="349" class="mono" font-size="10.5" font-weight="700" fill="#fca5a5" text-anchor="middle">+33%</text>
+  <circle cx="290" cy="385" r="5" fill="#ef4444"/>
+  <text x="290" y="373" class="mono" font-size="10.5" font-weight="700" fill="#fca5a5" text-anchor="middle">+23%</text>
+  <rect x="330" y="246" width="218" height="44" rx="8" fill="#2a1215" stroke="#7f1d1d"/>
+  <text x="439" y="264" class="sans" font-size="11" font-weight="600" fill="#fca5a5" text-anchor="middle">Before v0.1.0: &gt;8K chunks skipped</text>
+  <text x="439" y="280" class="mono" font-size="10.5" fill="#f87171" text-anchor="middle">(inf_max_m=8192 -&gt; 0 TF on 12K+)</text>
+
+  <!-- After-Opt curve: 17.7K (+2.3% -> y=434), 32.8K (+0.1% -> y=440), 82.2K (+0.04% -> y=440) -->
+  <path d="M 375,434 L 460,440 L 545,440 L 545,440 L 375,440 Z" fill="url(#areaGreen)"/>
+  <polyline fill="none" stroke="#34d399" stroke-width="3.5" points="375,434 460,440 545,440"/>
+  <circle cx="375" cy="434" r="5.5" fill="#34d399"/>
+  <text x="375" y="422" class="mono" font-size="10.5" font-weight="700" fill="#34d399" text-anchor="middle">+2.3%</text>
+  <text x="375" y="408" class="mono" font-size="9.5" fill="#c084fc" text-anchor="middle">6.7 TF</text>
+  <circle cx="460" cy="440" r="5.5" fill="#34d399"/>
+  <text x="460" y="424" class="mono" font-size="10.5" font-weight="700" fill="#34d399" text-anchor="middle">+0.1%</text>
+  <text x="460" y="410" class="mono" font-size="9.5" fill="#c084fc" text-anchor="middle">12.3 TF</text>
+  <circle cx="545" cy="440" r="5.5" fill="#34d399"/>
+  <text x="538" y="424" class="mono" font-size="10.5" font-weight="700" fill="#34d399" text-anchor="middle">+0.04%</text>
+  <text x="538" y="410" class="mono" font-size="9.5" fill="#c084fc" text-anchor="middle">30.4 TF</text>
+
+  <!-- RIGHT PANEL: Idle Power Cap Curve (Hashrate & Watts & Efficiency) -->
+  <rect x="610" y="96" width="550" height="404" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="634" y="128" class="sans" font-size="16" font-weight="700" fill="#f8fafc">Idle NVML PI Power Cap — Hashrate vs Cluster Watts</text>
+  <text x="634" y="148" class="sans" font-size="12" fill="#94a3b8">Live-adjustable 0%–100% cap (no restart) · Preempts in &lt; 2 ms on inference</text>
+
+  <!-- Legend -->
+  <g transform="translate(634, 162)">
+    <rect x="0" y="0" width="12" height="12" rx="3" fill="#a855f7"/>
+    <text x="18" y="10" class="sans" font-size="11.5" fill="#e9d5ff">Cluster Hashrate (T-MAC/s, V3 INT7)</text>
+    <line x1="252" y1="6" x2="274" y2="6" stroke="#f59e0b" stroke-width="3"/>
+    <text x="280" y="10" class="sans" font-size="11.5" fill="#fbbf24">Cluster GPU Power (W)</text>
+  </g>
+
+  <!-- Axes: y from 440 (0) to 200 (300 T-MAC/s & 375W) -->
+  <!-- T-MAC/s scale: 0.80 px per T-MAC/s; Watts scale: 0.64 px per W -->
+  <g stroke="#1e293b" stroke-dasharray="3,4">
+    <line x1="664" y1="440" x2="1114" y2="440" stroke-dasharray="none" stroke="#334155"/>
+    <line x1="664" y1="360" x2="1114" y2="360"/>
+    <line x1="664" y1="280" x2="1114" y2="280"/>
+    <line x1="664" y1="200" x2="1114" y2="200"/>
+  </g>
+  <g class="mono" font-size="10.5" fill="#c084fc" text-anchor="end">
+    <text x="658" y="444">0</text>
+    <text x="658" y="364">100</text>
+    <text x="658" y="284">200</text>
+    <text x="658" y="204">300</text>
+  </g>
+  <g class="mono" font-size="10.5" fill="#fbbf24" text-anchor="start">
+    <text x="1120" y="444">0W</text>
+    <text x="1120" y="364">125W</text>
+    <text x="1120" y="284">250W</text>
+    <text x="1120" y="204">375W</text>
+  </g>
+
+  <!-- 4 Power Settings: x = 720 (0%), 835 (20%), 950 (50%), 1065 (100%) -->
+  <!-- Bars: 0 -> 0px, 45.6 -> 36px (y=404), 190.1 -> 152px (y=288), 267.9 -> 214px (y=226) -->
+  <rect x="694" y="438" width="52" height="2" rx="1" fill="#475569"/>
+  <text x="720" y="431" class="mono" font-size="10.5" fill="#94a3b8" text-anchor="middle">0.0</text>
+
+  <rect x="809" y="404" width="52" height="36" rx="5" fill="#7c3aed"/>
+  <text x="835" y="396" class="mono" font-size="11" font-weight="700" fill="#e9d5ff" text-anchor="middle">45.6</text>
+
+  <rect x="924" y="288" width="52" height="152" rx="5" fill="#9333ea"/>
+  <text x="950" y="279" class="mono" font-size="11.5" font-weight="700" fill="#f3e8ff" text-anchor="middle">190.1</text>
+
+  <rect x="1039" y="226" width="52" height="214" rx="5" fill="#a855f7"/>
+  <text x="1065" y="217" class="mono" font-size="11.5" font-weight="700" fill="#faf5ff" text-anchor="middle">267.9</text>
+
+  <!-- Watts Line: 50.3W (y=408), 96.6W (y=378), 263.4W (y=271), 339.3W (y=223) -->
+  <polyline fill="none" stroke="#f59e0b" stroke-width="3" points="720,408 835,378 950,271 1065,223"/>
+  <circle cx="720" cy="408" r="5" fill="#fbbf24"/>
+  <text x="720" y="396" class="mono" font-size="10.5" fill="#fbbf24" text-anchor="middle">50W</text>
+  <circle cx="835" cy="378" r="5" fill="#fbbf24"/>
+  <text x="835" y="366" class="mono" font-size="10.5" fill="#fbbf24" text-anchor="middle">97W</text>
+  <circle cx="950" cy="271" r="5" fill="#fbbf24"/>
+  <text x="950" y="259" class="mono" font-size="10.5" fill="#fbbf24" text-anchor="middle">263W</text>
+  <circle cx="1065" cy="223" r="5" fill="#fbbf24"/>
+  <text x="1055" y="205" class="mono" font-size="10.5" fill="#fbbf24" text-anchor="middle">339W</text>
+
+  <!-- X Labels + Efficiency -->
+  <g class="sans" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">
+    <text x="720" y="462">0% (Off)</text>
+    <text x="835" y="462">20% Cap</text>
+    <text x="950" y="462">50% Cap</text>
+    <text x="1065" y="462">100% Max</text>
+  </g>
+  <g class="mono" font-size="10" fill="#94a3b8" text-anchor="middle">
+    <text x="720" y="478">idle floor</text>
+    <text x="835" y="478">0.47 TM/W</text>
+    <text x="950" y="478">0.72 TM/W</text>
+    <text x="1065" y="478">0.79 TM/W</text>
+  </g>
+
+  <text x="40" y="524" class="sans" font-size="11" fill="#64748b">50% cap delivers 71% of max idle hashrate (190 T-MAC/s = 380 TF/s) at 62°C; 100% cap hits 268 T-MAC/s (536 TF/s) at 69°C with instant inference preemption.</text>
+</svg>

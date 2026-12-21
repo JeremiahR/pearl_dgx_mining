@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="Sustained Decode Throughput and Speculative Draft Acceptance Parity (1024 Output Tokens)">
+  <defs>
+    <linearGradient id="bgD" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0a0f1a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="fp8Bar" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="draftBar" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="540" rx="18" fill="url(#bgD)"/>
+  <rect x="1" y="1" width="1198" height="538" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="48" class="sans" font-size="23" font-weight="700" fill="#f8fafc">Detailed Serving Impact — Sustained Decode Speed &amp; Quality Parity (1,024 Tokens)</text>
+  <text x="40" y="73" class="sans" font-size="13.5" fill="#94a3b8">Stock Mia vs Optimized Engine (Mining OFF) vs Optimized + Pearl V4 FP8 PoUW (Mining ON) · 100% Stock Decode CUDA Graphs</text>
+
+  <!-- Shared Legend -->
+  <g transform="translate(40, 92)">
+    <rect x="0" y="0" width="14" height="12" rx="3" fill="#64748b"/>
+    <text x="20" y="10" class="sans" font-size="12.5" fill="#cbd5e1">Stock Mia (Untouched Upstream)</text>
+    <rect x="240" y="0" width="14" height="12" rx="3" fill="#94a3b8"/>
+    <text x="260" y="10" class="sans" font-size="12.5" fill="#cbd5e1">pearl_dgx_mining (Mining OFF)</text>
+    <rect x="476" y="0" width="14" height="12" rx="3" fill="url(#fp8Bar)"/>
+    <text x="496" y="10" class="sans" font-size="12.5" fill="#34d399">pearl_dgx_mining + FP8 PoUW (Decode tok/s)</text>
+    <rect x="810" y="0" width="14" height="12" rx="3" fill="url(#draftBar)"/>
+    <text x="830" y="10" class="sans" font-size="12.5" fill="#38bdf8">+ FP8 PoUW (Spec Drafts/Step)</text>
+  </g>
+
+  <!-- LEFT PANEL: Sustained Decode tok/s -->
+  <rect x="40" y="122" width="548" height="380" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="64" y="154" class="sans" font-size="16" font-weight="700" fill="#f8fafc">Sustained Decode Throughput (tok/s, 1,024 out)</text>
+  <text x="64" y="174" class="sans" font-size="12" fill="#94a3b8">Higher is better · Zero decode slowdown with 400 FP8 layers active</text>
+
+  <!-- Gridlines: baseline y=444, max 180 tok/s -> height 234px (1.30 px / tok/s) -->
+  <g stroke="#1e293b" stroke-dasharray="3,4">
+    <line x1="88" y1="444" x2="564" y2="444" stroke-dasharray="none" stroke="#334155"/>
+    <line x1="88" y1="379" x2="564" y2="379"/>
+    <line x1="88" y1="314" x2="564" y2="314"/>
+    <line x1="88" y1="249" x2="564" y2="249"/>
+  </g>
+  <g class="mono" font-size="10.5" fill="#64748b" text-anchor="end">
+    <text x="82" y="448">0</text>
+    <text x="82" y="383">50</text>
+    <text x="82" y="318">100</text>
+    <text x="82" y="253">150</text>
+  </g>
+
+  <!-- Group 1: Minimal (158 / 127 / 156) -->
+  <g transform="translate(106, 0)">
+    <rect x="0" y="239" width="26" height="205" rx="4" fill="#64748b"/>
+    <text x="13" y="232" class="mono" font-size="10" fill="#cbd5e1" text-anchor="middle">158</text>
+    <rect x="30" y="279" width="26" height="165" rx="4" fill="#94a3b8"/>
+    <text x="43" y="272" class="mono" font-size="10" fill="#e2e8f0" text-anchor="middle">127</text>
+    <rect x="60" y="241" width="26" height="203" rx="4" fill="url(#fp8Bar)"/>
+    <text x="73" y="234" class="mono" font-size="10.5" font-weight="700" fill="#34d399" text-anchor="middle">156</text>
+    <text x="43" y="466" class="sans" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">Minimal</text>
+    <text x="43" y="482" class="mono" font-size="10" fill="#64748b" text-anchor="middle">74 tok</text>
+  </g>
+
+  <!-- Group 2: 12K Code (115 / 114 / 113) -->
+  <g transform="translate(222, 0)">
+    <rect x="0" y="295" width="26" height="149" rx="4" fill="#64748b"/>
+    <text x="13" y="288" class="mono" font-size="10" fill="#cbd5e1" text-anchor="middle">115</text>
+    <rect x="30" y="296" width="26" height="148" rx="4" fill="#94a3b8"/>
+    <text x="43" y="289" class="mono" font-size="10" fill="#e2e8f0" text-anchor="middle">114</text>
+    <rect x="60" y="297" width="26" height="147" rx="4" fill="url(#fp8Bar)"/>
+    <text x="73" y="290" class="mono" font-size="10.5" font-weight="700" fill="#34d399" text-anchor="middle">113</text>
+    <text x="43" y="466" class="sans" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">12K Code</text>
+    <text x="43" y="482" class="mono" font-size="10" fill="#64748b" text-anchor="middle">17.7K tok</text>
+  </g>
+
+  <!-- Group 3: 25K Code (129 / 129 / 132) -->
+  <g transform="translate(338, 0)">
+    <rect x="0" y="276" width="26" height="168" rx="4" fill="#64748b"/>
+    <text x="13" y="269" class="mono" font-size="10" fill="#cbd5e1" text-anchor="middle">129</text>
+    <rect x="30" y="276" width="26" height="168" rx="4" fill="#94a3b8"/>
+    <text x="43" y="269" class="mono" font-size="10" fill="#e2e8f0" text-anchor="middle">129</text>
+    <rect x="60" y="272" width="26" height="172" rx="4" fill="url(#fp8Bar)"/>
+    <text x="73" y="265" class="mono" font-size="10.5" font-weight="700" fill="#34d399" text-anchor="middle">132</text>
+    <text x="43" y="466" class="sans" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">25K Code</text>
+    <text x="43" y="482" class="mono" font-size="10" fill="#64748b" text-anchor="middle">32.8K tok</text>
+  </g>
+
+  <!-- Group 4: 64K+ Code (118 / 117 / 121) -->
+  <g transform="translate(454, 0)">
+    <rect x="0" y="291" width="26" height="153" rx="4" fill="#64748b"/>
+    <text x="13" y="284" class="mono" font-size="10" fill="#cbd5e1" text-anchor="middle">118</text>
+    <rect x="30" y="292" width="26" height="152" rx="4" fill="#94a3b8"/>
+    <text x="43" y="285" class="mono" font-size="10" fill="#e2e8f0" text-anchor="middle">117</text>
+    <rect x="60" y="287" width="26" height="157" rx="4" fill="url(#fp8Bar)"/>
+    <text x="73" y="280" class="mono" font-size="10.5" font-weight="700" fill="#34d399" text-anchor="middle">121</text>
+    <text x="43" y="466" class="sans" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">64K+ Code</text>
+    <text x="43" y="482" class="mono" font-size="10" fill="#64748b" text-anchor="middle">82.2K tok</text>
+  </g>
+
+  <!-- RIGHT PANEL: Speculative Draft Acceptance Rate (Quality / Logit Fidelity) -->
+  <rect x="612" y="122" width="548" height="380" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="636" y="154" class="sans" font-size="16" font-weight="700" fill="#f8fafc">Speculative Draft Acceptance (drafts / verify step)</text>
+  <text x="636" y="174" class="sans" font-size="12" fill="#94a3b8">Direct KV-cache logit fidelity check vs un-mined DSpark draft head</text>
+
+  <!-- Gridlines: baseline y=444, max 5.0 drafts -> height 230px (46 px / draft) -->
+  <g stroke="#1e293b" stroke-dasharray="3,4">
+    <line x1="656" y1="444" x2="1136" y2="444" stroke-dasharray="none" stroke="#334155"/>
+    <line x1="656" y1="398" x2="1136" y2="398"/>
+    <line x1="656" y1="352" x2="1136" y2="352"/>
+    <line x1="656" y1="306" x2="1136" y2="306"/>
+    <line x1="656" y1="260" x2="1136" y2="260"/>
+    <line x1="656" y1="214" x2="1136" y2="214"/>
+  </g>
+  <g class="mono" font-size="10.5" fill="#64748b" text-anchor="end">
+    <text x="650" y="448">0.0</text>
+    <text x="650" y="402">1.0</text>
+    <text x="650" y="356">2.0</text>
+    <text x="650" y="310">3.0</text>
+    <text x="650" y="264">4.0</text>
+    <text x="650" y="218">5.0</text>
+  </g>
+
+  <!-- Group 1: Minimal (4.52 / 2.81 / 4.47) -->
+  <g transform="translate(678, 0)">
+    <rect x="0" y="236" width="26" height="208" rx="4" fill="#64748b"/>
+    <text x="13" y="229" class="mono" font-size="9.5" fill="#cbd5e1" text-anchor="middle">4.52</text>
+    <rect x="30" y="315" width="26" height="129" rx="4" fill="#94a3b8"/>
+    <text x="43" y="308" class="mono" font-size="9.5" fill="#e2e8f0" text-anchor="middle">2.81</text>
+    <rect x="60" y="238" width="26" height="206" rx="4" fill="url(#draftBar)"/>
+    <text x="73" y="231" class="mono" font-size="10" font-weight="700" fill="#38bdf8" text-anchor="middle">4.47</text>
+    <text x="43" y="466" class="sans" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">Minimal</text>
+    <text x="43" y="482" class="mono" font-size="10" fill="#64748b" text-anchor="middle">74 tok</text>
+  </g>
+
+  <!-- Group 2: 12K Code (2.32 / 2.32 / 2.23) -->
+  <g transform="translate(794, 0)">
+    <rect x="0" y="337" width="26" height="107" rx="4" fill="#64748b"/>
+    <text x="13" y="330" class="mono" font-size="9.5" fill="#cbd5e1" text-anchor="middle">2.32</text>
+    <rect x="30" y="337" width="26" height="107" rx="4" fill="#94a3b8"/>
+    <text x="43" y="330" class="mono" font-size="9.5" fill="#e2e8f0" text-anchor="middle">2.32</text>
+    <rect x="60" y="341" width="26" height="103" rx="4" fill="url(#draftBar)"/>
+    <text x="73" y="334" class="mono" font-size="10" font-weight="700" fill="#38bdf8" text-anchor="middle">2.23</text>
+    <text x="43" y="466" class="sans" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">12K Code</text>
+    <text x="43" y="482" class="mono" font-size="10" fill="#64748b" text-anchor="middle">17.7K tok</text>
+  </g>
+
+  <!-- Group 3: 25K Code (3.22 / 3.22 / 3.22) -->
+  <g transform="translate(910, 0)">
+    <rect x="0" y="296" width="26" height="148" rx="4" fill="#64748b"/>
+    <text x="13" y="289" class="mono" font-size="9.5" fill="#cbd5e1" text-anchor="middle">3.22</text>
+    <rect x="30" y="296" width="26" height="148" rx="4" fill="#94a3b8"/>
+    <text x="43" y="289" class="mono" font-size="9.5" fill="#e2e8f0" text-anchor="middle">3.22</text>
+    <rect x="60" y="296" width="26" height="148" rx="4" fill="url(#draftBar)"/>
+    <text x="73" y="289" class="mono" font-size="10" font-weight="700" fill="#38bdf8" text-anchor="middle">3.22</text>
+    <text x="43" y="466" class="sans" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">25K Code</text>
+    <text x="43" y="482" class="mono" font-size="10" fill="#64748b" text-anchor="middle">32.8K tok</text>
+  </g>
+
+  <!-- Group 4: 64K+ Code (2.58 / 2.58 / 2.81) -->
+  <g transform="translate(1026, 0)">
+    <rect x="0" y="325" width="26" height="119" rx="4" fill="#64748b"/>
+    <text x="13" y="318" class="mono" font-size="9.5" fill="#cbd5e1" text-anchor="middle">2.58</text>
+    <rect x="30" y="325" width="26" height="119" rx="4" fill="#94a3b8"/>
+    <text x="43" y="318" class="mono" font-size="9.5" fill="#e2e8f0" text-anchor="middle">2.58</text>
+    <rect x="60" y="315" width="26" height="129" rx="4" fill="url(#draftBar)"/>
+    <text x="73" y="308" class="mono" font-size="10" font-weight="700" fill="#38bdf8" text-anchor="middle">2.81</text>
+    <text x="43" y="466" class="sans" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">64K+ Code</text>
+    <text x="43" y="482" class="mono" font-size="10" fill="#64748b" text-anchor="middle">82.2K tok</text>
+  </g>
+
+  <text x="40" y="524" class="sans" font-size="11" fill="#64748b">Source: benchmarks/e2e_1024_{stock_mia,opt_no_mining,opt_plus_fp8_mining}.json · If mined prefill degraded KV quality, un-mined draft acceptance would collapse; parity proves logit preservation.</text>
+</svg>
