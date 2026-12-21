@@ -1,0 +1,44 @@
+# Plug-and-play Pearl V3 (INT7) + V4 (FP8) mining configuration for 4x DGX Sparks (DeepSeek-V4.1-Flash-1214)
+# Copy to scripts/pearl.conf and edit for your cluster.
+
+# Network: "mainnet" (Peryn pool -> V3 INT7 today, auto-switches to V4 FP8 on activation!) or "testnet2"
+PEARL_NETWORK=mainnet
+
+# Master switch: 1 = enabled, 0 = pure inference only
+PEARL_ENABLE=1
+
+# Mining payout address (Taproot prl1p... for mainnet, tprl1... for testnet2)
+PEARL_MINING_ADDRESS=prl1pYOUR_PEARL_TAPROOT_ADDRESS_HERE
+
+# Stratum pool URL (Peryn Singapore = 34ms from SEA; leave empty for solo mining via local pearld)
+PEARL_POOL_NAME=Peryn
+POOL_STRATUM_URL=stratum+tcp://singapore.pool.peryn.ai:3333
+POOL_WORKER=dgx4
+POOL_PASSWORD=x;d=1048576
+
+# Gateway bridge TCP endpoint reachable by all 4 Sparks (spark-1's LAN IP on port 8337;
+# do NOT use a switchless ring IP like 10.99.1.1 because spark-3 is two hops away on the ring).
+PEARL_GATEWAY_BRIDGE_HOST=192.168.1.10
+PEARL_GATEWAY_BRIDGE_PORT=8337
+
+# Configurable "useless" idle mining power percentage (0%..100% of PEARL_MAX_POWER_W per Spark):
+#   0   = off when idle (inference-only mining)
+#   20  = 20% power demo (~20W/Spark, cool & quiet, live Peryn shares)
+#   50  = 50% power (~50W/Spark)
+#   100 = full-throttle (~95W/Spark)
+# Live-adjustable without restarting via `./pearl-ctl.sh pct <0-100>` or sparkDash!
+PEARL_IDLE_POWER_PCT=20
+PEARL_MAX_POWER_W=100
+
+# Thermal safety cap (Celsius) — automatically backs off idle duty if exceeded
+PEARL_MAX_TEMP_C=82
+
+# Idle GEMM dimensions (tuned for GB10 sm_121a 2x2 64x64/warp + L2 swizzle: ~80 T-MAC/s V3, ~148 TFLOP/s V4, <2ms/iter!)
+PEARL_IDLE_M=2048
+PEARL_IDLE_N=16384
+PEARL_IDLE_K=4096
+
+# Mine DURING DeepSeek-V4.1-Flash inference when cert_version == 4 (FP8 PoUW)
+PEARL_INFER_MINE=1
+PEARL_INFER_MIN_M=128
+PEARL_INFER_LAYER_STRIDE=2

@@ -1,0 +1,183 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 650" width="1200" height="650" role="img" aria-label="3-Way End-to-End 1024-Token Benchmark: Stock Mia vs Optimized vs Optimized + Pearl V4 FP8 PoUW">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0a0f1a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="fp8Grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="ttltFp8Grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="yieldGrad" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="650" rx="18" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1198" height="648" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="50" class="sans" font-size="23" font-weight="700" fill="#f8fafc">DeepSeek-V4.1-Flash-1214 (TP=4) + Pearl V4 FP8 PoUW — 3-Way E2E Benchmark</text>
+  <text x="40" y="76" class="sans" font-size="13.5" fill="#94a3b8">4× NVIDIA DGX Spark (GB10, sm_121a) · Full 1,024 Output Tokens / Tier · Stock Mia vs Optimized (OFF) vs Optimized + 400 FP8 Layers (ON)</text>
+
+  <!-- KPI Strip -->
+  <g transform="translate(40, 96)">
+    <rect x="0" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#1e293b"/>
+    <text x="18" y="25" class="sans" font-size="11.5" font-weight="600" fill="#94a3b8">TTFT VS STOCK MIA (82K)</text>
+    <text x="18" y="55" class="mono" font-size="24" font-weight="700" fill="#34d399">+0.04%</text>
+    <text x="118" y="54" class="mono" font-size="12.5" fill="#94a3b8">(7.01s → 7.01s)</text>
+
+    <rect x="285" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#1e293b"/>
+    <text x="303" y="25" class="sans" font-size="11.5" font-weight="600" fill="#94a3b8">TTLT VS STOCK MIA (82K)</text>
+    <text x="303" y="55" class="mono" font-size="24" font-weight="700" fill="#38bdf8">-1.4%</text>
+    <text x="393" y="54" class="mono" font-size="12.5" fill="#94a3b8">(15.68s → 15.46s)</text>
+
+    <rect x="570" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#1e293b"/>
+    <text x="588" y="25" class="sans" font-size="11.5" font-weight="600" fill="#94a3b8">SUSTAINED DECODE (1024 TOK)</text>
+    <text x="588" y="55" class="mono" font-size="24" font-weight="700" fill="#f8fafc">113–156</text>
+    <text x="708" y="54" class="mono" font-size="12.5" fill="#34d399">tok/s (parity)</text>
+
+    <rect x="855" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#581c87"/>
+    <text x="873" y="25" class="sans" font-size="11.5" font-weight="600" fill="#c084fc">VERIFIED FP8 PoUW (82K)</text>
+    <text x="873" y="55" class="mono" font-size="24" font-weight="700" fill="#f3e8ff">30.44 TF</text>
+    <text x="1003" y="54" class="mono" font-size="12.5" fill="#c084fc">340 layers/rk</text>
+  </g>
+
+  <!-- Left Panel: 3-Way TTFT & TTLT -->
+  <rect x="40" y="188" width="725" height="414" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="64" y="220" class="sans" font-size="16" font-weight="700" fill="#f8fafc">End-to-End Latency (1,024 Output Tokens): Stock Mia vs Opt (OFF) vs Opt + FP8</text>
+
+  <!-- Legend Left -->
+  <g transform="translate(64, 236)">
+    <rect x="0" y="0" width="12" height="10" rx="2" fill="#64748b"/>
+    <text x="17" y="9" class="sans" font-size="11.5" fill="#cbd5e1">Stock Mia</text>
+    <rect x="92" y="0" width="12" height="10" rx="2" fill="#94a3b8"/>
+    <text x="109" y="9" class="sans" font-size="11.5" fill="#cbd5e1">Opt (Mining OFF)</text>
+    <rect x="224" y="0" width="12" height="10" rx="2" fill="url(#fp8Grad)"/>
+    <text x="241" y="9" class="sans" font-size="11.5" fill="#cbd5e1">Opt + FP8 TTFT</text>
+    <rect x="352" y="0" width="12" height="10" rx="2" fill="url(#ttltFp8Grad)"/>
+    <text x="369" y="9" class="sans" font-size="11.5" fill="#cbd5e1">Opt + FP8 TTLT</text>
+  </g>
+
+  <!-- Scale: 0..16000ms -> 400px (0.025 px/ms) starting at x=175 -->
+  <g stroke="#1e293b" stroke-dasharray="3,4">
+    <line x1="175" y1="264" x2="175" y2="564"/>
+    <line x1="275" y1="264" x2="275" y2="564"/>
+    <line x1="375" y1="264" x2="375" y2="564"/>
+    <line x1="475" y1="264" x2="475" y2="564"/>
+    <line x1="575" y1="264" x2="575" y2="564"/>
+  </g>
+  <g class="mono" font-size="11" fill="#64748b" text-anchor="middle">
+    <text x="175" y="584">0s</text>
+    <text x="275" y="584">4s</text>
+    <text x="375" y="584">8s</text>
+    <text x="475" y="584">12s</text>
+    <text x="575" y="584">16s</text>
+  </g>
+
+  <!-- Row 1: Minimal (74 tok -> 1024 out): TTFT 125/158/162ms, TTLT 6609/8225/6702ms -->
+  <g transform="translate(0, 272)">
+    <text x="64" y="20" class="sans" font-size="13" font-weight="600" fill="#f1f5f9">Minimal</text>
+    <text x="64" y="36" class="mono" font-size="10.5" fill="#64748b">74 → 1024 tok</text>
+    <rect x="175" y="0" width="4" height="8" rx="1.5" fill="#64748b"/>
+    <rect x="175" y="9" width="4" height="8" rx="1.5" fill="#94a3b8"/>
+    <rect x="175" y="18" width="5" height="8" rx="1.5" fill="url(#fp8Grad)"/>
+    <text x="188" y="21" class="mono" font-size="10.5" fill="#34d399">TTFT 125 / 158 / 162 ms (+37ms)</text>
+    <rect x="175" y="32" width="165" height="9" rx="2" fill="#475569"/>
+    <rect x="175" y="43" width="168" height="9" rx="2" fill="url(#ttltFp8Grad)"/>
+    <text x="352" y="50" class="mono" font-size="10.5" fill="#38bdf8">TTLT 6.61 → 6.70 s (+1.4%, 156 tok/s)</text>
+  </g>
+
+  <!-- Row 2: 12K Code (17653 -> 1024 out): TTFT 1883/1873/1926ms, TTLT 10812/10804/10999ms -->
+  <g transform="translate(0, 346)">
+    <text x="64" y="20" class="sans" font-size="13" font-weight="600" fill="#f1f5f9">12K Code</text>
+    <text x="64" y="36" class="mono" font-size="10.5" fill="#64748b">17.7K → 1024</text>
+    <rect x="175" y="0" width="47" height="8" rx="1.5" fill="#64748b"/>
+    <rect x="175" y="9" width="47" height="8" rx="1.5" fill="#94a3b8"/>
+    <rect x="175" y="18" width="48" height="8" rx="1.5" fill="url(#fp8Grad)"/>
+    <text x="232" y="21" class="mono" font-size="10.5" fill="#34d399">TTFT 1.88 / 1.87 / 1.93 s (+2.3%)</text>
+    <rect x="175" y="32" width="270" height="9" rx="2" fill="#475569"/>
+    <rect x="175" y="43" width="275" height="9" rx="2" fill="url(#ttltFp8Grad)"/>
+    <text x="458" y="50" class="mono" font-size="10.5" fill="#38bdf8">TTLT 10.81 → 11.00 s (+1.7%, 113 tok/s)</text>
+  </g>
+
+  <!-- Row 3: 25K Code (32802 -> 1024 out): TTFT 2901/2862/2903ms, TTLT 10806/10773/10673ms -->
+  <g transform="translate(0, 420)">
+    <text x="64" y="20" class="sans" font-size="13" font-weight="600" fill="#f1f5f9">25K Code</text>
+    <text x="64" y="36" class="mono" font-size="10.5" fill="#64748b">32.8K → 1024</text>
+    <rect x="175" y="0" width="73" height="8" rx="1.5" fill="#64748b"/>
+    <rect x="175" y="9" width="72" height="8" rx="1.5" fill="#94a3b8"/>
+    <rect x="175" y="18" width="73" height="8" rx="1.5" fill="url(#fp8Grad)"/>
+    <text x="256" y="21" class="mono" font-size="10.5" fill="#34d399">TTFT 2.90 / 2.86 / 2.90 s (+0.1%)</text>
+    <rect x="175" y="32" width="270" height="9" rx="2" fill="#475569"/>
+    <rect x="175" y="43" width="267" height="9" rx="2" fill="url(#ttltFp8Grad)"/>
+    <text x="458" y="50" class="mono" font-size="10.5" fill="#38bdf8">TTLT 10.81 → 10.67 s (-1.2%, 132 tok/s)</text>
+  </g>
+
+  <!-- Row 4: 64K+ Code (82229 -> 1024 out): TTFT 7010/6905/7013ms, TTLT 15682/15635/15464ms -->
+  <g transform="translate(0, 494)">
+    <text x="64" y="20" class="sans" font-size="13" font-weight="600" fill="#f1f5f9">64K+ Code</text>
+    <text x="64" y="36" class="mono" font-size="10.5" fill="#64748b">82.2K → 1024</text>
+    <rect x="175" y="0" width="175" height="8" rx="1.5" fill="#64748b"/>
+    <rect x="175" y="9" width="173" height="8" rx="1.5" fill="#94a3b8"/>
+    <rect x="175" y="18" width="175" height="8" rx="1.5" fill="url(#fp8Grad)"/>
+    <text x="358" y="21" class="mono" font-size="10.5" fill="#34d399">TTFT 7.01 / 6.91 / 7.01 s (+0.04%)</text>
+    <rect x="175" y="32" width="392" height="9" rx="2" fill="#475569"/>
+    <rect x="175" y="43" width="387" height="9" rx="2" fill="url(#ttltFp8Grad)"/>
+    <text x="574" y="50" class="mono" font-size="10.5" fill="#38bdf8">15.68 → 15.46 s (-1.4%)</text>
+  </g>
+
+  <!-- Right Panel: Cluster FP8 PoUW Mined per Prompt -->
+  <rect x="785" y="188" width="375" height="414" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="808" y="220" class="sans" font-size="16" font-weight="700" fill="#f8fafc">Cluster FP8 PoUW Mined / Prompt</text>
+  <text x="808" y="240" class="sans" font-size="12" fill="#94a3b8">Verified Pearl V4 FP8 TFLOPs (4× Sparks)</text>
+
+  <!-- Vertical Bar Chart: baseline y=528, max 35 TF -> height 240px (6.857 px/TF) -->
+  <g stroke="#1e293b" stroke-dasharray="3,4">
+    <line x1="820" y1="528" x2="1138" y2="528" stroke-dasharray="none" stroke="#334155"/>
+    <line x1="820" y1="459" x2="1138" y2="459"/>
+    <line x1="820" y1="391" x2="1138" y2="391"/>
+    <line x1="820" y1="322" x2="1138" y2="322"/>
+  </g>
+  <g class="mono" font-size="10" fill="#64748b" text-anchor="end">
+    <text x="814" y="532">0</text>
+    <text x="814" y="463">10</text>
+    <text x="814" y="395">20</text>
+    <text x="814" y="326">30</text>
+  </g>
+
+  <!-- Bar 1: Minimal (0.12 TF) -->
+  <rect x="835" y="524" width="52" height="4" rx="2" fill="url(#yieldGrad)"/>
+  <text x="861" y="516" class="mono" font-size="11" fill="#c084fc" text-anchor="middle">0.12 TF</text>
+  <text x="861" y="549" class="sans" font-size="11.5" fill="#cbd5e1" text-anchor="middle">74 tok</text>
+  <text x="861" y="564" class="mono" font-size="10" fill="#94a3b8" text-anchor="middle">20 calls</text>
+
+  <!-- Bar 2: 12K Code (6.74 TF -> 46px) -->
+  <rect x="912" y="482" width="52" height="46" rx="6" fill="url(#yieldGrad)"/>
+  <text x="938" y="474" class="mono" font-size="12" font-weight="700" fill="#e9d5ff" text-anchor="middle">6.74 TF</text>
+  <text x="938" y="549" class="sans" font-size="11.5" fill="#cbd5e1" text-anchor="middle">17.7K</text>
+  <text x="938" y="564" class="mono" font-size="10" fill="#94a3b8" text-anchor="middle">140 calls</text>
+
+  <!-- Bar 3: 25K Code (12.31 TF -> 84px) -->
+  <rect x="989" y="444" width="52" height="84" rx="6" fill="url(#yieldGrad)"/>
+  <text x="1015" y="436" class="mono" font-size="12" font-weight="700" fill="#e9d5ff" text-anchor="middle">12.31 TF</text>
+  <text x="1015" y="549" class="sans" font-size="11.5" fill="#cbd5e1" text-anchor="middle">32.8K</text>
+  <text x="1015" y="564" class="mono" font-size="10" fill="#94a3b8" text-anchor="middle">180 calls</text>
+
+  <!-- Bar 4: 64K+ Code (30.44 TF -> 209px) -->
+  <rect x="1066" y="319" width="52" height="209" rx="6" fill="url(#yieldGrad)"/>
+  <text x="1092" y="309" class="mono" font-size="13" font-weight="700" fill="#f3e8ff" text-anchor="middle">30.44 TF</text>
+  <text x="1092" y="549" class="sans" font-size="11.5" font-weight="600" fill="#f8fafc" text-anchor="middle">82.2K</text>
+  <text x="1092" y="564" class="mono" font-size="10" fill="#c084fc" text-anchor="middle">340 calls</text>
+
+  <text x="40" y="628" class="sans" font-size="11" fill="#64748b">Source: benchmarks/e2e_1024_{stock_mia,opt_no_mining,opt_plus_fp8_mining}.json · Model: deepseek-ai/DeepSeek-V4.1-Flash-1214 · Cold prefill (reused=0 on all 12K/25K/64K runs).</text>
+</svg>

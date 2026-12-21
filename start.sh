@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Plug-and-play launcher for Mia's DeepSeek-V4.1-Flash-1214 + Pearl V3/V4 Mining on 4x DGX Sparks.
+#
+# Usage:
+#   ./start.sh [start|restart]
+#   PEARL_IDLE_POWER_PCT=20 ./start.sh restart
+#   PEARL_NETWORK=testnet2 ./start.sh restart
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+MIA_REPO="${MIA_REPO:-$HOME/code/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks}"
+CONF="${ROOT}/scripts/pearl.conf"
+[[ -f "${CONF}" ]] && source "${CONF}"
+
+PEARL_ENABLE="${PEARL_ENABLE:-1}"
+PEARL_NETWORK="${PEARL_NETWORK:-mainnet}"
+PEARL_POOL_NAME="${PEARL_POOL_NAME:-Peryn}"
+PEARL_MINING_ADDRESS="${PEARL_MINING_ADDRESS:-}"
+PEARL_IDLE_POWER_PCT="${PEARL_IDLE_POWER_PCT:-20}"
+PEARL_MAX_POWER_W="${PEARL_MAX_POWER_W:-100}"
+PEARL_MAX_TEMP_C="${PEARL_MAX_TEMP_C:-82}"
+PEARL_IDLE_M="${PEARL_IDLE_M:-2048}"
+PEARL_IDLE_N="${PEARL_IDLE_N:-16384}"
+PEARL_IDLE_K="${PEARL_IDLE_K:-4096}"
+PEARL_INFER_MINE="${PEARL_INFER_MINE:-1}"
+PEARL_INFER_MIN_M="${PEARL_INFER_MIN_M:-32}"
+PEARL_INFER_LAYER_STRIDE="${PEARL_INFER_LAYER_STRIDE:-1}"
+PEARL_INFER_WKV="${PEARL_INFER_WKV:-1}"
+PEARL_INFER_WQB="${PEARL_INFER_WQB:-1}"
+PEARL_INFER_NETWORK="${PEARL_INFER_NETWORK:-testnet2}"
+PEARL_INFER_BRIDGE_PORT="${PEARL_INFER_BRIDGE_PORT:-8338}"
+PEARL_GATEWAY_BRIDGE_HOST="${PEARL_GATEWAY_BRIDGE_HOST:-127.0.0.1}"
+PEARL_GATEWAY_BRIDGE_PORT="${PEARL_GATEWAY_BRIDGE_PORT:-8337}"
+
+if [[ "${PEARL_NETWORK}" == "mainnet" ]]; then
+  RANK0_GW="unix:///tmp/pearlgw-mainnet.sock"
+else
+  RANK0_GW="unix:///tmp/pearlgw-testnet.sock"
+fi
+WORKER_GW="tcp://${PEARL_GATEWAY_BRIDGE_HOST}:${PEARL_GATEWAY_BRIDGE_PORT}"
+INFER_RANK0_GW="${PEARL_INFER_GATEWAY_RANK0_ADDR:-unix:///tmp/pearlgw-testnet.sock}"
+INFER_WORKER_GW="${PEARL_INFER_GATEWAY_ADDR:-tcp://${PEARL_GATEWAY_BRIDGE_HOST}:${PEARL_INFER_BRIDGE_PORT}}"
+
+BIN="${ROOT}/ds41f-engine/engine/build/server/dsgb10_rank"
+if [[ ! -x "${BIN}" ]]; then
+  echo "Building Pearl-enabled dsgb10_rank first..."
+  "${ROOT}/scripts/build-ds41f-pearl.sh"
+fi
+
+if [[ "${PEARL_ENABLE}" == "1" ]]; then
+  bash "${ROOT}/scripts/setup-pearl-node.sh" "${PEARL_NETWORK}"
+fi
+
+# Preserve existing live pearl_idle_pct if already set by sparkDash/pearl-ctl.sh, else seed default
+mkdir -p "$HOME/dsgb10/service/run"
+if [[ ! -f "$HOME/dsgb10/service/run/pearl_idle_pct" ]]; then
+  echo "${PEARL_IDLE_POWER_PCT}" > "$HOME/dsgb10/service/run/pearl_idle_pct"
+else
+  PEARL_IDLE_POWER_PCT="$(cat "$HOME/dsgb10/service/run/pearl_idle_pct" | tr -d '[:space:]')"
+fi
+
+PEARL_SETENV_ARGS=(
+  --setenv "PEARL_ENABLE=${PEARL_ENABLE}"
+  --setenv "PEARL_NETWORK=${PEARL_NETWORK}"
+  --setenv "PEARL_POOL_NAME=${PEARL_POOL_NAME}"
+  --setenv "PEARL_MINING_ADDRESS=${PEARL_MINING_ADDRESS}"
+  --setenv "PEARL_GATEWAY_RANK0_ADDR=${RANK0_GW}"
+  --setenv "PEARL_GATEWAY_ADDR=${WORKER_GW}"
+  --setenv "PEARL_IDLE_POWER_PCT=${PEARL_IDLE_POWER_PCT}"
+  --setenv "PEARL_MAX_POWER_W=${PEARL_MAX_POWER_W}"
+  --setenv "PEARL_MAX_TEMP_C=${PEARL_MAX_TEMP_C}"
+  --setenv "PEARL_IDLE_M=${PEARL_IDLE_M}"
+  --setenv "PEARL_IDLE_N=${PEARL_IDLE_N}"
+  --setenv "PEARL_IDLE_K=${PEARL_IDLE_K}"
+  --setenv "PEARL_INFER_MINE=${PEARL_INFER_MINE}"
+  --setenv "PEARL_INFER_MIN_M=${PEARL_INFER_MIN_M}"
+  --setenv "PEARL_INFER_LAYER_STRIDE=${PEARL_INFER_LAYER_STRIDE}"
+  --setenv "PEARL_INFER_WKV=${PEARL_INFER_WKV}"
+  --setenv "PEARL_INFER_WQB=${PEARL_INFER_WQB}"
+  --setenv "PEARL_INFER_NETWORK=${PEARL_INFER_NETWORK}"
+  --setenv "PEARL_INFER_GATEWAY_RANK0_ADDR=${INFER_RANK0_GW}"
+  --setenv "PEARL_INFER_GATEWAY_ADDR=${INFER_WORKER_GW}"
+)
+
+if [[ -f "${MIA_REPO}/scripts/local.sh" ]]; then
+  # shellcheck disable=SC1090
+  source "${MIA_REPO}/scripts/local.sh"
+fi
+
+export DSGB10_BIN="${BIN}"
+export ENGINE_EXTRA_ARGS="${ENGINE_EXTRA_ARGS:-} ${PEARL_SETENV_ARGS[*]}"
+
+echo "Starting 4x DGX Spark cluster with Pearl V3/V4 mining:"
+echo "  Binary:      ${DSGB10_BIN}"
+echo "  Network:     ${PEARL_NETWORK} (${PEARL_POOL_NAME}, wallet=${PEARL_MINING_ADDRESS})"
+echo "  Gateway:     rank0=${RANK0_GW}, workers=${WORKER_GW}"
+echo "  Idle cap:    ${PEARL_IDLE_POWER_PCT}% of ${PEARL_MAX_POWER_W}W/Spark (temp cap ${PEARL_MAX_TEMP_C}C)"
+echo "  Infer mine:  ${PEARL_INFER_MINE} (min_m=${PEARL_INFER_MIN_M}, stride=${PEARL_INFER_LAYER_STRIDE})"
+
+exec "${MIA_REPO}/start.sh" "${1:-restart}"

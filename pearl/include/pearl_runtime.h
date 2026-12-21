@@ -1,0 +1,128 @@
+#pragma once
+#include "pearl_v3.h"
+#include "pearl_v4.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <atomic>
+#include <cstdint>
+#include <string>
+
+namespace pearl {
+
+struct RuntimeConfig {
+  bool enabled = true;
+  int rank = 0;
+  std::string gateway_addr = "unix:///tmp/pearlgw-mainnet.sock";  // or "tcp://<head-ip>:8337"
+  std::string network = "mainnet";                                // "mainnet" or "testnet2"
+  std::string pool_name = "Peryn";
+  std::string wallet_addr = "";
+  std::string stats_dir = "";  // if non-empty, writes pearl_stats_rank{rank}.json every 2s
+
+  // Optional secondary V4 FP8 gateway for live inference PoUW (e.g. testnet2 while mainnet is V3 INT7)
+  std::string infer_gateway_addr = "";  // e.g. "unix:///tmp/pearlgw-testnet.sock" or "tcp://<head-ip>:8338"
+  std::string infer_network = "testnet2";
+
+  // Configurable idle ("useless") mining power cap:
+  //   idle_power_pct in [0.0, 100.0]:
+  //     0.0   = disabled when idle (inference-only)
+  //     20.0  = 20% of max_power_w (~20W/Spark)
+  //     100.0 = uncapped full-throttle (~95W/Spark)
+  double max_power_w = 100.0;
+  double idle_power_pct = 20.0;
+  double idle_watts = 20.0;  // derived from idle_power_pct * max_power_w / 100 (or -1 if pct >= 100)
+  double max_temp_c = 82.0;
+
+  // Idle matrix dimensions (tuned for GB10 2x2 64x64/warp + L2 swizzle: 1.72ms/iter, ~80 T-MAC/s V3, ~148 TFLOP/s V4)
+  int idle_m = 2048;
+  int idle_n = 16384;
+  int idle_k = 4096;
+
+  // Inference mining (during DeepSeek-V4.1-Flash prefill dense FP8 GEMMs when cert_version == 4)
+  bool infer_mine = true;
+  int infer_min_m = 32;
+  int infer_layer_stride = 1;
+  bool infer_wkv = true;
+  bool infer_wqb = true;
+};
+
+struct MiningStats {
+  uint64_t idle_iters = 0;
+  uint64_t infer_calls = 0;
+  double total_tflops_done = 0.0;
+  double idle_tflops_done = 0.0;
+  double infer_tflops_done = 0.0;
+  double recent_tflops_s = 0.0;
+  double recent_tmac_s = 0.0;  // 1 T-MAC/s = 2 TFLOP/s (Peryn & Pearl V3 standard unit)
+  uint64_t hits_found = 0;
+  uint64_t proofs_submitted = 0;
+  uint64_t proofs_accepted = 0;
+  uint64_t proofs_rejected = 0;
+  double gpu_power_w = 0.0;
+  double gpu_temp_c = 0.0;
+  double idle_duty = 0.0;
+  double idle_watts_cap = 0.0;
+  double idle_power_pct = 0.0;
+  double max_power_w = 100.0;
+  bool gateway_connected = false;
+  uint32_t cert_version = 0;
+  bool infer_gateway_connected = false;
+  uint32_t infer_cert_version = 0;
+  std::string infer_network;
+  uint64_t infer_proofs_submitted = 0;
+  uint64_t infer_proofs_accepted = 0;
+  uint64_t infer_proofs_rejected = 0;
+};
+
+// Parse RuntimeConfig from environment variables (PEARL_*).
+RuntimeConfig config_from_env(int rank);
+
+class PearlRuntime {
+ public:
+  explicit PearlRuntime(const RuntimeConfig& cfg);
+  ~PearlRuntime();
+
+  PearlRuntime(const PearlRuntime&) = delete;
+  PearlRuntime& operator=(const PearlRuntime&) = delete;
+
+  // Start background gateway polling + NVML telemetry + async proof submitter.
+  bool start();
+  void stop();
+
+  // Idle mining slice: executes up to `max_iters` on `st` for active V3 (cert_version==3)
+  // OR V4 (cert_version==4) job, respecting NVML power-% cap.
+  // Returns milliseconds the caller should sleep before next idle check (0 if full speed).
+  int run_idle_slice(cudaStream_t st, int max_iters = 1);
+
+  // Register a Mia L1 FP8 weight matrix (e.g. layer L's wq_a: N x K) for V4 FP8 inference mining.
+  int register_infer_layer_l1_fp8(int layer_id, const uint8_t* d_l1_fp8, const uint8_t* d_ue8m0_scales,
+                                  int n, int k, cudaStream_t st);
+
+  // Attempt to run a Pearl-mined V4 FP8 inference GEMM for a registered layer.
+  // If reuse_prev_a is true and (d_x_bf16, m, k, header) match the immediately preceding call,
+  // reuses prequantized A and its Merkle roots (zero extra prequant/Merkle overhead for shared inputs like wq_a+wkv!).
+  bool try_infer_gemm(int handle, const __nv_bfloat16* d_x_bf16, __nv_bfloat16* d_out_bf16,
+                      int m, cudaStream_t st, bool reuse_prev_a = false);
+
+  // Same as try_infer_gemm, but takes row-major FP8 E4M3 activations [m][k] + ue8m0 [m][k/32] directly (2x less bandwidth).
+  bool try_infer_gemm_fp8(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
+                          __nv_bfloat16* d_out_bf16, int m, cudaStream_t st, bool reuse_prev_a = false);
+
+  // True if a live V3 or V4 mining job is active.
+  bool has_job() const;
+  // Backward-compatible alias (returns has_job() so serve.cpp idle loop works for both V3 and V4).
+  bool has_fp8_job() const { return has_job(); }
+
+  // Snapshot live stats.
+  MiningStats stats() const;
+
+  // Dynamically update idle power cap at runtime (by % of max_power_w or direct watts).
+  void set_idle_power_pct(double pct);
+  void set_idle_watts(double watts);
+
+ private:
+  struct Impl;
+  Impl* impl_;
+};
+
+}  // namespace pearl

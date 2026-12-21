@@ -1,0 +1,78 @@
+{
+  "hardware": "NVIDIA DGX Spark (GB10, sm_121a, Blackwell)",
+  "cluster": "4x NVIDIA DGX Spark (TP=4 switchless 200GbE RoCE ring)",
+  "date": "2026-12-22",
+  "optimizations": [
+    "Replaced scalar global-load + SMEM atomicAdd peel loop in k_noisy_quant_sm121 with 8x Blackwell mma_m16n8k32_mxf8_unit Tensor Core MMAs per 64-col tile + coalesced uint4 SMEM staging + vectorized bfloat162 epilogue stores",
+    "Expanded pre-allocated zero-alloc inference workspace to inf_max_m=12288, inf_max_mk=15MiB to match --prefill-rows 12288 (100% coverage of full 12K/25K/64K chunks)",
+    "Rewrote k_prequant_row_fp8 to 1 warp/row (4 rows/block, zero SMEM, zero __syncthreads) and switched wq_a+wkv to consume Mia pre-quantized row-FP8 p.yq/p.ys directly (2x lower DRAM reads)",
+    "Fused codes+scales Merkle leaf hashing and tree finalization into launch_merkle_roots_pair_1024",
+    "Built Rust pearl-proof-bridge staticlib with LTO (thin), codegen-units=1, and target-cpu=native (Grace ARMv9 NEON) + cached serialized job JSON in peryn-gateway.py"
+  ],
+  "per_kernel_single_spark_ms": [
+    {
+      "case": "wq_b_128",
+      "shape": [128, 8192, 1280],
+      "before": {"preq_ms": 0.002, "merkle_ms": 0.044, "noisy_q_ms": 1.404, "gemm_ms": 0.038, "total_ms": 1.489, "tflops_s": 1.8},
+      "after":  {"preq_ms": 0.005, "merkle_ms": 0.025, "noisy_q_ms": 0.025, "gemm_ms": 0.038, "total_ms": 0.094, "tflops_s": 28.7},
+      "noisy_q_speedup": 56.2,
+      "total_speedup": 15.8
+    },
+    {
+      "case": "wq_b_2048",
+      "shape": [2048, 8192, 1280],
+      "before": {"preq_ms": 0.010, "merkle_ms": 0.060, "noisy_q_ms": 2.132, "gemm_ms": 0.616, "total_ms": 2.818, "tflops_s": 15.2},
+      "after":  {"preq_ms": 0.007, "merkle_ms": 0.039, "noisy_q_ms": 0.033, "gemm_ms": 0.487, "total_ms": 0.567, "tflops_s": 75.8},
+      "noisy_q_speedup": 64.6,
+      "total_speedup": 5.0
+    },
+    {
+      "case": "wq_b_4096",
+      "shape": [4096, 8192, 1280],
+      "before": {"preq_ms": 0.019, "merkle_ms": 0.065, "noisy_q_ms": 4.842, "gemm_ms": 1.426, "total_ms": 6.351, "tflops_s": 13.5},
+      "after":  {"preq_ms": 0.013, "merkle_ms": 0.052, "noisy_q_ms": 0.050, "gemm_ms": 0.901, "total_ms": 1.016, "tflops_s": 84.6},
+      "noisy_q_speedup": 96.8,
+      "total_speedup": 6.3
+    },
+    {
+      "case": "wq_b_12288",
+      "shape": [12288, 8192, 1280],
+      "before": {"preq_ms": 0.153, "merkle_ms": 0.087, "noisy_q_ms": 12.675, "gemm_ms": 3.401, "total_ms": 16.316, "tflops_s": 15.8},
+      "after":  {"preq_ms": 0.169, "merkle_ms": 0.077, "noisy_q_ms": 0.197,  "gemm_ms": 2.856, "total_ms": 3.299,  "tflops_s": 78.1},
+      "noisy_q_speedup": 64.3,
+      "total_speedup": 5.0
+    },
+    {
+      "case": "wq_a_32",
+      "shape": [32, 1280, 5120],
+      "before": {"preq_ms": 0.003, "merkle_ms": 0.044, "noisy_q_ms": 6.196, "gemm_ms": 0.037, "total_ms": 6.280, "tflops_s": 0.1},
+      "after":  {"preq_ms": 0.003, "merkle_ms": 0.025, "noisy_q_ms": 0.178, "gemm_ms": 0.037, "total_ms": 0.243, "tflops_s": 1.7},
+      "noisy_q_speedup": 34.8,
+      "total_speedup": 25.8
+    },
+    {
+      "case": "wq_a_1024",
+      "shape": [1024, 1280, 5120],
+      "before": {"preq_ms": 0.017, "merkle_ms": 0.065, "noisy_q_ms": 5.858, "gemm_ms": 0.176, "total_ms": 6.117, "tflops_s": 2.2},
+      "after":  {"preq_ms": 0.012, "merkle_ms": 0.051, "noisy_q_ms": 0.172, "gemm_ms": 0.108, "total_ms": 0.343, "tflops_s": 39.1},
+      "noisy_q_speedup": 34.1,
+      "total_speedup": 17.8
+    },
+    {
+      "case": "wq_a_3072",
+      "shape": [3072, 1280, 5120],
+      "before": {"preq_ms": 0.418, "merkle_ms": 0.152, "noisy_q_ms": 13.305, "gemm_ms": 0.410, "total_ms": 14.286, "tflops_s": 2.8},
+      "after":  {"preq_ms": 0.366, "merkle_ms": 0.075, "noisy_q_ms": 0.305,  "gemm_ms": 0.340, "total_ms": 1.086,  "tflops_s": 37.1},
+      "noisy_q_speedup": 43.6,
+      "total_speedup": 13.2
+    },
+    {
+      "case": "wkv_3072",
+      "shape": [3072, 512, 5120],
+      "before": {"preq_ms": 0.427, "merkle_ms": 0.152, "noisy_q_ms": 11.828, "gemm_ms": 0.181, "total_ms": 12.588, "tflops_s": 1.3},
+      "after":  {"preq_ms": 0.340, "merkle_ms": 0.075, "noisy_q_ms": 0.396,  "gemm_ms": 0.178, "total_ms": 0.990,  "tflops_s": 16.3},
+      "noisy_q_speedup": 29.9,
+      "total_speedup": 12.7
+    }
+  ]
+}

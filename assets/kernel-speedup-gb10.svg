@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-label="GB10 sm_121a Per-Layer FP8 Inference Mining Kernel Speedup">
+  <defs>
+    <linearGradient id="bg2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0a0f1a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="beforeGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#991b1b"/>
+      <stop offset="100%" stop-color="#ef4444"/>
+    </linearGradient>
+    <linearGradient id="afterGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="580" rx="18" fill="url(#bg2)"/>
+  <rect x="1" y="1" width="1198" height="578" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="50" class="sans" font-size="24" font-weight="700" fill="#f8fafc">Blackwell GB10 (sm_121a) Kernel Optimization — 30× to 97× Faster NoisyQuant Peel</text>
+  <text x="40" y="75" class="sans" font-size="14" fill="#94a3b8">Replaced SMEM atomicAdd peel loop with 8× mma_m16n8k32_mxf8_unit Tensor Core MMAs + 1-warp/row prequant + fused dual-root BLAKE3 Merkle</text>
+
+  <!-- Legend -->
+  <g transform="translate(40, 96)">
+    <rect x="0" y="0" width="14" height="14" rx="3" fill="url(#beforeGrad)"/>
+    <text x="22" y="12" class="sans" font-size="13" fill="#e2e8f0">Before (Scalar atomicAdd Peel + Serial Merkle)</text>
+    <rect x="340" y="0" width="14" height="14" rx="3" fill="url(#afterGrad)"/>
+    <text x="362" y="12" class="sans" font-size="13" fill="#e2e8f0">After (Tensor Core FP8 Peel + Fused Merkle + 1-Warp Prequant)</text>
+    <rect x="780" y="-3" width="380" height="22" rx="6" fill="#131c2e" stroke="#334155"/>
+    <text x="970" y="12" class="mono" font-size="11" fill="#fbbf24" text-anchor="middle">wq_b 12288×8192×1280: 78.1 TF/s (312 TF/s 4× Sparks)</text>
+  </g>
+
+  <!-- Chart Container -->
+  <rect x="40" y="130" width="1120" height="410" rx="14" fill="#111827" stroke="#1e293b"/>
+
+  <!-- X-axis scale: 0..17ms -> 620px (36.47 px/ms), starts at x=255 -->
+  <g stroke="#1e293b" stroke-dasharray="3,4">
+    <line x1="255" y1="150" x2="255" y2="500"/>
+    <line x1="401" y1="150" x2="401" y2="500"/>
+    <line x1="547" y1="150" x2="547" y2="500"/>
+    <line x1="693" y1="150" x2="693" y2="500"/>
+    <line x1="839" y1="150" x2="839" y2="500"/>
+  </g>
+  <g class="mono" font-size="11" fill="#64748b" text-anchor="middle">
+    <text x="255" y="520">0 ms</text>
+    <text x="401" y="520">4 ms</text>
+    <text x="547" y="520">8 ms</text>
+    <text x="693" y="520">12 ms</text>
+    <text x="839" y="520">16 ms</text>
+  </g>
+
+  <!-- Column headers right -->
+  <text x="960" y="154" class="sans" font-size="11" font-weight="700" fill="#94a3b8" text-anchor="middle">NOISY_Q SPEEDUP</text>
+  <text x="1090" y="154" class="sans" font-size="11" font-weight="700" fill="#94a3b8" text-anchor="middle">LAYER E2E</text>
+
+  <!-- Row 1: wq_b_128 (1.489 -> 0.094) -->
+  <g transform="translate(0, 168)">
+    <text x="62" y="14" class="mono" font-size="13" font-weight="700" fill="#f1f5f9">wq_b 128×8192×1280</text>
+    <rect x="255" y="0" width="54" height="13" rx="3" fill="url(#beforeGrad)"/>
+    <text x="316" y="11" class="mono" font-size="11" fill="#fca5a5">1.49 ms</text>
+    <rect x="255" y="16" width="4" height="13" rx="2" fill="url(#afterGrad)"/>
+    <text x="266" y="27" class="mono" font-size="11" fill="#34d399">0.094 ms (28.7 TF/s)</text>
+    <rect x="915" y="3" width="90" height="22" rx="11" fill="#422006" stroke="#f59e0b"/>
+    <text x="960" y="18" class="mono" font-size="12" font-weight="700" fill="#fbbf24" text-anchor="middle">56.2×</text>
+    <text x="1090" y="18" class="mono" font-size="13" font-weight="700" fill="#34d399" text-anchor="middle">15.8×</text>
+  </g>
+
+  <!-- Row 2: wq_b_2048 (2.818 -> 0.567) -->
+  <g transform="translate(0, 210)">
+    <text x="62" y="14" class="mono" font-size="13" font-weight="700" fill="#f1f5f9">wq_b 2048×8192×1280</text>
+    <rect x="255" y="0" width="103" height="13" rx="3" fill="url(#beforeGrad)"/>
+    <text x="365" y="11" class="mono" font-size="11" fill="#fca5a5">2.82 ms</text>
+    <rect x="255" y="16" width="21" height="13" rx="3" fill="url(#afterGrad)"/>
+    <text x="283" y="27" class="mono" font-size="11" fill="#34d399">0.567 ms (75.8 TF/s)</text>
+    <rect x="915" y="3" width="90" height="22" rx="11" fill="#422006" stroke="#f59e0b"/>
+    <text x="960" y="18" class="mono" font-size="12" font-weight="700" fill="#fbbf24" text-anchor="middle">64.6×</text>
+    <text x="1090" y="18" class="mono" font-size="13" font-weight="700" fill="#34d399" text-anchor="middle">5.0×</text>
+  </g>
+
+  <!-- Row 3: wq_b_4096 (6.351 -> 1.016) -->
+  <g transform="translate(0, 252)">
+    <text x="62" y="14" class="mono" font-size="13" font-weight="700" fill="#f1f5f9">wq_b 4096×8192×1280</text>
+    <rect x="255" y="0" width="232" height="13" rx="3" fill="url(#beforeGrad)"/>
+    <text x="494" y="11" class="mono" font-size="11" fill="#fca5a5">6.35 ms</text>
+    <rect x="255" y="16" width="37" height="13" rx="3" fill="url(#afterGrad)"/>
+    <text x="299" y="27" class="mono" font-size="11" fill="#34d399">1.016 ms (84.6 TF/s)</text>
+    <rect x="915" y="3" width="90" height="22" rx="11" fill="#451a03" stroke="#f59e0b"/>
+    <text x="960" y="18" class="mono" font-size="12" font-weight="700" fill="#fde047" text-anchor="middle">96.8×</text>
+    <text x="1090" y="18" class="mono" font-size="13" font-weight="700" fill="#34d399" text-anchor="middle">6.3×</text>
+  </g>
+
+  <!-- Row 4: wq_b_12288 (16.316 -> 3.299) -->
+  <g transform="translate(0, 294)">
+    <text x="62" y="14" class="mono" font-size="13" font-weight="700" fill="#f8fafc">wq_b 12288×8192×1280</text>
+    <rect x="255" y="0" width="595" height="13" rx="3" fill="url(#beforeGrad)"/>
+    <text x="857" y="11" class="mono" font-size="11" fill="#fca5a5">16.32 ms</text>
+    <rect x="255" y="16" width="120" height="13" rx="3" fill="url(#afterGrad)"/>
+    <text x="382" y="27" class="mono" font-size="11" fill="#34d399">3.299 ms (78.1 TF/s)</text>
+    <rect x="915" y="3" width="90" height="22" rx="11" fill="#422006" stroke="#f59e0b"/>
+    <text x="960" y="18" class="mono" font-size="12" font-weight="700" fill="#fbbf24" text-anchor="middle">64.3×</text>
+    <text x="1090" y="18" class="mono" font-size="13" font-weight="700" fill="#34d399" text-anchor="middle">5.0×</text>
+  </g>
+
+  <!-- Row 5: wq_a_32 (6.280 -> 0.243) -->
+  <g transform="translate(0, 336)">
+    <text x="62" y="14" class="mono" font-size="13" font-weight="700" fill="#f1f5f9">wq_a 32×1280×5120</text>
+    <rect x="255" y="0" width="229" height="13" rx="3" fill="url(#beforeGrad)"/>
+    <text x="491" y="11" class="mono" font-size="11" fill="#fca5a5">6.28 ms</text>
+    <rect x="255" y="16" width="9" height="13" rx="2" fill="url(#afterGrad)"/>
+    <text x="271" y="27" class="mono" font-size="11" fill="#34d399">0.243 ms</text>
+    <rect x="915" y="3" width="90" height="22" rx="11" fill="#422006" stroke="#f59e0b"/>
+    <text x="960" y="18" class="mono" font-size="12" font-weight="700" fill="#fbbf24" text-anchor="middle">34.8×</text>
+    <text x="1090" y="18" class="mono" font-size="13" font-weight="700" fill="#34d399" text-anchor="middle">25.8×</text>
+  </g>
+
+  <!-- Row 6: wq_a_1024 (6.117 -> 0.343) -->
+  <g transform="translate(0, 378)">
+    <text x="62" y="14" class="mono" font-size="13" font-weight="700" fill="#f1f5f9">wq_a 1024×1280×5120</text>
+    <rect x="255" y="0" width="223" height="13" rx="3" fill="url(#beforeGrad)"/>
+    <text x="485" y="11" class="mono" font-size="11" fill="#fca5a5">6.12 ms</text>
+    <rect x="255" y="16" width="13" height="13" rx="3" fill="url(#afterGrad)"/>
+    <text x="275" y="27" class="mono" font-size="11" fill="#34d399">0.343 ms (39.1 TF/s)</text>
+    <rect x="915" y="3" width="90" height="22" rx="11" fill="#422006" stroke="#f59e0b"/>
+    <text x="960" y="18" class="mono" font-size="12" font-weight="700" fill="#fbbf24" text-anchor="middle">34.1×</text>
+    <text x="1090" y="18" class="mono" font-size="13" font-weight="700" fill="#34d399" text-anchor="middle">17.8×</text>
+  </g>
+
+  <!-- Row 7: wq_a_3072 (14.286 -> 1.086) -->
+  <g transform="translate(0, 420)">
+    <text x="62" y="14" class="mono" font-size="13" font-weight="700" fill="#f1f5f9">wq_a 3072×1280×5120</text>
+    <rect x="255" y="0" width="521" height="13" rx="3" fill="url(#beforeGrad)"/>
+    <text x="783" y="11" class="mono" font-size="11" fill="#fca5a5">14.29 ms</text>
+    <rect x="255" y="16" width="40" height="13" rx="3" fill="url(#afterGrad)"/>
+    <text x="302" y="27" class="mono" font-size="11" fill="#34d399">1.086 ms (37.1 TF/s)</text>
+    <rect x="915" y="3" width="90" height="22" rx="11" fill="#422006" stroke="#f59e0b"/>
+    <text x="960" y="18" class="mono" font-size="12" font-weight="700" fill="#fbbf24" text-anchor="middle">43.6×</text>
+    <text x="1090" y="18" class="mono" font-size="13" font-weight="700" fill="#34d399" text-anchor="middle">13.2×</text>
+  </g>
+
+  <!-- Row 8: wkv_3072 (12.588 -> 0.990) -->
+  <g transform="translate(0, 462)">
+    <text x="62" y="14" class="mono" font-size="13" font-weight="700" fill="#f1f5f9">wkv 3072×512×5120</text>
+    <rect x="255" y="0" width="459" height="13" rx="3" fill="url(#beforeGrad)"/>
+    <text x="721" y="11" class="mono" font-size="11" fill="#fca5a5">12.59 ms</text>
+    <rect x="255" y="16" width="36" height="13" rx="3" fill="url(#afterGrad)"/>
+    <text x="298" y="27" class="mono" font-size="11" fill="#34d399">0.990 ms (16.3 TF/s)</text>
+    <rect x="915" y="3" width="90" height="22" rx="11" fill="#422006" stroke="#f59e0b"/>
+    <text x="960" y="18" class="mono" font-size="12" font-weight="700" fill="#fbbf24" text-anchor="middle">29.9×</text>
+    <text x="1090" y="18" class="mono" font-size="13" font-weight="700" fill="#34d399" text-anchor="middle">12.7×</text>
+  </g>
+
+  <text x="40" y="560" class="sans" font-size="11" fill="#64748b">Source: benchmarks/gb10_kernel_profile.json · Single NVIDIA DGX Spark (GB10, sm_121a) CUDA event timings · Consensus verified by Rust zk-pow (rel L2 = 0.0435–0.0469).</text>
+</svg>

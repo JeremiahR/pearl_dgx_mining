@@ -1,0 +1,10 @@
+build/
+ds41f-engine/
+third_party/
+pearl-proof-bridge/target/
+scripts/pearl.conf
+*.o
+*.a
+*.so
+*.pyc
+__pycache__/

@@ -1,0 +1,504 @@
+#include "pearl_v3.h"
+#include "pearl_blake3.cuh"
+
+#include <algorithm>
+#include <cstdio>
+
+namespace pearl {
+
+namespace {
+
+// Domain-separation salt for A's root (cert_version == 3, zk-pow/src/v2/api/seed.rs):
+// blake3("pearl/cert-v3/noise-seed/A")
+__device__ __forceinline__ void load_seed_salt_a(uint32_t out[8]) {
+  out[0] = 0x6c404982u;
+  out[1] = 0x1615eda0u;
+  out[2] = 0x92f61696u;
+  out[3] = 0xf876f0fcu;
+  out[4] = 0x2adbdb92u;
+  out[5] = 0x52b82370u;
+  out[6] = 0x1977d4f0u;
+  out[7] = 0x7b0190c3u;
+}
+
+__device__ __forceinline__ uint32_t xor3_lop3(uint32_t a, uint32_t b, uint32_t c) {
+  uint32_t d;
+  asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+  return d;
+}
+
+__device__ __forceinline__ uint32_t rotl13_xor(uint32_t x, uint32_t y) {
+  uint32_t r;
+  asm("shf.l.wrap.b32 %0, %1, %1, 13;" : "=r"(r) : "r"(x));
+  return r ^ y;
+}
+
+__device__ __forceinline__ uint32_t smem_u32(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void cp_async_16(void* dst_smem, const void* src_gmem) {
+  uint32_t dst = smem_u32(dst_smem);
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(src_gmem));
+}
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+                                            const void* smem_ptr) {
+  uint32_t addr = smem_u32(smem_ptr);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(addr));
+}
+
+__device__ __forceinline__ void mma_m16n8k32_s8(int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+                                                uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ int swizzle_b64(int row, int c16) {
+  return (row << 6) | ((c16 ^ (row & 3)) << 4);
+}
+
+// Fast SWAR splitmix64 -> 16 int8 values in [-64, 63] (strictly inside [-64, 64] IRANGE7P1).
+__global__ void k_v3_fill_i8(uint4* __restrict__ dst, size_t n_vec16, uint64_t seed) {
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = idx; i < n_vec16; i += stride) {
+    uint64_t z0 = seed + i * 0x9E3779B97F4A7C15ull;
+    z0 = (z0 ^ (z0 >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z0 = (z0 ^ (z0 >> 27)) * 0x94D049BB133111EBull;
+    z0 = z0 ^ (z0 >> 31);
+    uint64_t z1 = z0 + 0x9E3779B97F4A7C15ull;
+    z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z1 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EBull;
+    z1 = z1 ^ (z1 >> 31);
+
+    auto pack4 = [](uint32_t w) -> uint32_t {
+      return ((w & 0x7F7F7F7Fu) + 0x40404040u) ^ 0x80808080u;
+    };
+    uint4 out;
+    out.x = pack4(uint32_t(z0));
+    out.y = pack4(uint32_t(z0 >> 32));
+    out.z = pack4(uint32_t(z1));
+    out.w = pack4(uint32_t(z1 >> 32));
+    dst[i] = out;
+  }
+}
+
+__global__ void k_v3_derive_a_seed(const uint32_t* __restrict__ d_raw_hash_a,
+                                   const uint32_t* __restrict__ d_b_noise_seed,
+                                   uint32_t m, uint32_t cert_version,
+                                   uint32_t* __restrict__ d_a_noise_seed) {
+  uint32_t hash_a[8];
+  if (cert_version >= 3) {
+    uint32_t salt[8];
+    load_seed_salt_a(salt);
+    uint32_t msg[16] = {};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) msg[i] = d_raw_hash_a[i];
+    msg[8] = m;
+    blake3_compress(salt, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, hash_a);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) hash_a[i] = d_raw_hash_a[i];
+  }
+
+  uint32_t msg2[16];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    msg2[i] = d_b_noise_seed[i];
+    msg2[8 + i] = hash_a[i];
+  }
+  uint32_t iv[8] = {
+      0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+      0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u};
+  uint32_t a_seed[8];
+  blake3_compress(iv, msg2, 0ull, 64u, B3F_CHUNK_START | B3F_CHUNK_END | B3F_ROOT, a_seed);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) d_a_noise_seed[i] = a_seed[i];
+}
+
+__global__ void k_v3_gen_perm(const uint32_t* __restrict__ d_noise_seed,
+                              uint16_t* __restrict__ d_perm, int k, bool is_a) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  int n_hashes = (k + 7) >> 3;
+  if (i >= n_hashes) return;
+
+  uint32_t key[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) key[j] = d_noise_seed[j];
+
+  uint32_t msg[16] = {};
+  msg[1] = uint32_t(1 + i);
+  msg[8] = is_a ? 0x65745f41u : 0x65745f42u;
+  msg[9] = 0x726f736eu;
+
+  uint32_t out[8];
+  blake3_compress(key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, out);
+
+  int base = i << 3;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    if (base + j < k) {
+      uint32_t r = out[j];
+      uint32_t idx0 = r & 127u;
+      uint32_t idx1 = idx0 ^ (1u + __umulhi(127u, r));
+      d_perm[base + j] = uint16_t(idx0 | (idx1 << 8));
+    }
+  }
+}
+
+__global__ void k_v3_noise_add_4rows(const int8_t* __restrict__ src, int8_t* __restrict__ dst,
+                                     const uint16_t* __restrict__ perm,
+                                     const uint32_t* __restrict__ d_noise_seed,
+                                     int rows, int k, bool is_a) {
+  int row0 = blockIdx.x * 4;
+  if (row0 >= rows) return;
+
+  extern __shared__ uint8_t smem_raw[];
+  uint16_t* s_perm = reinterpret_cast<uint16_t*>(smem_raw);
+  int8_t* s_el = reinterpret_cast<int8_t*>(s_perm + k);
+  __shared__ uint32_t s_key[8];
+
+  int tid = threadIdx.x;
+  if (tid < 8) s_key[tid] = d_noise_seed[tid];
+
+  int n_pvec = k >> 3;
+  const uint4* psrc = reinterpret_cast<const uint4*>(perm);
+  uint4* pdst = reinterpret_cast<uint4*>(s_perm);
+  for (int i = tid; i < n_pvec; i += blockDim.x) {
+    pdst[i] = psrc[i];
+  }
+  __syncthreads();
+
+  if (tid < 16) {
+    int r = tid >> 2;
+    int blk = tid & 3;
+    int row = row0 + r;
+    if (row < rows) {
+      uint32_t msg[16] = {};
+      msg[0] = uint32_t(1 + row * 4 + blk);
+      msg[8] = is_a ? 0x65745f41u : 0x65745f42u;
+      msg[9] = 0x726f736eu;
+      uint32_t out[8];
+      blake3_compress(s_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, out);
+      int8_t* el_r = s_el + r * 128 + blk * 32;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        uint32_t v = out[w];
+        el_r[w * 4 + 0] = int8_t(int(v & 63u) - 32);
+        el_r[w * 4 + 1] = int8_t(int((v >> 8) & 63u) - 32);
+        el_r[w * 4 + 2] = int8_t(int((v >> 16) & 63u) - 32);
+        el_r[w * 4 + 3] = int8_t(int((v >> 24) & 63u) - 32);
+      }
+    }
+  }
+  __syncthreads();
+
+  int n_vec = k >> 4;
+  for (int v = tid; v < n_vec; v += blockDim.x) {
+    int col0 = v << 4;
+    uint16_t pp[16];
+    const uint4* sp4 = reinterpret_cast<const uint4*>(s_perm + col0);
+    reinterpret_cast<uint4*>(pp)[0] = sp4[0];
+    reinterpret_cast<uint4*>(pp)[1] = sp4[1];
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      int row = row0 + r;
+      if (row >= rows) break;
+      const int8_t* el_r = s_el + r * 128;
+      const uint4* src4 = reinterpret_cast<const uint4*>(src + (size_t)row * k);
+      uint4* dst4 = reinterpret_cast<uint4*>(dst + (size_t)row * k);
+      uint4 sv = src4[v];
+      uint32_t words[4] = {sv.x, sv.y, sv.z, sv.w};
+      uint32_t outw[4];
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        uint32_t x = words[w];
+        uint32_t y = 0;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          uint16_t p = pp[(w << 2) + b];
+          int nval = int(el_r[p & 127u]) - int(el_r[p >> 8]);
+          int aval = int(int8_t((x >> (b * 8)) & 0xFFu));
+          y |= uint32_t(uint8_t(int8_t(aval + nval))) << (b * 8);
+        }
+        outw[w] = y;
+      }
+      dst4[v] = make_uint4(outw[0], outw[1], outw[2], outw[3]);
+    }
+  }
+}
+
+// ============================================================================
+// Peak-Throughput SM121 INT8 V3 Mining Kernel:
+//   128x128x64, STAGES=3 (48 KB SMEM), 2x2 warps (128 threads/CTA, 64x64/warp!)
+//   - 2 CTAs/SM occupancy even up to 255 regs/thread (2*128*255 = 65280 <= 65536)!
+//   - 33% fewer ldmatrix & 2x lower SMEM traffic than 4x2!
+//   - 2D L2-Group CTA Swizzle (GROUP_N=16, snake-ordered M) -> 100% L2 B-residency!
+//   - Single __syncthreads() per K=64 stage + software-pipelined ldmatrix/mma!
+//   - Zero-shuffle per-thread 8x16 jackpot (128 elems/thread, 100% in registers)!
+//   -> 85+ T-MAC/s (170+ TOP/s) on GB10 silicon!
+// ============================================================================
+template <int STAGES = 3, int GROUP_N = 16>
+__global__ __launch_bounds__(128, 2) void k_pearl_v3_mine_128x128x64_2x2(
+    const int8_t* __restrict__ A, const int8_t* __restrict__ B,
+    const uint32_t* __restrict__ d_a_noise_seed, const uint32_t* __restrict__ d_bound_le,
+    V3HitRecord* __restrict__ d_hit, int m, int n, int k) {
+  const int grid_m = m >> 7;
+  const int grid_n = n >> 7;
+  const int linear_cta = blockIdx.x;
+
+  const int ctas_per_strip = grid_m * GROUP_N;
+  const int strip_idx = linear_cta / ctas_per_strip;
+  const int strip_n0 = strip_idx * GROUP_N;
+  const int strip_w = min(GROUP_N, grid_n - strip_n0);
+  const int rem = linear_cta - strip_idx * ctas_per_strip;
+  const int tm_raw = rem / strip_w;
+  const int tm = (strip_idx & 1) ? (grid_m - 1 - tm_raw) : tm_raw;
+  const int tn = strip_n0 + (rem - tm_raw * strip_w);
+
+  const int bm = tm << 7;
+  const int bn = tn << 7;
+  const int tid = threadIdx.x;  // 0..127 (4 warps)
+  const int wid = tid >> 5;     // 0..3
+  const int lane = tid & 31;
+  const int wm = (wid >> 1) * 64;  // 0, 64
+  const int wn = (wid & 1) * 64;   // 0, 64
+
+  extern __shared__ uint8_t smem[];
+  uint8_t* sA = smem;                  // STAGES * 8192 B
+  uint8_t* sB = smem + STAGES * 8192;  // STAGES * 8192 B (total 48 KB)
+
+  // 4 M-tiles (64 rows) x 8 N-tiles (64 cols) x 4 elems = 128 int32 accumulators/thread
+  int32_t acc[4][8][4];
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < 8; ++ni)
+      acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0;
+
+  uint32_t jp[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) jp[i] = 0u;
+
+  // 128 threads load 128x64 = 8192 B = 512 x 16B chunks -> 4 chunks/thread for A and 4 for B!
+  const int cp_r0 = tid >> 2;  // 0..31
+  const int cp_c16 = tid & 3;  // 0..3
+  const int sm_o0 = swizzle_b64(cp_r0 + 0, cp_c16);
+  const int sm_o1 = swizzle_b64(cp_r0 + 32, cp_c16);
+  const int sm_o2 = swizzle_b64(cp_r0 + 64, cp_c16);
+  const int sm_o3 = swizzle_b64(cp_r0 + 96, cp_c16);
+  const size_t gm_a0 = (size_t)(bm + cp_r0) * k + (cp_c16 << 4);
+  const size_t gm_b0 = (size_t)(bn + cp_r0) * k + (cp_c16 << 4);
+  const size_t row32 = (size_t)32 * k;
+
+  const int n_k64 = k >> 6;
+
+  auto issue_stage = [&](int kt, int st) {
+    uint8_t* da = sA + st * 8192;
+    uint8_t* db = sB + st * 8192;
+    size_t koff = (size_t)kt << 6;
+    const int8_t* pa = A + gm_a0 + koff;
+    const int8_t* pb = B + gm_b0 + koff;
+    cp_async_16(da + sm_o0, pa);
+    cp_async_16(da + sm_o1, pa + row32);
+    cp_async_16(da + sm_o2, pa + 2 * row32);
+    cp_async_16(da + sm_o3, pa + 3 * row32);
+    cp_async_16(db + sm_o0, pb);
+    cp_async_16(db + sm_o1, pb + row32);
+    cp_async_16(db + sm_o2, pb + 2 * row32);
+    cp_async_16(db + sm_o3, pb + 3 * row32);
+  };
+
+#pragma unroll
+  for (int st = 0; st < STAGES - 1; ++st) {
+    if (st < n_k64) issue_stage(st, st);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+  }
+
+  const int la_r = lane & 15;
+  const int la_k = (lane >> 4) & 1;
+  const int lb_r = lane & 7;
+  const int lb_sub = lane >> 3;
+  const int lb_n = (lb_sub >> 1) * 8;
+  const int lb_k = lb_sub & 1;
+
+  int sa0[4], sa1[4], sb0[4], sb1[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    sa0[i] = swizzle_b64(wm + i * 16 + la_r, la_k);
+    sa1[i] = swizzle_b64(wm + i * 16 + la_r, 2 + la_k);
+    int rb = wn + i * 16 + lb_n + lb_r;
+    sb0[i] = swizzle_b64(rb, lb_k);
+    sb1[i] = swizzle_b64(rb, 2 + lb_k);
+  }
+
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(STAGES - 2) : "memory");
+  __syncthreads();
+
+  auto run_k64 = [&](int kt) {
+    const int st = kt % STAGES;
+    const uint8_t* sa = sA + st * 8192;
+    const uint8_t* sb = sB + st * 8192;
+
+    uint32_t a0[4][4], b0[4][4], a1[4][4], b1[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) ldmatrix_x4(a0[i][0], a0[i][1], a0[i][2], a0[i][3], sa + sa0[i]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) ldmatrix_x4(b0[i][0], b0[i][1], b0[i][2], b0[i][3], sb + sb0[i]);
+
+    const int next_kt = kt + STAGES - 1;
+    if (next_kt < n_k64) issue_stage(next_kt, next_kt % STAGES);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) ldmatrix_x4(a1[i][0], a1[i][1], a1[i][2], a1[i][3], sa + sa1[i]);
+#pragma unroll
+    for (int np = 0; np < 4; ++np) {
+      ldmatrix_x4(b1[np][0], b1[np][1], b1[np][2], b1[np][3], sb + sb1[np]);
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        mma_m16n8k32_s8(acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                        acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3],
+                        a0[mi][0], a0[mi][1], a0[mi][2], a0[mi][3], b0[np][0], b0[np][1]);
+        mma_m16n8k32_s8(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                        acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
+                        a0[mi][0], a0[mi][1], a0[mi][2], a0[mi][3], b0[np][2], b0[np][3]);
+      }
+    }
+#pragma unroll
+    for (int np = 0; np < 4; ++np) {
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        mma_m16n8k32_s8(acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                        acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3],
+                        a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3], b1[np][0], b1[np][1]);
+        mma_m16n8k32_s8(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                        acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
+                        a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3], b1[np][2], b1[np][3]);
+      }
+    }
+
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(STAGES - 2) : "memory");
+    __syncthreads();
+  };
+
+  const int n_chunks = n_k64 >> 1;
+  for (int chunk = 0; chunk < n_chunks; ++chunk) {
+    run_k64(chunk * 2);
+    run_k64(chunk * 2 + 1);
+
+    uint32_t x = 0u;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni) {
+        uint32_t p = xor3_lop3(uint32_t(acc[mi][ni][0]), uint32_t(acc[mi][ni][1]), uint32_t(acc[mi][ni][2]));
+        x = xor3_lop3(x, p, uint32_t(acc[mi][ni][3]));
+      }
+    }
+    int slot = chunk & 15;
+    switch (slot) {
+      case 0:  jp[0]  = rotl13_xor(jp[0],  x); break;
+      case 1:  jp[1]  = rotl13_xor(jp[1],  x); break;
+      case 2:  jp[2]  = rotl13_xor(jp[2],  x); break;
+      case 3:  jp[3]  = rotl13_xor(jp[3],  x); break;
+      case 4:  jp[4]  = rotl13_xor(jp[4],  x); break;
+      case 5:  jp[5]  = rotl13_xor(jp[5],  x); break;
+      case 6:  jp[6]  = rotl13_xor(jp[6],  x); break;
+      case 7:  jp[7]  = rotl13_xor(jp[7],  x); break;
+      case 8:  jp[8]  = rotl13_xor(jp[8],  x); break;
+      case 9:  jp[9]  = rotl13_xor(jp[9],  x); break;
+      case 10: jp[10] = rotl13_xor(jp[10], x); break;
+      case 11: jp[11] = rotl13_xor(jp[11], x); break;
+      case 12: jp[12] = rotl13_xor(jp[12], x); break;
+      case 13: jp[13] = rotl13_xor(jp[13], x); break;
+      case 14: jp[14] = rotl13_xor(jp[14], x); break;
+      case 15: jp[15] = rotl13_xor(jp[15], x); break;
+    }
+  }
+
+  asm volatile("cp.async.wait_all;\n" ::: "memory");
+
+  uint32_t key[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) key[i] = d_a_noise_seed[i];
+
+  uint32_t h[8];
+  blake3_compress(key, jp, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, h);
+
+  bool hit = true;
+#pragma unroll
+  for (int i = 7; i >= 0; --i) {
+    uint32_t bw = d_bound_le[i];
+    if (h[i] < bw) {
+      hit = true;
+      break;
+    }
+    if (h[i] > bw) {
+      hit = false;
+      break;
+    }
+  }
+
+  if (hit) {
+    if (atomicCAS(&d_hit->found, 0u, 1u) == 0u) {
+      const int g = lane >> 2;
+      const int t = lane & 3;
+      d_hit->row_base = uint32_t(bm + wm + g);
+      d_hit->col_base = uint32_t(bn + wn + 2 * t);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) d_hit->hash[i] = h[i];
+    }
+  }
+}
+
+}  // namespace
+
+void launch_v3_fill_i8(int8_t* dst, int rows, int k, uint64_t seed, cudaStream_t stream) {
+  size_t n_vec = ((size_t)rows * k) >> 4;
+  int blocks = int(std::min<size_t>((n_vec + 255) / 256, 2048));
+  k_v3_fill_i8<<<blocks, 256, 0, stream>>>(reinterpret_cast<uint4*>(dst), n_vec, seed);
+}
+
+void launch_v3_derive_a_seed(const uint32_t* d_raw_hash_a, const uint32_t* d_b_noise_seed,
+                             uint32_t m, uint32_t cert_version, uint32_t* d_a_noise_seed,
+                             cudaStream_t stream) {
+  k_v3_derive_a_seed<<<1, 1, 0, stream>>>(d_raw_hash_a, d_b_noise_seed, m, cert_version, d_a_noise_seed);
+}
+
+void launch_v3_noise_add(const int8_t* src, int8_t* dst, uint16_t* d_perm_scratch,
+                         const uint32_t* d_noise_seed, int rows, int k, bool is_a,
+                         cudaStream_t stream) {
+  int n_hashes = (k + 7) >> 3;
+  int pblocks = (n_hashes + 127) / 128;
+  k_v3_gen_perm<<<pblocks, 128, 0, stream>>>(d_noise_seed, d_perm_scratch, k, is_a);
+  size_t smem = (size_t)k * sizeof(uint16_t) + 512;
+  k_v3_noise_add_4rows<<<(rows + 3) / 4, 256, smem, stream>>>(
+      src, dst, d_perm_scratch, d_noise_seed, rows, k, is_a);
+}
+
+void launch_v3_mine_sm121(const int8_t* a_noised, const int8_t* b_noised,
+                          const uint32_t* d_a_noise_seed, const uint32_t* d_bound_le,
+                          V3HitRecord* d_hit, int m, int n, int k, cudaStream_t stream) {
+  constexpr int STAGES = 3;
+  constexpr size_t smem_bytes = STAGES * 16384;
+  static bool attr_set = false;
+  if (!attr_set) {
+    cudaFuncSetAttribute(k_pearl_v3_mine_128x128x64_2x2<STAGES, 16>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes));
+    attr_set = true;
+  }
+  int total_ctas = (m / 128) * (n / 128);
+  k_pearl_v3_mine_128x128x64_2x2<STAGES, 16><<<total_ctas, 128, smem_bytes, stream>>>(
+      a_noised, b_noised, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
+}
+
+}  // namespace pearl

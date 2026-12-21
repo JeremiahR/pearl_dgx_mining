@@ -1,0 +1,174 @@
+#pragma once
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace pearl {
+
+constexpr int kRank = 32;
+constexpr int kPeelCols = 2 * kRank;  // 64
+constexpr int kBlockScaleGroup = 8;
+constexpr int kChunkLen1024 = 1024;
+constexpr uint8_t kHashId1024 = 3;
+constexpr int kLTileRows = 4;
+constexpr int kLTileCols = 128;
+
+// Device-resident A-side keys computed on GPU without host round-trip.
+struct DeviceAKeys {
+  uint32_t ha[8];           // BLAKE3(root_codes || root_scales; key_A)
+  uint32_t seed_a[8];       // H_"seed-A"(HA || seed_B || key_A || pA)
+  uint32_t noise_key_a[8];  // Subkey("noise-line", seed_A)
+  uint32_t jackpot_key[8];  // Subkey("jackpot", seed_A)
+};
+
+// First-winner hit record written by the GEMM kernel into pinned/device memory.
+struct alignas(64) HitRecord {
+  uint32_t found;       // 0 = none, 1 = winning tile recorded
+  uint32_t lock;        // atomicCAS claim lock
+  uint32_t m;
+  uint32_t n;
+  uint32_t k;
+  uint32_t tile_row;    // lottery tile row index (row_start = tile_row * 4)
+  uint32_t tile_col;    // lottery tile col index (col_start = tile_col * 128)
+  uint32_t ltile_rows;  // 4
+  uint32_t ltile_cols;  // 128
+  uint32_t nonce_id;    // caller's iteration/nonce counter
+  uint32_t layer_id;    // layer tag (0xFFFFFFFF for idle)
+  uint32_t pad0;
+  uint32_t jackpot[8];  // 256-bit winning jackpot digest (LE words)
+  uint32_t hash_a[8];   // HA at time of hit
+  uint32_t hash_b[8];   // HB at time of hit
+};
+
+// Precomputed per-ancestor B-side state (cached for up to 4 blocks!).
+struct PreparedB {
+  int n = 0;
+  int k = 0;
+  uint8_t ancestor_header[108] = {};
+  uint32_t key_b[8] = {};
+  uint32_t hb[8] = {};
+  uint32_t seed_b[8] = {};
+  uint32_t noise_key_b[8] = {};
+
+  // Host copies (needed ONLY if a winning tile hits to build PlainProofV4)
+  int8_t* h_b_codes = nullptr;     // n * k
+  uint16_t* h_b_scales = nullptr;  // n * (k / 8)
+
+  // Device buffers
+  int8_t* d_b_codes = nullptr;      // n * k
+  uint16_t* d_b_scales = nullptr;   // n * (k / 8)
+  uint8_t* d_b_prime = nullptr;     // n * k (FP8 E4M3)
+  uint8_t* d_f_a = nullptr;         // k * 32 (FP8 E4M3, row-major)
+  uint8_t* d_f_b = nullptr;         // k * 32 (FP8 E4M3, row-major)
+  uint8_t* d_e_b = nullptr;         // n * 32 (FP8 E4M3, row-major)
+  float* d_inv_alpha_b = nullptr;   // n (only needed for inference)
+  __nv_bfloat16* d_b_peel = nullptr;  // n * 64 (only needed for inference)
+  bool with_peel = false;
+};
+
+// Launch helpers in pearl_ops.cu:
+
+// 1. Generate valid JackpotPolicy-passing idle A codes (centered triangular int8 in [-127, 127])
+//    with constant unit BF16 scales (0x3f80) and fused exact per-row (sumsq, amax).
+void launch_fill_idle_a(int8_t* d_a_codes, float* d_sumsq, float* d_amax,
+                        int m, int k, uint64_t seed, cudaStream_t st);
+
+// 2. Fill constant BF16 unit scales (0x3f80) of length count.
+void launch_fill_unit_scales(uint16_t* d_scales, size_t count, cudaStream_t st);
+
+// 3. Pre-quantize BF16 matrix (rows x k) into int8 codes + per-8-element BF16 scales + exact (sumsq, amax).
+void launch_prequant_bf16(const __nv_bfloat16* d_in, int8_t* d_codes, uint16_t* d_scales,
+                          float* d_sumsq, float* d_amax, int rows, int k, cudaStream_t st);
+
+// 4. Pre-quantize Mia L1 tiled FP8 matrix + ue8m0 [N/32][K/32] scales into Pearl int8 + BF16 scales + exact stats.
+void launch_prequant_mia_l1_fp8(const uint8_t* d_l1_fp8, const uint8_t* d_ue8m0_scales,
+                                int8_t* d_codes, uint16_t* d_scales,
+                                float* d_sumsq, float* d_amax, int n, int k, cudaStream_t st);
+
+// 4b. Pre-quantize row-major FP8 E4M3 activations [M][K] + row-major ue8m0 [M][K/32] scales into Pearl int8 + BF16 scales.
+void launch_prequant_row_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_row,
+                             int8_t* d_codes, uint16_t* d_scales,
+                             float* d_sumsq, float* d_amax, int rows, int k, cudaStream_t st);
+
+// 5. Compute exact per-row (sumsq, amax) from existing (int8 codes, uint16_t bf16 scales).
+void launch_exact_stats(const int8_t* d_codes, const uint16_t* d_scales,
+                        float* d_sumsq, float* d_amax, int rows, int k, cudaStream_t st);
+
+// 6. GPU keyed BLAKE3 Merkle root (1024-byte leaves, bit-exact with pearl-blake3::MerkleTree).
+//    scratch needs at least 2 * ceil(num_bytes / 1024) * 32 bytes.
+void launch_merkle_root_1024(const void* d_data, size_t num_bytes, const uint32_t* d_key8,
+                             uint32_t* d_scratch_u32, uint32_t* d_root8, cudaStream_t st);
+
+// 6b. Fused dual-root GPU keyed BLAKE3 Merkle (hashes codes + scales leaves in 1 grid and finishes both roots in 1 grid).
+//     scratch needs at least 2 * (ceil(bytes_a / 1024) + ceil(bytes_b / 1024)) * 32 bytes.
+void launch_merkle_roots_pair_1024(const void* d_data_a, size_t bytes_a,
+                                   const void* d_data_b, size_t bytes_b,
+                                   const uint32_t* d_key8, uint32_t* d_scratch_u32,
+                                   uint32_t* d_root_a8, uint32_t* d_root_b8, cudaStream_t st);
+
+// 7. Derive HA, seed_A, noise_key_A, jackpot_key on GPU (1-thread kernel, zero host sync).
+void launch_finalize_a_keys(const uint32_t* d_root_codes8, const uint32_t* d_root_scales8,
+                            const uint32_t* d_key_a8, const uint32_t* d_seed_b8,
+                            uint32_t m, uint8_t hash_id_a, uint32_t h,
+                            DeviceAKeys* d_out, cudaStream_t st);
+
+// 8. Generate noise lines (num_lines x 32 FP8 E4M3, row-major) on GPU.
+void launch_generate_noise_lines(const uint32_t* d_noise_key8, uint8_t side, uint8_t factor,
+                                 uint8_t* d_out, int num_lines, cudaStream_t st);
+
+// 9. Bit-exact Pearl V4 noisy quantization:
+//    Generates E (side, factor=0) on-the-fly, computes E @ F^T using Blackwell m16n8k32 FP8 MMA,
+//    mixes alpha*X + beta*(E@F), quantizes to FP8 E4M3 with Blackwell strip rewrite.
+//    If d_peel_out != nullptr:
+//      - for side == 0 (A): writes A_peel = [beta_A * E_A, A' @ F_B] (m x 64 bf16)
+//      - for side == 1 (B): writes B_peel = [(beta_B * E_B@F_B - B') @ F_A, -beta_B * E_B] (n x 64 bf16)
+void launch_noisy_quant(const int8_t* d_codes, const uint16_t* d_scales,
+                        const float* d_sumsq, const float* d_amax,
+                        const uint32_t* d_noise_key8, uint8_t side,
+                        const uint8_t* d_f_self,   // k x 32 FP8 E4M3
+                        const uint8_t* d_f_other,  // k x 32 FP8 E4M3 (nullable if !d_peel_out)
+                        uint8_t* d_prime_out,      // rows x k FP8 E4M3
+                        uint8_t* d_e_out,          // rows x 32 FP8 E4M3 (nullable)
+                        float* d_inv_alpha_out,    // rows (nullable)
+                        __nv_bfloat16* d_peel_out, // rows x 64 bf16 (nullable)
+                        int rows, int k, cudaStream_t st);
+
+// 10. High-throughput SM121 FP8 Mining GEMM (idle mode — NO peel, NO output store!).
+//     Computes A' @ B'^T with Blackwell unit-scale kind::mxf8f6f4 (2x FP8 Tensor Core rate),
+//     folds 4x128 lottery tiles in registers, runs keyed BLAKE3 under d_a_keys->jackpot_key,
+//     and atomically records the first winning tile <= d_bound8 into d_hit.
+//     If d_snapshot_a_codes != nullptr, also copies A's codes into snapshot buffer on hit.
+void launch_mine_gemm_sm121_variant(int variant, const uint8_t* d_a_prime, const uint8_t* d_b_prime,
+                                    int m, int n, int k,
+                                    const DeviceAKeys* d_a_keys, const uint32_t* d_hash_b8,
+                                    const uint32_t* d_bound8,
+                                    uint32_t nonce_id, uint32_t layer_id,
+                                    HitRecord* d_hit,
+                                    int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
+                                    cudaStream_t st);
+
+void launch_mine_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
+                            int m, int n, int k,
+                            const DeviceAKeys* d_a_keys, const uint32_t* d_hash_b8,
+                            const uint32_t* d_bound8,
+                            uint32_t nonce_id, uint32_t layer_id,
+                            HitRecord* d_hit,
+                            int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
+                            cudaStream_t st);
+
+// 11. Inference-fused SM121 FP8 NoisyGEMM (computes lottery + BF16 peel + unscale -> BF16 D!).
+//     D[m, n] = bf16((A' @ B'^T + A_peel @ B_peel^T) * inv_alpha_a[m] * inv_alpha_b[n])
+void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
+                             const __nv_bfloat16* d_a_peel, const __nv_bfloat16* d_b_peel,
+                             const float* d_inv_alpha_a, const float* d_inv_alpha_b,
+                             __nv_bfloat16* d_out,
+                             int m, int n, int k,
+                             const DeviceAKeys* d_a_keys, const uint32_t* d_hash_b8,
+                             const uint32_t* d_bound8,
+                             uint32_t nonce_id, uint32_t layer_id,
+                             HitRecord* d_hit,
+                             int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
+                             uint16_t* d_snapshot_a_scales, const uint16_t* d_a_scales_src,
+                             cudaStream_t st);
+
+}  // namespace pearl
