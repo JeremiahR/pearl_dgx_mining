@@ -239,7 +239,7 @@ class PerynGateway:
                 print(f"peryn-gateway: connected to {host}:{port} as {user}", flush=True)
 
                 while not self._stop.is_set():
-                    line = await asyncio.wait_for(reader.readline(), timeout=240.0)
+                    line = await asyncio.wait_for(reader.readline(), timeout=120.0)
                     if not line:
                         raise ConnectionError("EOF from pool")
                     try:

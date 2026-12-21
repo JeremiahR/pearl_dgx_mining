@@ -31,10 +31,12 @@ struct RuntimeConfig {
   double max_power_w = 100.0;
   double idle_power_pct = 20.0;
   double idle_watts = 20.0;  // derived from idle_power_pct * max_power_w / 100 (or -1 if pct >= 100)
-  double max_temp_c = 82.0;
+  double max_temp_c = 78.0;  // per-rank thermal guard ceiling (cools hot Sparks without stalling cool ones)
+  double idle_resume_ms = 250.0;      // turn-gap hysteresis after inference before resuming idle mining
+  double stale_job_timeout_s = 180.0; // auto-pause idle mining if no fresh gateway job arrives
 
-  // Idle matrix dimensions (tuned for GB10 2x2 64x64/warp + L2 swizzle: 1.72ms/iter, ~80 T-MAC/s V3, ~148 TFLOP/s V4)
-  int idle_m = 2048;
+  // Idle matrix dimensions (M=4096 gives +2-4% higher E2E V3/V4 throughput with 2-stream ping-pong overlap!)
+  int idle_m = 4096;
   int idle_n = 16384;
   int idle_k = 4096;
 
@@ -48,6 +50,8 @@ struct RuntimeConfig {
   bool infer_wob = true;
   bool infer_decode = true;
   int infer_decode_stride = 2;
+  int infer_decode_max_m = 12;        // skip c=4+ batched R>=16 decode to avoid latency dilation
+  bool register_late_layers = false;  // L=20..39 skipped by CED during prefill (~1.05 GiB VRAM saved!)
 };
 
 struct MiningStats {
@@ -71,6 +75,8 @@ struct MiningStats {
   double idle_watts_cap = 0.0;
   double idle_power_pct = 0.0;
   double max_power_w = 100.0;
+  bool thermal_throttled = false;
+  double job_age_s = -1.0;
   bool gateway_connected = false;
   uint32_t cert_version = 0;
   bool infer_gateway_connected = false;

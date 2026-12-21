@@ -1,0 +1,10 @@
+{
+  "wall_s": 41.31,
+  "med_ttft_ms": 23134.9,
+  "med_ttlt_ms": 34403.4,
+  "ptok": 96052,
+  "ctok": 1814,
+  "duplex_tf": 358.51,
+  "prefill_tf": 357.53,
+  "decode_tf": 0.98
+}

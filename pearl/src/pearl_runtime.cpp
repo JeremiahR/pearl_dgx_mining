@@ -254,6 +254,7 @@ struct GatewayJob {
   uint8_t ancestors[4][108] = {};
   uint32_t num_ancestors = 0;
   uint64_t job_seq = 0;
+  double rx_s = 0.0;
 };
 
 struct PendingHit {
@@ -348,6 +349,8 @@ RuntimeConfig config_from_env(int rank) {
     c.idle_watts = c.max_power_w * 0.20;
   }
   if (const char* v = std::getenv("PEARL_MAX_TEMP_C")) c.max_temp_c = std::atof(v);
+  if (const char* v = std::getenv("PEARL_IDLE_RESUME_MS")) c.idle_resume_ms = std::max(0.0, std::atof(v));
+  if (const char* v = std::getenv("PEARL_STALE_JOB_TIMEOUT_S")) c.stale_job_timeout_s = std::max(30.0, std::atof(v));
   if (const char* v = std::getenv("PEARL_IDLE_M")) c.idle_m = std::atoi(v);
   if (const char* v = std::getenv("PEARL_IDLE_N")) c.idle_n = std::atoi(v);
   if (const char* v = std::getenv("PEARL_IDLE_K")) c.idle_k = std::atoi(v);
@@ -360,6 +363,8 @@ RuntimeConfig config_from_env(int rank) {
   if (const char* v = std::getenv("PEARL_INFER_WOB")) c.infer_wob = (std::atoi(v) != 0);
   if (const char* v = std::getenv("PEARL_DECODE_MINE")) c.infer_decode = (std::atoi(v) != 0);
   if (const char* v = std::getenv("PEARL_DECODE_LAYER_STRIDE")) c.infer_decode_stride = std::max(1, std::atoi(v));
+  if (const char* v = std::getenv("PEARL_DECODE_MAX_M")) c.infer_decode_max_m = std::max(4, std::atoi(v));
+  if (const char* v = std::getenv("PEARL_REGISTER_LATE_LAYERS")) c.register_late_layers = (std::atoi(v) != 0);
   return c;
 }
 
@@ -398,6 +403,7 @@ struct PearlRuntime::Impl {
   std::atomic<double> gpu_power_w{0.0};
   std::atomic<double> gpu_temp_c{0.0};
   std::atomic<double> idle_duty{0.0};
+  std::atomic<bool> thermal_throttled{false};
 
   // Power controller state (PI + EMA filter)
   double duty_ema = 0.18;
@@ -431,18 +437,23 @@ struct PearlRuntime::Impl {
   uint16_t* d_v3_perm = nullptr;
   uint32_t* d_v3_job_key = nullptr;
   uint32_t* d_v3_b_seed = nullptr;
-  uint32_t* d_v3_a_seed = nullptr;
+  uint32_t* d_v3_a_seed[2] = {};
   uint32_t* d_v3_bound = nullptr;
-  V3HitRecord* d_v3_hit = nullptr;
-  V3HitRecord* h_v3_hit = nullptr;
+  V3HitRecord* d_v3_hit[2] = {};
+  V3HitRecord* h_v3_hit[2] = {};
 
-  int8_t *d_ia_codes = nullptr, *d_ia_snap = nullptr, *d_ib_codes = nullptr;
+  // Ping-pong 2-stream idle pipeline (idle_prep_st overlaps A-prep with GEMM on st!)
+  cudaStream_t idle_prep_st = nullptr;
+  cudaEvent_t ev_a_ready[2] = {};
+  cudaEvent_t ev_gemm_done[2] = {};
+
+  int8_t *d_ia_codes[2] = {}, *d_ia_snap = nullptr, *d_ib_codes = nullptr;
   uint16_t *d_ia_scales = nullptr, *d_ib_scales = nullptr;
-  float *d_ia_ssq = nullptr, *d_ia_amax = nullptr, *d_ib_ssq = nullptr, *d_ib_amax = nullptr;
-  uint8_t *d_ia_prime = nullptr, *d_ib_prime = nullptr, *d_ifa = nullptr, *d_ifb = nullptr;
+  float *d_ia_ssq[2] = {}, *d_ia_amax[2] = {}, *d_ib_ssq = nullptr, *d_ib_amax = nullptr;
+  uint8_t *d_ia_prime[2] = {}, *d_ib_prime = nullptr, *d_ifa = nullptr, *d_ifb = nullptr;
   uint32_t *d_ika = nullptr, *d_ikb = nullptr, *d_isb = nullptr, *d_inkb = nullptr, *d_ihb = nullptr, *d_ibnd = nullptr;
-  uint32_t *d_irac = nullptr, *d_iras = nullptr, *d_irbc = nullptr, *d_irbs = nullptr, *d_iscr = nullptr;
-  DeviceAKeys* d_iak = nullptr;
+  uint32_t *d_irac[2] = {}, *d_iras = nullptr, *d_irbc = nullptr, *d_irbs = nullptr, *d_iscr = nullptr;
+  DeviceAKeys* d_iak[2] = {};
   HitRecord* h_ihit = nullptr;
 
   // Inference workspace (V4 FP8 — 100% pre-allocated at startup, zero-sync/zero-alloc hot path!)
@@ -538,17 +549,24 @@ struct PearlRuntime::Impl {
     auto freep = [](auto*& p) {
       if (p) { cudaFree(p); p = nullptr; }
     };
-    freep(d_ia_codes); freep(d_ia_snap); freep(d_ib_codes);
+    for (int s = 0; s < 2; ++s) {
+      freep(d_ia_codes[s]); freep(d_ia_ssq[s]); freep(d_ia_amax[s]);
+      freep(d_ia_prime[s]); freep(d_irac[s]); freep(d_iak[s]);
+      freep(d_v3_a_seed[s]); freep(d_v3_hit[s]);
+      if (h_v3_hit[s]) { cudaFreeHost(h_v3_hit[s]); h_v3_hit[s] = nullptr; }
+      if (ev_a_ready[s]) { cudaEventDestroy(ev_a_ready[s]); ev_a_ready[s] = nullptr; }
+      if (ev_gemm_done[s]) { cudaEventDestroy(ev_gemm_done[s]); ev_gemm_done[s] = nullptr; }
+    }
+    if (idle_prep_st) { cudaStreamDestroy(idle_prep_st); idle_prep_st = nullptr; }
+    freep(d_ia_snap); freep(d_ib_codes);
     freep(d_ia_scales); freep(d_ib_scales);
-    freep(d_ia_ssq); freep(d_ia_amax); freep(d_ib_ssq); freep(d_ib_amax);
-    freep(d_ia_prime); freep(d_ib_prime); freep(d_ifa); freep(d_ifb);
+    freep(d_ib_ssq); freep(d_ib_amax);
+    freep(d_ib_prime); freep(d_ifa); freep(d_ifb);
     freep(d_ika); freep(d_ikb); freep(d_isb); freep(d_inkb); freep(d_ihb); freep(d_ibnd);
-    freep(d_irac); freep(d_iras); freep(d_irbc); freep(d_irbs); freep(d_iscr);
-    freep(d_iak);
-    freep(d_v3_perm); freep(d_v3_job_key); freep(d_v3_b_seed); freep(d_v3_a_seed);
-    freep(d_v3_bound); freep(d_v3_hit);
+    freep(d_iras); freep(d_irbc); freep(d_irbs); freep(d_iscr);
+    freep(d_v3_perm); freep(d_v3_job_key); freep(d_v3_b_seed);
+    freep(d_v3_bound);
     if (h_ihit) { cudaFreeHost(h_ihit); h_ihit = nullptr; }
-    if (h_v3_hit) { cudaFreeHost(h_v3_hit); h_v3_hit = nullptr; }
 
     size_t n_layers = layers_count.load(std::memory_order_acquire);
     for (size_t i = 0; i < n_layers; ++i) {
@@ -599,6 +617,7 @@ struct PearlRuntime::Impl {
             "\"idle_iters\":%llu,\"infer_calls\":%llu,\"decode_calls\":%llu,"
             "\"gpu_power_w\":%.2f,\"gpu_temp_c\":%.1f,\"max_power_w\":%.1f,"
             "\"idle_power_pct\":%.1f,\"idle_watts_cap\":%.2f,\"idle_duty\":%.4f,"
+            "\"thermal_throttled\":%s,\"job_age_s\":%.1f,"
             "\"hits_found\":%llu,\"proofs_submitted\":%llu,\"proofs_accepted\":%llu,\"proofs_rejected\":%llu,"
             "\"infer_gateway_connected\":%s,\"infer_network\":\"%s\",\"infer_cert_version\":%u,"
             "\"infer_proofs_submitted\":%llu,\"infer_proofs_accepted\":%llu,\"infer_proofs_rejected\":%llu}\n",
@@ -612,6 +631,7 @@ struct PearlRuntime::Impl {
             (unsigned long long)st.decode_calls,
             st.gpu_power_w, st.gpu_temp_c, st.max_power_w,
             st.idle_power_pct, st.idle_watts_cap, st.idle_duty,
+            st.thermal_throttled ? "true" : "false", st.job_age_s,
             (unsigned long long)st.hits_found, (unsigned long long)st.proofs_submitted,
             (unsigned long long)st.proofs_accepted, (unsigned long long)st.proofs_rejected,
             st.infer_gateway_connected ? "true" : "false", st.infer_network.c_str(), st.infer_cert_version,
@@ -703,6 +723,7 @@ struct PearlRuntime::Impl {
                        std::memcmp(dst_job.header76, nj.header76, 76) != 0 ||
                        std::memcmp(dst_job.target32_le, nj.target32_le, 32) != 0;
         nj.job_seq = changed ? (dst_job.job_seq + 1) : dst_job.job_seq;
+        nj.rx_s = changed ? now_s() : (dst_job.rx_s > 0.0 ? dst_job.rx_s : now_s());
         dst_job = std::move(nj);
       }
     } else {
@@ -912,32 +933,41 @@ struct PearlRuntime::Impl {
       }
       return true;
     };
-    bool ok = alloc_ok(&d_ia_codes, ab) && alloc_ok(&d_ia_snap, ab) && alloc_ok(&d_ib_codes, bb) &&
+    bool ok = alloc_ok(&d_ia_codes[0], ab) && alloc_ok(&d_ia_codes[1], ab) &&
+              alloc_ok(&d_ia_snap, ab) && alloc_ok(&d_ib_codes, bb) &&
               alloc_ok(&d_ia_scales, asc * 2) && alloc_ok(&d_ib_scales, bsc * 2) &&
-              alloc_ok(&d_ia_ssq, (size_t)M * 4) && alloc_ok(&d_ia_amax, (size_t)M * 4) &&
+              alloc_ok(&d_ia_ssq[0], (size_t)M * 4) && alloc_ok(&d_ia_ssq[1], (size_t)M * 4) &&
+              alloc_ok(&d_ia_amax[0], (size_t)M * 4) && alloc_ok(&d_ia_amax[1], (size_t)M * 4) &&
               alloc_ok(&d_ib_ssq, (size_t)N * 4) && alloc_ok(&d_ib_amax, (size_t)N * 4) &&
-              alloc_ok(&d_ia_prime, ab) && alloc_ok(&d_ib_prime, bb) &&
+              alloc_ok(&d_ia_prime[0], ab) && alloc_ok(&d_ia_prime[1], ab) && alloc_ok(&d_ib_prime, bb) &&
               alloc_ok(&d_ifa, (size_t)K * 32) && alloc_ok(&d_ifb, (size_t)K * 32) &&
               alloc_ok(&d_ika, 32) && alloc_ok(&d_ikb, 32) && alloc_ok(&d_isb, 32) &&
               alloc_ok(&d_inkb, 32) && alloc_ok(&d_ihb, 32) && alloc_ok(&d_ibnd, 32) &&
-              alloc_ok(&d_irac, 32) && alloc_ok(&d_iras, 32) && alloc_ok(&d_irbc, 32) &&
-              alloc_ok(&d_irbs, 32) && alloc_ok(&d_iscr, 2 * ml * 32) &&
-              alloc_ok(&d_iak, sizeof(DeviceAKeys)) &&
+              alloc_ok(&d_irac[0], 32) && alloc_ok(&d_irac[1], 32) && alloc_ok(&d_iras, 32) &&
+              alloc_ok(&d_irbc, 32) && alloc_ok(&d_irbs, 32) && alloc_ok(&d_iscr, 2 * ml * 32) &&
+              alloc_ok(&d_iak[0], sizeof(DeviceAKeys)) && alloc_ok(&d_iak[1], sizeof(DeviceAKeys)) &&
               alloc_ok(&d_v3_perm, (size_t)K * sizeof(uint16_t)) &&
               alloc_ok(&d_v3_job_key, 32) && alloc_ok(&d_v3_b_seed, 32) &&
-              alloc_ok(&d_v3_a_seed, 32) && alloc_ok(&d_v3_bound, 32) &&
-              alloc_ok(&d_v3_hit, sizeof(V3HitRecord));
+              alloc_ok(&d_v3_a_seed[0], 32) && alloc_ok(&d_v3_a_seed[1], 32) &&
+              alloc_ok(&d_v3_bound, 32) &&
+              alloc_ok(&d_v3_hit[0], sizeof(V3HitRecord)) && alloc_ok(&d_v3_hit[1], sizeof(V3HitRecord));
     if (ok && cudaMallocHost(&h_ihit, sizeof(HitRecord)) != cudaSuccess) { h_ihit = nullptr; ok = false; }
-    if (ok && cudaMallocHost(&h_v3_hit, sizeof(V3HitRecord)) != cudaSuccess) { h_v3_hit = nullptr; ok = false; }
+    for (int s = 0; s < 2 && ok; ++s) {
+      if (cudaMallocHost(&h_v3_hit[s], sizeof(V3HitRecord)) != cudaSuccess) { h_v3_hit[s] = nullptr; ok = false; }
+      if (ok && cudaEventCreateWithFlags(&ev_a_ready[s], cudaEventDisableTiming) != cudaSuccess) ok = false;
+      if (ok && cudaEventCreateWithFlags(&ev_gemm_done[s], cudaEventDisableTiming) != cudaSuccess) ok = false;
+    }
+    if (ok && cudaStreamCreateWithFlags(&idle_prep_st, cudaStreamNonBlocking) != cudaSuccess) {
+      idle_prep_st = nullptr;
+      ok = false;
+    }
     if (!ok) {
       free_gpu();
       return false;
     }
     std::memset(h_ihit, 0, sizeof(HitRecord));
-    std::memset(h_v3_hit, 0, sizeof(V3HitRecord));
-    h_idle_b_codes.resize(bb);
-    h_idle_b_scales.assign(bsc, 0x3F80u);
-    h_v3_b_codes.resize(bb);
+    std::memset(h_v3_hit[0], 0, sizeof(V3HitRecord));
+    std::memset(h_v3_hit[1], 0, sizeof(V3HitRecord));
     launch_fill_unit_scales(d_ia_scales, asc, 0);
     launch_fill_unit_scales(d_ib_scales, bsc, 0);
     idle_alloc = true;
@@ -1012,61 +1042,94 @@ struct PearlRuntime::Impl {
       PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
 
       uint8_t raw_hb[32];
+      h_v3_b_codes.resize(bb);
       PEARL_CUDA_CHECK(cudaMemcpy(raw_hb, d_irbc, 32, cudaMemcpyDeviceToHost));
       PEARL_CUDA_CHECK(cudaMemcpy(h_v3_b_codes.data(), d_ib_codes, bb, cudaMemcpyDeviceToHost));
       pearl_v3_derive_seeds(v3_job_key, nullptr, raw_hb, M, N, job.cert_version, v3_b_seed, nullptr);
       PEARL_CUDA_CHECK(cudaMemcpyAsync(d_v3_b_seed, v3_b_seed, 32, cudaMemcpyHostToDevice, st));
       launch_v3_noise_add(d_ib_codes, reinterpret_cast<int8_t*>(d_ib_prime), d_v3_perm,
                           d_v3_b_seed, N, K, false, st);
+      PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
       v3_b_ready = true;
     }
 
-    // Run 1 iter per hit-check (keeps d_ia_codes intact on hit & <2ms preemption latency!)
-    const double t0 = now_s();
-    int iters_done = 0;
-    for (int it = 0; it < max_iters; ++it) {
-      PEARL_CUDA_CHECK(cudaMemsetAsync(d_v3_hit, 0, sizeof(V3HitRecord), st));
-      uint64_t a_rng = (uint64_t(cfg.rank) << 56) ^ (idle_nonce++ * 0x9e3779b97f4a7c15ull);
-      launch_v3_fill_i8(d_ia_codes, M, K, a_rng, st);
-      launch_merkle_root_1024(reinterpret_cast<const uint8_t*>(d_ia_codes), ab,
-                              d_v3_job_key, d_iscr, d_irac, st);
-      launch_v3_derive_a_seed(d_irac, d_v3_b_seed, M, job.cert_version, d_v3_a_seed, st);
-      launch_v3_noise_add(d_ia_codes, reinterpret_cast<int8_t*>(d_ia_prime), d_v3_perm,
-                          d_v3_a_seed, M, K, true, st);
-      launch_v3_mine_sm121(reinterpret_cast<const int8_t*>(d_ia_prime),
-                           reinterpret_cast<const int8_t*>(d_ib_prime),
-                           d_v3_a_seed, d_v3_bound, d_v3_hit, M, N, K, st);
-      PEARL_CUDA_CHECK(cudaMemcpyAsync(h_v3_hit, d_v3_hit, sizeof(V3HitRecord), cudaMemcpyDeviceToHost, st));
-      PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
-      ++iters_done;
-
-      if (h_v3_hit->found) {
-        hits_found.fetch_add(1, std::memory_order_relaxed);
-        // Limit queue depth to 4 so we don't hoard stale proofs if pool diff is very easy
-        bool enqueue = true;
+    auto submit_v3_hit = [&](int slot) {
+      hits_found.fetch_add(1, std::memory_order_relaxed);
+      bool enqueue = true;
+      {
+        std::lock_guard<std::mutex> lk(hit_mu);
+        if (hit_q.size() >= 4) enqueue = false;
+      }
+      if (enqueue) {
+        PendingHit ph;
+        ph.job = job;
+        ph.is_v3 = true;
+        ph.is_idle = true;
+        ph.v3_m = M;
+        ph.v3_n = N;
+        ph.v3_k = K;
+        ph.v3_hit = *h_v3_hit[slot];
+        ph.a_codes.resize(ab);
+        ph.b_codes_copy = h_v3_b_codes;
+        PEARL_CUDA_CHECK(cudaMemcpy(ph.a_codes.data(), d_ia_codes[slot], ab, cudaMemcpyDeviceToHost));
         {
           std::lock_guard<std::mutex> lk(hit_mu);
-          if (hit_q.size() >= 4) enqueue = false;
+          hit_q.push_back(std::move(ph));
         }
-        if (enqueue) {
-          PendingHit ph;
-          ph.job = job;
-          ph.is_v3 = true;
-          ph.is_idle = true;
-          ph.v3_m = M;
-          ph.v3_n = N;
-          ph.v3_k = K;
-          ph.v3_hit = *h_v3_hit;
-          ph.a_codes.resize(ab);
-          ph.b_codes_copy = h_v3_b_codes;
-          PEARL_CUDA_CHECK(cudaMemcpy(ph.a_codes.data(), d_ia_codes, ab, cudaMemcpyDeviceToHost));
-          {
-            std::lock_guard<std::mutex> lk(hit_mu);
-            hit_q.push_back(std::move(ph));
+        hit_cv.notify_one();
+      }
+    };
+
+    auto prep_v3_a = [&](int slot) {
+      PEARL_CUDA_CHECK(cudaMemsetAsync(d_v3_hit[slot], 0, sizeof(V3HitRecord), idle_prep_st));
+      uint64_t a_rng = (uint64_t(cfg.rank) << 56) ^ (idle_nonce++ * 0x9e3779b97f4a7c15ull);
+      launch_v3_fill_i8(d_ia_codes[slot], M, K, a_rng, idle_prep_st);
+      launch_merkle_root_1024(reinterpret_cast<const uint8_t*>(d_ia_codes[slot]), ab,
+                              d_v3_job_key, d_iscr, d_irac[slot], idle_prep_st);
+      launch_v3_derive_a_seed(d_irac[slot], d_v3_b_seed, M, job.cert_version, d_v3_a_seed[slot], idle_prep_st);
+      launch_v3_noise_add(d_ia_codes[slot], reinterpret_cast<int8_t*>(d_ia_prime[slot]), d_v3_perm,
+                          d_v3_a_seed[slot], M, K, true, idle_prep_st);
+      PEARL_CUDA_CHECK(cudaEventRecord(ev_a_ready[slot], idle_prep_st));
+    };
+
+    // Ping-pong 2-stream V3 idle loop: overlaps A-prep on idle_prep_st with GEMM on st (zero per-iter sync stall!)
+    const double t0 = now_s();
+    int iters_done = 0;
+    bool hit_found = false;
+    bool pending_slot[2] = {false, false};
+    prep_v3_a(0);
+    for (int it = 0; it < max_iters; ++it) {
+      const int cur = it & 1;
+      const int nxt = cur ^ 1;
+      PEARL_CUDA_CHECK(cudaStreamWaitEvent(st, ev_a_ready[cur], 0));
+      launch_v3_mine_sm121(reinterpret_cast<const int8_t*>(d_ia_prime[cur]),
+                           reinterpret_cast<const int8_t*>(d_ib_prime),
+                           d_v3_a_seed[cur], d_v3_bound, d_v3_hit[cur], M, N, K, st);
+      PEARL_CUDA_CHECK(cudaMemcpyAsync(h_v3_hit[cur], d_v3_hit[cur], sizeof(V3HitRecord), cudaMemcpyDeviceToHost, st));
+      PEARL_CUDA_CHECK(cudaEventRecord(ev_gemm_done[cur], st));
+      pending_slot[cur] = true;
+      ++iters_done;
+
+      if (it + 1 < max_iters) {
+        if (pending_slot[nxt]) {
+          PEARL_CUDA_CHECK(cudaEventSynchronize(ev_gemm_done[nxt]));
+          pending_slot[nxt] = false;
+          if (h_v3_hit[nxt]->found) {
+            submit_v3_hit(nxt);
+            hit_found = true;
+            break;
           }
-          hit_cv.notify_one();
         }
-        break;
+        prep_v3_a(nxt);
+      }
+    }
+    PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
+    if (!hit_found) {
+      for (int s = 0; s < 2; ++s) {
+        if (pending_slot[s] && h_v3_hit[s]->found) {
+          submit_v3_hit(s);
+          break;
+        }
       }
     }
     const double tnow = now_s();
@@ -1101,7 +1164,29 @@ struct PearlRuntime::Impl {
     const double cap_w = idle_watts_cap.load(std::memory_order_relaxed);
     if (cap_w == 0.0) {
       idle_duty.store(0.0, std::memory_order_relaxed);
+      thermal_throttled.store(false, std::memory_order_relaxed);
       return 50;
+    }
+
+    // Agentic turn-gap hysteresis: avoid firing idle bursts right between back-to-back tool/chat turns
+    const double t_chk = now_s();
+    const double last_inf = last_infer_call_s.load(std::memory_order_acquire);
+    if (cfg.idle_resume_ms > 0.0 && last_inf > 0.0 && (t_chk - last_inf) * 1e3 < cfg.idle_resume_ms) {
+      return 25;
+    }
+
+    // Per-rank thermal guard: protects hotter Sparks (e.g. spark-3/4) independently without stalling cooler ones!
+    const double local_tc = gpu_temp_c.load(std::memory_order_relaxed);
+    int effective_iters = std::max(1, max_iters);
+    if (local_tc >= cfg.max_temp_c + 2.0) {
+      thermal_throttled.store(true, std::memory_order_relaxed);
+      idle_duty.store(0.0, std::memory_order_relaxed);
+      return (cfg.rank == 0) ? 20 : 0;
+    } else if (local_tc >= cfg.max_temp_c) {
+      thermal_throttled.store(true, std::memory_order_relaxed);
+      effective_iters = std::max(1, max_iters / 2);
+    } else {
+      thermal_throttled.store(false, std::memory_order_relaxed);
     }
 
     GatewayJob job;
@@ -1119,16 +1204,21 @@ struct PearlRuntime::Impl {
         idle_duty.store(0.0, std::memory_order_relaxed);
         return 50;
       }
+      // Stale-job guard: never burn GPU power hashing a wedged/dead pool template
+      if (cur_job.rx_s > 0.0 && (t_chk - cur_job.rx_s) > cfg.stale_job_timeout_s) {
+        idle_duty.store(0.0, std::memory_order_relaxed);
+        return 200;
+      }
       job = cur_job;
     }
 
     if (!ensure_idle_alloc()) return 250;
 
     if (job.cert_version == 3) {
-      return run_idle_v3_slice(job, st, max_iters);
+      return run_idle_v3_slice(job, st, effective_iters);
     }
 
-    // ---- V4 FP8 Idle Path ----
+    // ---- V4 FP8 Idle Path (2-stream ping-pong pipelined) ----
     const int M = cfg.idle_m, N = cfg.idle_n, K = cfg.idle_k;
     const size_t ab = (size_t)M * K, bb = (size_t)N * K;
     const size_t asc = (size_t)M * (K / 8), bsc = (size_t)N * (K / 8);
@@ -1147,6 +1237,8 @@ struct PearlRuntime::Impl {
       PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
 
       uint8_t h_rbc[32], h_rbs[32], hb[32], sb[32], nkb[32];
+      h_idle_b_codes.resize(bb);
+      h_idle_b_scales.assign(bsc, 0x3F80u);
       PEARL_CUDA_CHECK(cudaMemcpy(h_rbc, d_irbc, 32, cudaMemcpyDeviceToHost));
       PEARL_CUDA_CHECK(cudaMemcpy(h_rbs, d_irbs, 32, cudaMemcpyDeviceToHost));
       PEARL_CUDA_CHECK(cudaMemcpy(h_idle_b_codes.data(), d_ib_codes, bb, cudaMemcpyDeviceToHost));
@@ -1162,6 +1254,7 @@ struct PearlRuntime::Impl {
       launch_generate_noise_lines(d_inkb, 1, 1, d_ifb, K, st);
       launch_noisy_quant(d_ib_codes, nullptr, d_ib_ssq, d_ib_amax, d_inkb, 1, d_ifb, nullptr,
                          d_ib_prime, nullptr, nullptr, nullptr, N, K, st);
+      PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
       idle_b_ready = true;
     }
 
@@ -1173,34 +1266,55 @@ struct PearlRuntime::Impl {
       PEARL_CUDA_CHECK(cudaMemcpyAsync(d_ika, ka, 32, cudaMemcpyHostToDevice, st));
       PEARL_CUDA_CHECK(cudaMemcpyAsync(d_ibnd, bnd, 32, cudaMemcpyHostToDevice, st));
       launch_merkle_root_1024(d_ia_scales, asc * 2, d_ika, d_iscr, d_iras, st);
+      PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
       idle_a_scales_ready = true;
     }
 
-    const double t0 = now_s();
-    for (int it = 0; it < max_iters; ++it) {
+    auto prep_v4_a = [&](int slot) {
       uint64_t a_seed = (uint64_t(cfg.rank) << 56) ^ (idle_nonce++ * 0x9e3779b97f4a7c15ull);
-      launch_fill_idle_a(d_ia_codes, d_ia_ssq, d_ia_amax, M, K, a_seed, st);
-      launch_merkle_root_1024(d_ia_codes, ab, d_ika, d_iscr, d_irac, st);
-      launch_finalize_a_keys(d_irac, d_iras, d_ika, d_isb, M, kHashId1024, 4, d_iak, st);
-      launch_noisy_quant(d_ia_codes, nullptr, d_ia_ssq, d_ia_amax, d_iak->noise_key_a, 0, d_ifa, nullptr,
-                         d_ia_prime, nullptr, nullptr, nullptr, M, K, st);
-      launch_mine_gemm_sm121(d_ia_prime, d_ib_prime, M, N, K, d_iak, d_ihb, d_ibnd,
-                             uint32_t(idle_nonce), 0xFFFFFFFFu, h_ihit, d_ia_snap, d_ia_codes, st);
+      launch_fill_idle_a(d_ia_codes[slot], d_ia_ssq[slot], d_ia_amax[slot], M, K, a_seed, idle_prep_st);
+      launch_merkle_root_1024(d_ia_codes[slot], ab, d_ika, d_iscr, d_irac[slot], idle_prep_st);
+      launch_finalize_a_keys(d_irac[slot], d_iras, d_ika, d_isb, M, kHashId1024, 4, d_iak[slot], idle_prep_st);
+      launch_noisy_quant(d_ia_codes[slot], nullptr, d_ia_ssq[slot], d_ia_amax[slot],
+                         d_iak[slot]->noise_key_a, 0, d_ifa, nullptr,
+                         d_ia_prime[slot], nullptr, nullptr, nullptr, M, K, idle_prep_st);
+      PEARL_CUDA_CHECK(cudaEventRecord(ev_a_ready[slot], idle_prep_st));
+    };
+
+    const double t0 = now_s();
+    prep_v4_a(0);
+    for (int it = 0; it < effective_iters; ++it) {
+      const int cur = it & 1;
+      const int nxt = cur ^ 1;
+      PEARL_CUDA_CHECK(cudaStreamWaitEvent(st, ev_a_ready[cur], 0));
+      launch_mine_gemm_sm121(d_ia_prime[cur], d_ib_prime, M, N, K, d_iak[cur], d_ihb, d_ibnd,
+                             uint32_t(idle_nonce), 0xFFFFFFFFu, h_ihit, d_ia_snap, d_ia_codes[cur], st);
+      PEARL_CUDA_CHECK(cudaEventRecord(ev_gemm_done[cur], st));
+      if (it + 1 < effective_iters) {
+        if (it >= 1) PEARL_CUDA_CHECK(cudaStreamWaitEvent(idle_prep_st, ev_gemm_done[nxt], 0));
+        prep_v4_a(nxt);
+      }
     }
     PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
     const double tnow = now_s();
     const double work_ms = (tnow - t0) * 1e3;
     last_work_s = tnow;
 
-    const double batch_tf = double(max_iters) * 2.0 * double(M) * double(N) * double(K) * 1e-12;
-    idle_iters.fetch_add(uint64_t(max_iters), std::memory_order_relaxed);
+    const double batch_tf = double(effective_iters) * 2.0 * double(M) * double(N) * double(K) * 1e-12;
+    idle_iters.fetch_add(uint64_t(effective_iters), std::memory_order_relaxed);
     double prev_itf = idle_tflops_done.load(std::memory_order_relaxed);
     idle_tflops_done.store(prev_itf + batch_tf, std::memory_order_relaxed);
 
+    work_ms_accum += work_ms;
     if (tnow - last_rate_window_s >= 1.0) {
+      double dt = tnow - last_rate_window_s;
       double cur_tot = idle_tflops_done.load(std::memory_order_relaxed) +
                        infer_tflops_done.load(std::memory_order_relaxed);
-      recent_tflops_s.store((cur_tot - last_rate_tflops) / (tnow - last_rate_window_s), std::memory_order_relaxed);
+      recent_tflops_s.store((cur_tot - last_rate_tflops) / dt, std::memory_order_relaxed);
+      if (cfg.rank != 0) {
+        idle_duty.store(std::clamp((work_ms_accum * 1e-3) / dt, 0.0, 1.0), std::memory_order_relaxed);
+      }
+      work_ms_accum = 0.0;
       last_rate_tflops = cur_tot;
       last_rate_window_s = tnow;
     }
@@ -1227,6 +1341,7 @@ struct PearlRuntime::Impl {
       hit_cv.notify_one();
     }
 
+    if (cfg.rank != 0) return 0;
     return apply_power_controller(work_ms, tnow);
   }
 
@@ -1682,7 +1797,7 @@ struct PearlRuntime::Impl {
     if (!dec_job_ready.load(std::memory_order_acquire)) return false;
     size_t n_layers = layers_count.load(std::memory_order_acquire);
     if (handle < 0 || (size_t)handle >= n_layers) return false;
-    if (m < 4 || (m % 4) != 0) return false;
+    if (m < 4 || m > cfg.infer_decode_max_m || (m % 4) != 0) return false;
 
     InferLayer* L = layers[handle].get();
     if (!L || !L->b_ready.load(std::memory_order_acquire)) return false;
@@ -1774,9 +1889,11 @@ struct PearlRuntime::Impl {
     s.idle_watts_cap = idle_watts_cap.load(std::memory_order_relaxed);
     s.idle_power_pct = idle_power_pct.load(std::memory_order_relaxed);
     s.max_power_w = cfg.max_power_w;
+    s.thermal_throttled = thermal_throttled.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(job_mu);
     s.gateway_connected = gw_connected;
     s.cert_version = cur_job.valid ? cur_job.cert_version : 0;
+    s.job_age_s = (cur_job.valid && cur_job.rx_s > 0.0) ? std::max(0.0, now_s() - cur_job.rx_s) : -1.0;
     if (cur_job.valid && cur_job.cert_version == 4) {
       s.infer_gateway_connected = gw_connected;
       s.infer_cert_version = 4;

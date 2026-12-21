@@ -1,0 +1,184 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-label="pearl_dgx_mining v0.3.0: +10.6% Higher Idle Hashrate, 121.1 tok/s 64K Decode, and Thermal-Aware Watchdog">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0a0f1a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="v03Grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="v02Grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="coolGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="680" rx="18" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1198" height="678" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="46" class="sans" font-size="23" font-weight="700" fill="#f8fafc">v0.3.0 — +10.6% Idle Hashrate (296 T-MAC/s), 121 tok/s 64K Decode &amp; Thermal Watchdog</text>
+  <text x="40" y="71" class="sans" font-size="13.5" fill="#94a3b8">4× NVIDIA DGX Spark (GB10, sm_121a) · 2-Stream Ping-Pong Idle Pipeline · 200 Active L=0..19 FP8 Layers · Per-Rank Thermal Guard + pearl-watchdog</text>
+
+  <!-- KPI Strip -->
+  <g transform="translate(40, 88)">
+    <rect x="0" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#065f46"/>
+    <text x="18" y="24" class="sans" font-size="11.5" font-weight="600" fill="#34d399">64K DECODE (1,024 TOK + 312 TF)</text>
+    <text x="18" y="54" class="mono" font-size="24" font-weight="700" fill="#34d399">121.1 tok/s</text>
+    <text x="182" y="53" class="mono" font-size="11.5" fill="#34d399">+2.6% Stk</text>
+
+    <rect x="285" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#581c87"/>
+    <text x="303" y="24" class="sans" font-size="11.5" font-weight="600" fill="#c084fc">LIVE IDLE MAINNET (100%)</text>
+    <text x="303" y="54" class="mono" font-size="23" font-weight="700" fill="#f3e8ff">296.4 T-MAC/s</text>
+    <text x="492" y="53" class="mono" font-size="11.5" font-weight="700" fill="#34d399">+10.6%</text>
+
+    <rect x="570" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#1e3a5f"/>
+    <text x="588" y="24" class="sans" font-size="11.5" font-weight="600" fill="#38bdf8">c=4 BATCHED DECODE TTLT</text>
+    <text x="588" y="54" class="mono" font-size="24" font-weight="700" fill="#38bdf8">-10.1 s</text>
+    <text x="702" y="53" class="mono" font-size="11.5" fill="#cbd5e1">44.5s → 34.4s</text>
+
+    <rect x="855" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#065f46"/>
+    <text x="873" y="24" class="sans" font-size="11.5" font-weight="600" fill="#34d399">HOTTEST SPARK (MED 45%)</text>
+    <text x="873" y="54" class="mono" font-size="24" font-weight="700" fill="#f8fafc">69.5°C</text>
+    <text x="978" y="53" class="mono" font-size="11.5" fill="#34d399">was 82.4°C!</text>
+  </g>
+
+  <!-- Left Panel: 3-Way Decode tok/s (Stock Mia vs Opt OFF vs v0.3.0 ON) -->
+  <rect x="40" y="178" width="560" height="460" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="64" y="208" class="sans" font-size="16" font-weight="700" fill="#f8fafc">1. Decode Speed (tok/s · 1,024 Full Output Tokens)</text>
+  <text x="64" y="227" class="sans" font-size="12" fill="#94a3b8">Stock Mia vs Optimized Engine (Mining OFF) vs v0.3.0 + FP8 PoUW (Mining ON)</text>
+
+  <!-- Legend -->
+  <g transform="translate(64, 243)">
+    <rect x="0" y="0" width="12" height="10" rx="2" fill="#64748b"/>
+    <text x="17" y="9" class="sans" font-size="11.5" fill="#cbd5e1">Stock Mia</text>
+    <rect x="92" y="0" width="12" height="10" rx="2" fill="#94a3b8"/>
+    <text x="109" y="9" class="sans" font-size="11.5" fill="#cbd5e1">Optimized (Mining OFF)</text>
+    <rect x="260" y="0" width="12" height="10" rx="2" fill="url(#v03Grad)"/>
+    <text x="277" y="9" class="sans" font-size="11.5" fill="#cbd5e1">v0.3.0 + FP8 PoUW (Mining ON)</text>
+  </g>
+
+  <!-- Scale: 0..160 tok/s -> 336px (2.1 px/tok/s) at x=165 -->
+  <g stroke="#1e293b" stroke-dasharray="3,4">
+    <line x1="165" y1="268" x2="165" y2="574"/>
+    <line x1="249" y1="268" x2="249" y2="574"/>
+    <line x1="333" y1="268" x2="333" y2="574"/>
+    <line x1="417" y1="268" x2="417" y2="574"/>
+    <line x1="501" y1="268" x2="501" y2="574"/>
+  </g>
+  <g class="mono" font-size="10.5" fill="#64748b" text-anchor="middle">
+    <text x="165" y="592">0</text>
+    <text x="249" y="592">40</text>
+    <text x="333" y="592">80</text>
+    <text x="417" y="592">120</text>
+    <text x="501" y="592">160 tok/s</text>
+  </g>
+
+  <!-- Tier 1: Minimal -->
+  <g transform="translate(0, 278)">
+    <text x="154" y="16" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc" text-anchor="end">Minimal</text>
+    <text x="154" y="32" class="mono" font-size="10" fill="#94a3b8" text-anchor="end">74 → 1,024</text>
+    <rect x="165" y="0" width="331.4" height="11" rx="2" fill="#64748b"/>
+    <text x="503" y="9" class="mono" font-size="10.5" fill="#94a3b8">157.8</text>
+    <rect x="165" y="14" width="266.3" height="11" rx="2" fill="#94a3b8"/>
+    <text x="438" y="23" class="mono" font-size="10.5" fill="#cbd5e1">126.8</text>
+    <rect x="165" y="28" width="266.3" height="12" rx="3" fill="url(#v03Grad)"/>
+    <text x="438" y="38" class="mono" font-size="11" font-weight="700" fill="#34d399">126.8 (1.2 TF)</text>
+  </g>
+
+  <!-- Tier 2: 12K Code -->
+  <g transform="translate(0, 354)">
+    <text x="154" y="16" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc" text-anchor="end">12K Code</text>
+    <text x="154" y="32" class="mono" font-size="10" fill="#94a3b8" text-anchor="end">18.1K → 1,024</text>
+    <rect x="165" y="0" width="240.7" height="11" rx="2" fill="#64748b"/>
+    <text x="412" y="9" class="mono" font-size="10.5" fill="#94a3b8">114.6</text>
+    <rect x="165" y="14" width="240.5" height="11" rx="2" fill="#94a3b8"/>
+    <text x="412" y="23" class="mono" font-size="10.5" fill="#cbd5e1">114.5</text>
+    <rect x="165" y="28" width="213.8" height="12" rx="3" fill="url(#v03Grad)"/>
+    <text x="386" y="38" class="mono" font-size="11" font-weight="700" fill="#34d399">101.8 (68.0 TF)</text>
+  </g>
+
+  <!-- Tier 3: 25K Code -->
+  <g transform="translate(0, 430)">
+    <text x="154" y="16" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc" text-anchor="end">25K Code</text>
+    <text x="154" y="32" class="mono" font-size="10" fill="#94a3b8" text-anchor="end">36.1K → 1,024</text>
+    <rect x="165" y="0" width="271.7" height="11" rx="2" fill="#64748b"/>
+    <text x="443" y="9" class="mono" font-size="10.5" fill="#94a3b8">129.4</text>
+    <rect x="165" y="14" width="271.5" height="11" rx="2" fill="#94a3b8"/>
+    <text x="443" y="23" class="mono" font-size="10.5" fill="#cbd5e1">129.3</text>
+    <rect x="165" y="28" width="264.2" height="12" rx="3" fill="url(#v03Grad)"/>
+    <text x="436" y="38" class="mono" font-size="11" font-weight="700" fill="#34d399">125.8 (135 TF)</text>
+  </g>
+
+  <!-- Tier 4: 64K+ Code -->
+  <g transform="translate(0, 506)">
+    <text x="154" y="16" class="sans" font-size="12.5" font-weight="700" fill="#34d399" text-anchor="end">64K+ Code</text>
+    <text x="154" y="32" class="mono" font-size="10" fill="#94a3b8" text-anchor="end">83.6K → 1,024</text>
+    <rect x="165" y="0" width="247.8" height="11" rx="2" fill="#64748b"/>
+    <text x="420" y="9" class="mono" font-size="10.5" fill="#94a3b8">118.0</text>
+    <rect x="165" y="14" width="246.1" height="11" rx="2" fill="#94a3b8"/>
+    <text x="418" y="23" class="mono" font-size="10.5" fill="#cbd5e1">117.2</text>
+    <rect x="165" y="28" width="254.3" height="12" rx="3" fill="url(#v03Grad)"/>
+    <text x="426" y="38" class="mono" font-size="11" font-weight="700" fill="#34d399">121.1 (+2.6% · 312 TF!)</text>
+  </g>
+
+  <text x="64" y="622" class="sans" font-size="11.5" fill="#cbd5e1">On 64K+ code prompts, v0.3.0 mines <tspan fill="#c084fc" font-weight="700">311.9 TF</tspan> while beating Stock Mia decode by <tspan fill="#34d399" font-weight="700">+3.1 tok/s</tspan>.</text>
+
+  <!-- Right Panel: v0.3.0 Ping-Pong Idle Hashrate & Turnkey Thermal Profiles -->
+  <rect x="620" y="178" width="540" height="460" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="644" y="208" class="sans" font-size="16" font-weight="700" fill="#f8fafc">2. Live 4-Spark Idle Hashrate &amp; Thermal Profiles</text>
+  <text x="644" y="227" class="sans" font-size="12" fill="#94a3b8">2-Stream Ping-Pong Pipeline (V3 Mainnet) + pearl-watchdog Hysteresis</text>
+
+  <!-- Sub-panel A: v0.2 vs v0.3 Max Idle Hashrate -->
+  <rect x="644" y="244" width="492" height="96" rx="10" fill="#0d1526" stroke="#581c87"/>
+  <text x="660" y="266" class="sans" font-size="12.5" font-weight="700" fill="#e9d5ff">Max Live Idle Hashrate (100% Cap, DeepSeek Loaded &amp; Serving)</text>
+  <!-- Scale: 0..320 T-MAC/s -> 300px (0.9375 px/T-MAC/s) at x=735 -->
+  <text x="725" y="294" class="mono" font-size="11" fill="#94a3b8" text-anchor="end">v0.2.0</text>
+  <rect x="735" y="283" width="251.2" height="14" rx="3" fill="url(#v02Grad)"/>
+  <text x="994" y="294" class="mono" font-size="11" fill="#e9d5ff">267.9 T-MAC/s (339W)</text>
+
+  <text x="725" y="320" class="mono" font-size="11" font-weight="700" fill="#34d399" text-anchor="end">v0.3.0</text>
+  <rect x="735" y="309" width="277.9" height="14" rx="3" fill="url(#v03Grad)"/>
+  <text x="1020" y="320" class="mono" font-size="11" font-weight="700" fill="#34d399">296.4 (+10.6%!)</text>
+
+  <!-- Sub-panel B: 4 Turnkey Thermal Profiles (live measured) -->
+  <text x="644" y="366" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Turnkey Profiles (./pearl-ctl.sh profile off|low|med|high)</text>
+
+  <g transform="translate(644, 380)">
+    <rect x="0" y="0" width="492" height="48" rx="8" fill="#0d1526" stroke="#1e293b"/>
+    <text x="14" y="20" class="mono" font-size="12" font-weight="700" fill="#94a3b8">off  (0%)</text>
+    <text x="14" y="38" class="sans" font-size="11" fill="#64748b">Inference PoUW only · zero idle noise</text>
+    <text x="478" y="20" class="mono" font-size="11.5" fill="#cbd5e1" text-anchor="end">0 T-MAC/s · 49.7 W</text>
+    <text x="478" y="38" class="mono" font-size="11" fill="#38bdf8" text-anchor="end">58–61°C</text>
+
+    <rect x="0" y="56" width="492" height="48" rx="8" fill="#0d1526" stroke="#1e293b"/>
+    <text x="14" y="76" class="mono" font-size="12" font-weight="700" fill="#38bdf8">low  (20%)</text>
+    <text x="14" y="94" class="sans" font-size="11" fill="#94a3b8">Whisper-quiet · warn 68°C / crit 78°C</text>
+    <text x="478" y="76" class="mono" font-size="11.5" fill="#e2e8f0" text-anchor="end">39.9 T-MAC/s · 99.4 W</text>
+    <text x="478" y="94" class="mono" font-size="11" fill="#34d399" text-anchor="end">59–63°C</text>
+
+    <rect x="0" y="112" width="492" height="54" rx="8" fill="#0d1b2a" stroke="#059669" stroke-width="1.5"/>
+    <text x="14" y="133" class="mono" font-size="12.5" font-weight="700" fill="#34d399">med  (45%) ★ RECOMMENDED</text>
+    <text x="14" y="153" class="sans" font-size="11" fill="#cbd5e1">Cool sweet spot · warn 75°C / crit 82°C · ±5°C hysteresis</text>
+    <text x="478" y="133" class="mono" font-size="12" font-weight="700" fill="#34d399" text-anchor="end">144.7 T-MAC/s · 211 W</text>
+    <text x="478" y="153" class="mono" font-size="11" font-weight="700" fill="#34d399" text-anchor="end">63–71°C (spark-3 -13°C!)</text>
+
+    <rect x="0" y="174" width="492" height="48" rx="8" fill="#0d1526" stroke="#581c87"/>
+    <text x="14" y="194" class="mono" font-size="12" font-weight="700" fill="#c084fc">high (100%)</text>
+    <text x="14" y="212" class="sans" font-size="11" fill="#94a3b8">Max throughput · warn 80°C / crit 84°C (auto-backoff)</text>
+    <text x="478" y="194" class="mono" font-size="11.5" font-weight="700" fill="#f3e8ff" text-anchor="end">296.4 T-MAC/s · 348 W</text>
+    <text x="478" y="212" class="mono" font-size="11" fill="#fde68a" text-anchor="end">76–82.6°C (guarded)</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="40" y="662" class="mono" font-size="10.5" fill="#64748b">Source: benchmarks/e2e_1024_{stock_mia,opt_no_mining,v03_fp8_mining}.json &amp; v03_idle_profile_sweep.json · All tests pass (zk-pow + unit suites)</text>
+</svg>

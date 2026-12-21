@@ -4,6 +4,23 @@ All notable changes to **`pearl_dgx_mining`** are documented in this file.
 
 ---
 
+## [0.3.0] — 2026-12-22
+
+### Added — Maximum Hashrate, Turnkey Thermal Profiles & Self-Healing Watchdog
+- **+10.6% Higher Live 4-Spark Idle Hashrate (`267.9 → 296.4 T-MAC/s` = `592.9 TOP/s` V3 Mainnet):**
+  - Implemented a **2-stream ping-pong async idle pipeline** (`idle_prep_st` + `st` with double-buffered A-slots and `ev_a_ready`/`ev_gemm_done` events) in [`pearl/src/pearl_runtime.cpp`](pearl/src/pearl_runtime.cpp) for **both V3 INT7 and V4 FP8**, overlapping `fill + Merkle + seed + noise` behind the active Tensor Core GEMM with zero per-iteration `cudaStreamSynchronize` stalls (`+7.7%` better cluster Watt efficiency: `0.790 → 0.851 T-MAC/s per W`).
+  - Default `PEARL_IDLE_M=4096` for higher E2E GEMM amortization (`start.sh`, `pearl.conf.example`).
+- **64K+ Decode Faster Than Stock Mia (`121.1 tok/s` vs `118.0 tok/s`) & `-10.1 s` Faster `c=4` Batched Mixed Decode:**
+  - Trimmed unused CED-skipped `L=20..39` layers (`PEARL_REGISTER_LATE_LAYERS=0`, registering 200 active `L=0..19` FP8 layers/Spark while retaining **100% of dense FP8 prefill FLOPs = `311.88 TF` on 83.6K prompts**), reclaiming `~0.7–1.0 GiB` unified memory per Spark.
+  - Added `PEARL_DECODE_MAX_M=12` (mines single-user & small-batch `R = 4, 8, 12` CUDA-graph steps while letting `c=4+` `R >= 16` batches fly on stock GEMV), slashing `c=4` high-util mixed median TTLT from **`44.5 s → 34.4 s` (`-10.1 s`, `-22.6%`)** while keeping `358.5 TF` mined.
+- **Per-Rank Thermal Guard + Lightweight `pearl-watchdog.py` Daemon & Turnkey `off / low / med / high` Profiles:**
+  - Fixed the hot-cluster imbalance where faster-boosting Sparks (`spark-3`/`spark-4` at `2405 MHz` vs `spark-1/2` at `2185 MHz`) hit `82.4°C / 80 W` while `rank 0` regulated only its own power. Every rank now enforces its own `PEARL_MAX_TEMP_C` guard independently without stalling cooler Sparks (`spark-3` dropped `-13°C` to `69.5°C` on `med`).
+  - Added [`scripts/pearl-watchdog.py`](scripts/pearl-watchdog.py) (`--install-systemd` for `pearl-watchdog.service`) + unit suite [`scripts/test_pearl_watchdog.py`](scripts/test_pearl_watchdog.py) + `./pearl-ctl.sh profile <off|low|med|high>` (`med` = `45%` Recommended sweet spot: `144.7 T-MAC/s`, `211 W`, `63–71°C`), featuring `±5°C` hysteresis thermal backoff/recovery, manual-slider non-interference, and non-invasive gateway self-healing (restarts wedged gateway without restarting the 106 GiB LLM engine).
+  - Added `PEARL_IDLE_RESUME_MS=250` agentic turn-gap hysteresis, `PEARL_STALE_JOB_TIMEOUT_S=180` runtime stale-job auto-pause, and tightened `scripts/peryn-gateway.py` silent-hang timeout from `240 s → 120 s`.
+- **New Benchmark Artifacts & Visual:** `assets/v03-hashrate-and-thermals.svg`, `benchmarks/e2e_1024_v03_fp8_mining.json`, `benchmarks/v03_c4_mixed_check.json`, `benchmarks/v03_idle_profile_sweep.json`.
+
+---
+
 ## [0.2.1] — 2026-12-22
 
 ### Added — 2×2 Factorial Economic Crossover Benchmark & Empirical Switch-Off Study

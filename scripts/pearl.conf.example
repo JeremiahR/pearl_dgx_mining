@@ -22,19 +22,23 @@ PEARL_GATEWAY_BRIDGE_HOST=192.168.1.10
 PEARL_GATEWAY_BRIDGE_PORT=8337
 
 # Configurable "useless" idle mining power percentage (0%..100% of PEARL_MAX_POWER_W per Spark):
-#   0   = off when idle (inference-only mining)
-#   20  = 20% power demo (~20W/Spark, cool & quiet, live Peryn shares)
-#   50  = 50% power (~50W/Spark)
-#   100 = full-throttle (~95W/Spark)
-# Live-adjustable without restarting via `./pearl-ctl.sh pct <0-100>` or sparkDash!
-PEARL_IDLE_POWER_PCT=20
+#   off  (0%)  = inference PoUW only (~45-50W cluster, ~50C, zero idle fan noise)
+#   low  (20%) = whisper-quiet (~97W cluster, ~54C, zero thermal wear)
+#   med  (45%) = RECOMMENDED sweet spot (~230W cluster, ~62-66C, ~71% of max hashrate, offsets power bill)
+#   high (100%)= max hashrate (~340W cluster, watchdog-guarded against thermal soak)
+# Live-adjustable without restarting via `./pearl-ctl.sh profile <off|low|med|high>` or `pct <0-100>`!
+PEARL_IDLE_POWER_PCT=45
 PEARL_MAX_POWER_W=100
 
-# Thermal safety cap (Celsius) — automatically backs off idle duty if exceeded
-PEARL_MAX_TEMP_C=82
+# Per-rank thermal safety cap (Celsius) — protects warmer Sparks independently without stalling cooler ones!
+PEARL_MAX_TEMP_C=78
+# Turn-gap hysteresis (ms) after inference before resuming idle mining (prevents thrashing between agent turns)
+PEARL_IDLE_RESUME_MS=250
+# Auto-pause idle mining if no fresh gateway job arrives within this many seconds
+PEARL_STALE_JOB_TIMEOUT_S=180
 
-# Idle GEMM dimensions (tuned for GB10 sm_121a 2x2 64x64/warp + L2 swizzle: ~80 T-MAC/s V3, ~148 TFLOP/s V4, <2ms/iter!)
-PEARL_IDLE_M=2048
+# Idle GEMM dimensions (M=4096 + 2-stream ping-pong overlap: peak V3 & V4 throughput, ~3.4ms preemption!)
+PEARL_IDLE_M=4096
 PEARL_IDLE_N=16384
 PEARL_IDLE_K=4096
 
@@ -46,6 +50,9 @@ PEARL_INFER_WKV=1
 PEARL_INFER_WQB=1
 PEARL_INFER_TOA_WQB=1
 PEARL_INFER_WOB=1
-# CUDA-graph-safe FP8 PoUW mining during speculative & batch decode verify steps (R >= 4)
+# Skip L=20..39 CED-skipped layers by default (reclaims ~1.05 GiB RAM/Spark, eliminates swap, 100% prefill FLOPs kept)
+PEARL_REGISTER_LATE_LAYERS=0
+# CUDA-graph-safe FP8 PoUW mining during single-user & small-batch decode (R = 4, 8, 12; skips c=4+ R>=16 batches!)
 PEARL_DECODE_MINE=1
 PEARL_DECODE_LAYER_STRIDE=2
+PEARL_DECODE_MAX_M=12

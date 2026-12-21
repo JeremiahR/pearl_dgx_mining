@@ -1,0 +1,108 @@
+{
+  "sweep": [
+    {
+      "profile": "off",
+      "pct": 0,
+      "cluster_tmac_s": 0.0,
+      "cluster_tflops_s": 0.0,
+      "cluster_avg_w": 49.7,
+      "max_temp_c": 64.1,
+      "per_spark_last": {
+        "spark-1": {
+          "w": 10.3,
+          "temp_c": 58.8
+        },
+        "spark-2": {
+          "w": 9.9,
+          "temp_c": 58.1
+        },
+        "spark-3": {
+          "w": 14.2,
+          "temp_c": 60.8
+        },
+        "spark-4": {
+          "w": 13.3,
+          "temp_c": 60.7
+        }
+      }
+    },
+    {
+      "profile": "low",
+      "pct": 20,
+      "cluster_tmac_s": 39.9,
+      "cluster_tflops_s": 79.8,
+      "cluster_avg_w": 99.4,
+      "max_temp_c": 65.6,
+      "per_spark_last": {
+        "spark-1": {
+          "w": 17.9,
+          "temp_c": 59.2
+        },
+        "spark-2": {
+          "w": 17.7,
+          "temp_c": 58.5
+        },
+        "spark-3": {
+          "w": 25.1,
+          "temp_c": 61.3
+        },
+        "spark-4": {
+          "w": 23.7,
+          "temp_c": 62.5
+        }
+      }
+    },
+    {
+      "profile": "med",
+      "pct": 45,
+      "cluster_tmac_s": 144.7,
+      "cluster_tflops_s": 289.3,
+      "cluster_avg_w": 210.9,
+      "max_temp_c": 72.0,
+      "per_spark_last": {
+        "spark-1": {
+          "w": 42.3,
+          "temp_c": 63.2
+        },
+        "spark-2": {
+          "w": 42.1,
+          "temp_c": 66.1
+        },
+        "spark-3": {
+          "w": 58.6,
+          "temp_c": 70.8
+        },
+        "spark-4": {
+          "w": 56.8,
+          "temp_c": 68.0
+        }
+      }
+    },
+    {
+      "profile": "high",
+      "pct": 100,
+      "cluster_tmac_s": 296.4,
+      "cluster_tflops_s": 592.9,
+      "cluster_avg_w": 348.1,
+      "max_temp_c": 82.6,
+      "per_spark_last": {
+        "spark-1": {
+          "w": 87.9,
+          "temp_c": 76.3
+        },
+        "spark-2": {
+          "w": 88.1,
+          "temp_c": 80.7
+        },
+        "spark-3": {
+          "w": 84.9,
+          "temp_c": 82.6
+        },
+        "spark-4": {
+          "w": 90.2,
+          "temp_c": 80.9
+        }
+      }
+    }
+  ]
+}
