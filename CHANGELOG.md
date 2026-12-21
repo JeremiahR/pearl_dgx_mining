@@ -4,6 +4,23 @@ All notable changes to **`pearl_dgx_mining`** are documented in this file.
 
 ---
 
+## [0.3.1] — 2026-12-22
+
+### Changed — Closed-Loop Temperature-Target Profiles & `sparkDash` UI Polish
+- **Temperature-First Closed-Loop Controller ([`scripts/pearl-watchdog.py`](scripts/pearl-watchdog.py), [`pearl-ctl.sh`](pearl-ctl.sh)):**
+  - Replaced fixed-% profiles with **closed-loop `°C` thermal targets** that automatically ramp power up when GPUs have cool headroom, hold steady inside a `[target - 2°C, target + 1°C]` zero-oscillation deadband, and proportionally cool down when the hottest Spark exceeds target:
+    - **`off`**: Idle mining off (`0%`, inference PoUW only)
+    - **`low`**: Holds hottest Spark **`≤ 62°C`** (auto-tunes `0–50%`, crit `74°C`)
+    - **`med` ★ *(Recommended)***: Holds hottest Spark **`≤ 70°C`** (auto-tunes `0–85%`, crit `80°C`)
+    - **`high`**: Holds hottest Spark **`≤ 78°C`** (auto-tunes `0–100%`, crit `84°C`)
+  - Watchdog wakes within `< 0.5 s` on profile/slider changes for instant response.
+- **`sparkDash` Thermal Profile Cards + Live Projected Earnings ([`patches/sparkdash-pearl/`](patches/sparkdash-pearl/)):**
+  - Added live **projected net earnings (`+$X.XX/d · +$XX/mo`)** after electricity cost directly onto each `Off / Low / Med ★ / High` card (fully integrated with `p`-key anonymize mode).
+  - Removed redundant `%` preset chips, updated the preview panel to show the active **`Thermal Target ≤ XX°C`**, and added instant mtime-aware click sync in `pearlMining.js` so clicking any profile immediately updates every panel on the page with zero lag.
+  - Dragging the power slider remains available as an optional **Manual % Override** (still protected by the `84°C` critical safety cutoff).
+
+---
+
 ## [0.3.0] — 2026-12-22
 
 ### Added — Maximum Hashrate, Turnkey Thermal Profiles & Self-Healing Watchdog

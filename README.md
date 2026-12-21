@@ -2,7 +2,7 @@
 
 **Blackwell GB10 (`sm_121a`) Pearl V3/V4 Proof-of-Useful-Work (PoUW) mining fused directly into [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) TP=4 inference on 4× NVIDIA DGX Sparks — covering 100% of dense FP8 attention during prefill plus CUDA-graph-native decode-time PoUW.**
 
-[![Version](https://img.shields.io/badge/Release-v0.3.0-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.3.0)
+[![Version](https://img.shields.io/badge/Release-v0.3.1-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.3.1)
 [![Changelog](https://img.shields.io/badge/Changelog-CHANGELOG.md-38bdf8?style=flat-square)](CHANGELOG.md)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash--1214-ffd21e?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 [![Hardware](https://img.shields.io/badge/GPU-4x%20NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76b900?style=flat-square&logo=nvidia&logoColor=white)](#benchmarks)
@@ -161,16 +161,16 @@ To answer this empirically, [`scripts/bench_economic_crossover.py`](scripts/benc
 Because individual DGX Sparks vary in boost clocks and chassis airflow (`spark-3`/`spark-4` boost ~200 MHz higher at `2405 MHz` vs `2185 MHz` on `spark-1`/`spark-2`, drawing `~15–20 W` more and running `~8–12°C` warmer), `v0.3.0` protects the cluster at **two layers**:
 
 1. **In-Engine Per-Rank Thermal Guard ([`pearl/src/pearl_runtime.cpp`](pearl/src/pearl_runtime.cpp)):** Every rank monitors its own NVML GPU temperature independently — if a single Spark reaches `PEARL_MAX_TEMP_C` (default `78°C`), it halves its slice iterations (`>= +2°C` skips the slice cleanly) **without slowing down cooler Sparks**.
-2. **Cluster-Wide Watchdog Daemon ([`scripts/pearl-watchdog.py`](scripts/pearl-watchdog.py), `pearl-watchdog.service`):** Polls all 4 Sparks every `10 s`, tracks the hottest GPU, steps `pearl_idle_pct` down `-10%` at `warn_temp_c` (or `0%` emergency cutoff at `crit_temp_c`), holds steady inside a **`±5°C` hysteresis deadband** (zero oscillation), and smoothly recovers `+5%` once cooled — while never fighting manual `sparkDash` / `pearl-ctl.sh pct` slider changes, and auto-restarting a wedged Stratum gateway (`>150 s` stale job or `>60 s` disconnected) without restarting the 106 GiB LLM engine.
+2. **Closed-Loop Thermal Watchdog Daemon ([`scripts/pearl-watchdog.py`](scripts/pearl-watchdog.py), `pearl-watchdog.service`):** Polls all 4 Sparks every `10 s` (waking in `< 0.5 s` on UI/CLI clicks), tracks the hottest GPU, and **auto-tunes live power `%` to hold your chosen `°C` thermal target** — ramping up proportionally when cool headroom exists, locking steady inside a `[target - 2°C, target + 1°C]` deadband (zero oscillation), stepping down when warm, cutting to `0%` at `crit_temp_c`, respecting optional manual slider overrides, and auto-restarting a wedged Stratum gateway (`>150 s` stale job or `>60 s` disconnected) without restarting the 106 GiB LLM engine.
 
-Measured live on 4× DGX Sparks with `v0.3.0` 2-stream ping-pong idle pipelining ([`benchmarks/v03_idle_profile_sweep.json`](benchmarks/v03_idle_profile_sweep.json)):
+Measured live on 4× DGX Sparks with `v0.3` 2-stream ping-pong idle pipelining ([`benchmarks/v03_idle_profile_sweep.json`](benchmarks/v03_idle_profile_sweep.json)):
 
-| Profile (`./pearl-ctl.sh profile`) | Cap | Warn / Crit | Live Cluster Hashrate (V3) | Cluster Power | Measured GPU Temps (`spark-1..4`) | Machine Impact & Recommendation |
+| Profile (`./pearl-ctl.sh profile`) | **Thermal Target** | Auto Power Range | Crit Cutoff | Typical Live Hashrate (V3) | Typical Power | Machine Impact & Recommendation |
 |---|---:|---:|---:|---:|---:|---|
-| **`off`** | `0%` | `70 / 82°C` | `0.0 T-MAC/s` | `49.7 W` | `58.1–60.8°C` | Inference PoUW only; zero idle fan noise |
-| **`low`** | `20%` | `68 / 78°C` | **`39.9 T-MAC/s`** (`79.8 TOP/s`) | `99.4 W` | `58.5–62.5°C` | Whisper-quiet desk clusters; zero thermal wear |
-| **`med` *(Recommended)*** | **`45%`** | **`75 / 82°C`** | **`144.7 T-MAC/s`** (`289.3 TOP/s`) | **`210.9 W`** | **`63.2–70.8°C`** | **Best longevity/efficiency sweet spot (`spark-3` dropped `-13°C` vs `v0.2`!), offsets power bill, zero throttle** |
-| **`high`** | `100%` | `80 / 84°C` | **`296.4 T-MAC/s`** (`592.9 TOP/s`, **`+10.6%` vs `v0.2`!**) | `348.1 W` | `76.3–82.6°C` | Max yield while `PRL > $0.45`; active watchdog backoff enabled |
+| **`off`** | **Idle Off** | `0%` | `82°C` | `0.0 T-MAC/s` | `~50 W` | Inference PoUW only; zero idle fan noise |
+| **`low`** | **`≤ 62°C`** | `0–50%` | `74°C` | **`~40 T-MAC/s`** (`~80 TOP/s`) | `~99 W` | Whisper-quiet desk clusters; zero thermal wear |
+| **`med` *(Recommended)*** | **`≤ 70°C`** | **`0–85%`** | **`80°C`** | **`~145 T-MAC/s`** (`~289 TOP/s`) | **`~211 W`** | **Best longevity/efficiency sweet spot (`spark-3` dropped `-13°C` vs `v0.2`!), auto-harvests cool headroom** |
+| **`high`** | **`≤ 78°C`** | `0–100%` | `84°C` | **`up to 296.4 T-MAC/s`** (`592.9 TOP/s`, **`+10.6%` vs `v0.2`!**) | `~348 W` | Max safe yield while `PRL > $0.45`; closed-loop guarded |
 
 ---
 
