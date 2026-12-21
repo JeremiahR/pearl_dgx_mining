@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-label="Realistic Daily Yield and Net Economics for 4x DGX Sparks at 25% Usage (500M Tokens/Day)">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0a0f1a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="infGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="idleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="netGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="580" rx="18" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1198" height="578" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="48" class="sans" font-size="23" font-weight="700" fill="#f8fafc">4× DGX Spark Daily Economics — 500M Tokens/Day (25% Active / 75% Idle)</text>
+  <text x="40" y="73" class="sans" font-size="13.5" fill="#94a3b8">Measured v0.2.0 Inference PoUW (3.723 GFLOPs/prefill-tok) + Live Idle Power-Cap Sweep · PRL = $1.35 · Power = $0.145/kWh · Network = 104 E-MAC/s</text>
+
+  <!-- KPI Strip -->
+  <g transform="translate(40, 92)">
+    <rect x="0" y="0" width="265" height="68" rx="12" fill="#131c2e" stroke="#581c87"/>
+    <text x="18" y="24" class="sans" font-size="11.5" font-weight="600" fill="#c084fc">500M TOK/DAY USEFUL PoUW</text>
+    <text x="18" y="52" class="mono" font-size="22" font-weight="700" fill="#f3e8ff">1.78M TF/day</text>
+    <text x="180" y="51" class="mono" font-size="11.5" fill="#c084fc">20.5 TF/s avg</text>
+
+    <rect x="285" y="0" width="265" height="68" rx="12" fill="#131c2e" stroke="#065f46"/>
+    <text x="303" y="24" class="sans" font-size="11.5" font-weight="600" fill="#34d399">INFERENCE-ONLY MARGIN</text>
+    <text x="303" y="52" class="mono" font-size="22" font-weight="700" fill="#34d399">89% Net</text>
+    <text x="415" y="51" class="mono" font-size="11.5" fill="#94a3b8">$0.013/d Δpwr</text>
+
+    <rect x="570" y="0" width="265" height="68" rx="12" fill="#131c2e" stroke="#1e293b"/>
+    <text x="588" y="24" class="sans" font-size="11.5" font-weight="600" fill="#38bdf8">BALANCED (50% IDLE CAP)</text>
+    <text x="588" y="52" class="mono" font-size="22" font-weight="700" fill="#f8fafc">+$38.0/mo</text>
+    <text x="720" y="51" class="mono" font-size="11.5" fill="#34d399">1.36 PRL/day</text>
+
+    <rect x="855" y="0" width="265" height="68" rx="12" fill="#131c2e" stroke="#1e293b"/>
+    <text x="873" y="24" class="sans" font-size="11.5" font-weight="600" fill="#94a3b8">MAX (100% IDLE CAP)</text>
+    <text x="873" y="52" class="mono" font-size="22" font-weight="700" fill="#34d399">+$53.2/mo</text>
+    <text x="1005" y="51" class="mono" font-size="11.5" fill="#38bdf8">1.88 PRL/day</text>
+  </g>
+
+  <!-- Main Chart Card -->
+  <rect x="40" y="180" width="1120" height="356" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="64" y="212" class="sans" font-size="16" font-weight="700" fill="#f8fafc">24h Average Hashrate, Monthly Gross Revenue, Incremental Power Cost &amp; Net Profit</text>
+
+  <!-- Legend -->
+  <g transform="translate(64, 228)">
+    <rect x="0" y="0" width="12" height="10" rx="2" fill="url(#infGrad)"/>
+    <text x="17" y="9" class="sans" font-size="11.5" fill="#cbd5e1">Inference FP8 PoUW (500M tok/day)</text>
+    <rect x="234" y="0" width="12" height="10" rx="2" fill="url(#idleGrad)"/>
+    <text x="251" y="9" class="sans" font-size="11.5" fill="#cbd5e1">Idle PoUW (18h/day, &lt;2ms preempt)</text>
+    <rect x="478" y="0" width="12" height="10" rx="2" fill="#ef4444"/>
+    <text x="495" y="9" class="sans" font-size="11.5" fill="#cbd5e1">Incremental Electricity ($0.145/kWh)</text>
+    <rect x="720" y="0" width="12" height="10" rx="2" fill="url(#netGrad)"/>
+    <text x="737" y="9" class="sans" font-size="11.5" fill="#cbd5e1">Net Monthly Profit ($/mo)</text>
+  </g>
+
+  <!-- Column headers -->
+  <g class="mono" font-size="11" fill="#64748b">
+    <text x="64" y="266">OPERATING PROFILE</text>
+    <text x="275" y="266">24H AVG HASHRATE (T-MAC/s)</text>
+    <text x="665" y="266">MONTHLY GROSS vs ΔPOWER ($/MO)</text>
+    <text x="1136" y="266" text-anchor="end">NET PROFIT</text>
+  </g>
+  <line x1="64" y1="274" x2="1136" y2="274" stroke="#1e293b"/>
+
+  <!-- Profile 1: 0% Idle (Inference Only) -->
+  <!-- Hashrate scale: 0..220 T-MAC/s -> 330px (1.5 px/T-MAC/s) at x=275 -->
+  <!-- Monthly $ scale: 0..80 $/mo -> 300px (3.75 px/$) at x=665 -->
+  <g transform="translate(0, 290)">
+    <text x="64" y="16" class="sans" font-size="13.5" font-weight="700" fill="#f8fafc">0% Idle (Inference Only)</text>
+    <text x="64" y="34" class="mono" font-size="11" fill="#94a3b8">ΔPower: +15 W (6h) · 50.3 W idle</text>
+
+    <rect x="275" y="6" width="15.4" height="22" rx="3" fill="url(#infGrad)"/>
+    <text x="298" y="21" class="mono" font-size="11.5" font-weight="700" fill="#e9d5ff">10.3 T-MAC/s (0.091 PRL/d)</text>
+
+    <rect x="665" y="4" width="13.9" height="12" rx="2" fill="url(#netGrad)"/>
+    <text x="686" y="14" class="mono" font-size="10.5" fill="#cbd5e1">$3.70 gross</text>
+    <rect x="665" y="19" width="2" height="10" rx="2" fill="#ef4444"/>
+    <text x="674" y="28" class="mono" font-size="10.5" fill="#fca5a5">-$0.39 Δelec</text>
+
+    <text x="1136" y="18" class="mono" font-size="16" font-weight="700" fill="#34d399" text-anchor="end">+$3.31/mo</text>
+    <text x="1136" y="34" class="mono" font-size="10.5" fill="#94a3b8" text-anchor="end">+$0.11/day (89%)</text>
+  </g>
+  <line x1="64" y1="340" x2="1136" y2="340" stroke="#1e293b" stroke-dasharray="2,4"/>
+
+  <!-- Profile 2: 20% Idle (Quiet Demo) -->
+  <g transform="translate(0, 352)">
+    <text x="64" y="16" class="sans" font-size="13.5" font-weight="700" fill="#f8fafc">20% Idle (Quiet · 54°C)</text>
+    <text x="64" y="34" class="mono" font-size="11" fill="#94a3b8">Cluster: 96.6 W (+46.3 W × 18h)</text>
+
+    <rect x="275" y="6" width="15.4" height="22" rx="3" fill="url(#infGrad)"/>
+    <rect x="291.4" y="6" width="51.3" height="22" rx="3" fill="url(#idleGrad)"/>
+    <text x="350" y="21" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">44.5 T-MAC/s (0.40 PRL/d)</text>
+
+    <rect x="665" y="4" width="60.0" height="12" rx="2" fill="url(#netGrad)"/>
+    <text x="732" y="14" class="mono" font-size="10.5" fill="#cbd5e1">$16.0 gross</text>
+    <rect x="665" y="19" width="15.0" height="10" rx="2" fill="#ef4444"/>
+    <text x="687" y="28" class="mono" font-size="10.5" fill="#fca5a5">-$4.0 Δelec</text>
+
+    <text x="1136" y="18" class="mono" font-size="16" font-weight="700" fill="#34d399" text-anchor="end">+$12.0/mo</text>
+    <text x="1136" y="34" class="mono" font-size="10.5" fill="#94a3b8" text-anchor="end">+$0.40/day (75%)</text>
+  </g>
+  <line x1="64" y1="402" x2="1136" y2="402" stroke="#1e293b" stroke-dasharray="2,4"/>
+
+  <!-- Profile 3: 50% Idle (Balanced) -->
+  <g transform="translate(0, 414)">
+    <text x="64" y="16" class="sans" font-size="13.5" font-weight="700" fill="#f8fafc">50% Idle (Balanced · 62°C)</text>
+    <text x="64" y="34" class="mono" font-size="11" fill="#94a3b8">Cluster: 263.4 W (+213.1 W × 18h)</text>
+
+    <rect x="275" y="6" width="15.4" height="22" rx="3" fill="url(#infGrad)"/>
+    <rect x="291.4" y="6" width="213.9" height="22" rx="3" fill="url(#idleGrad)"/>
+    <text x="513" y="21" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">152.8 (1.36 PRL/d)</text>
+
+    <rect x="665" y="4" width="206.6" height="12" rx="2" fill="url(#netGrad)"/>
+    <text x="879" y="14" class="mono" font-size="10.5" fill="#cbd5e1">$55.1 gross</text>
+    <rect x="665" y="19" width="64.1" height="10" rx="2" fill="#ef4444"/>
+    <text x="736" y="28" class="mono" font-size="10.5" fill="#fca5a5">-$17.1 Δelec</text>
+
+    <text x="1136" y="18" class="mono" font-size="16" font-weight="700" fill="#34d399" text-anchor="end">+$38.0/mo</text>
+    <text x="1136" y="34" class="mono" font-size="10.5" fill="#94a3b8" text-anchor="end">+$1.27/day (69%)</text>
+  </g>
+  <line x1="64" y1="464" x2="1136" y2="464" stroke="#1e293b" stroke-dasharray="2,4"/>
+
+  <!-- Profile 4: 100% Idle (Max) -->
+  <g transform="translate(0, 476)">
+    <text x="64" y="16" class="sans" font-size="13.5" font-weight="700" fill="#f8fafc">100% Idle (Max · 69°C)</text>
+    <text x="64" y="34" class="mono" font-size="11" fill="#94a3b8">Cluster: 339.3 W (+289.0 W × 18h)</text>
+
+    <rect x="275" y="6" width="15.4" height="22" rx="3" fill="url(#infGrad)"/>
+    <rect x="291.4" y="6" width="301.4" height="22" rx="3" fill="url(#idleGrad)"/>
+    <text x="584" y="21" class="mono" font-size="11" font-weight="700" fill="#082f49" text-anchor="end">211.2 T-MAC/s · 1.88 PRL/d</text>
+
+    <rect x="665" y="4" width="285.8" height="12" rx="2" fill="url(#netGrad)"/>
+    <text x="958" y="14" class="mono" font-size="10.5" fill="#cbd5e1">$76.2</text>
+    <rect x="665" y="19" width="86.3" height="10" rx="2" fill="#ef4444"/>
+    <text x="758" y="28" class="mono" font-size="10.5" fill="#fca5a5">-$23.0 Δelec</text>
+
+    <text x="1136" y="18" class="mono" font-size="16" font-weight="700" fill="#34d399" text-anchor="end">+$53.2/mo</text>
+    <text x="1136" y="34" class="mono" font-size="10.5" fill="#94a3b8" text-anchor="end">+$1.77/day (70%)</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="40" y="560" class="mono" font-size="10.5" fill="#64748b">Assumptions: 475M prefill + 25M decode tok/day · 0.008905 PRL/day/T-MAC/s · V3 INT7 idle rates (V4 FP8 mainnet adds ~10% idle upside) · Excludes baseline idle floor (50.3 W)</text>
+</svg>

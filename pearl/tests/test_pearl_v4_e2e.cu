@@ -858,12 +858,283 @@ static void bench_idle_throughput() {
   }
 }
 
+static void test_v02_fused_prequant_merkle_and_decode_graph() {
+  printf("\n=== Test 4c & 4d: v0.2 Fused Prequant-Merkle + SUM4 + Decode 1-CTA/BM16 + CUDA Graph Capture ===\n");
+  pearl::warm_ops_smem_attributes();
+  pearl::warm_gemm_smem_attributes();
+
+  // 4c: Verify launch_prequant_row_fp8_merkle is BIT-EXACT vs unfused across k = 1280, 2048, 5120!
+  uint8_t key_a[32];
+  for (int i = 0; i < 32; ++i) key_a[i] = uint8_t(i * 11 + 5);
+  uint32_t* d_ka;
+  CUDA_CHECK(cudaMalloc(&d_ka, 32));
+  CUDA_CHECK(cudaMemcpy(d_ka, key_a, 32, cudaMemcpyHostToDevice));
+
+  const int shapes_c[3][2] = {{64, 1280}, {64, 2048}, {64, 5120}};
+  std::mt19937 rng(777);
+  std::normal_distribution<float> dist(0.0f, 0.25f);
+  for (int s = 0; s < 3; ++s) {
+    int M = shapes_c[s][0], K = shapes_c[s][1];
+    size_t ab = (size_t)M * K, asc = (size_t)M * (K / 8);
+    std::vector<uint8_t> hA_fp8(ab), hA_sc((size_t)M * (K / 32));
+    for (size_t i = 0; i < ab; ++i) hA_fp8[i] = f32_to_e4m3_host(dist(rng) * 40.0f);
+    for (size_t i = 0; i < hA_sc.size(); ++i) hA_sc[i] = uint8_t(120 + (i % 10));
+
+    uint8_t *dA_fp8, *dA_sc;
+    int8_t *d_c0, *d_c1;
+    uint16_t *d_s0, *d_s1;
+    float *d_ssq0, *d_amax0, *d_ssq1, *d_amax1;
+    uint32_t *d_rc0, *d_rs0, *d_rc1, *d_rs1, *d_scr;
+    size_t ml = (ab + 1023) / 1024, mls = (asc * 2 + 1023) / 1024;
+    CUDA_CHECK(cudaMalloc(&dA_fp8, ab)); CUDA_CHECK(cudaMalloc(&dA_sc, hA_sc.size()));
+    CUDA_CHECK(cudaMalloc(&d_c0, ab)); CUDA_CHECK(cudaMalloc(&d_c1, ab));
+    CUDA_CHECK(cudaMalloc(&d_s0, asc * 2)); CUDA_CHECK(cudaMalloc(&d_s1, asc * 2));
+    CUDA_CHECK(cudaMalloc(&d_ssq0, M * 4)); CUDA_CHECK(cudaMalloc(&d_amax0, M * 4));
+    CUDA_CHECK(cudaMalloc(&d_ssq1, M * 4)); CUDA_CHECK(cudaMalloc(&d_amax1, M * 4));
+    CUDA_CHECK(cudaMalloc(&d_rc0, 32)); CUDA_CHECK(cudaMalloc(&d_rs0, 32));
+    CUDA_CHECK(cudaMalloc(&d_rc1, 32)); CUDA_CHECK(cudaMalloc(&d_rs1, 32));
+    CUDA_CHECK(cudaMalloc(&d_scr, 2 * (ml + mls) * 32));
+    CUDA_CHECK(cudaMemcpy(dA_fp8, hA_fp8.data(), ab, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dA_sc, hA_sc.data(), hA_sc.size(), cudaMemcpyHostToDevice));
+
+    pearl::launch_prequant_row_fp8(dA_fp8, dA_sc, d_c0, d_s0, d_ssq0, d_amax0, M, K, 0);
+    pearl::launch_merkle_roots_pair_1024(d_c0, ab, d_s0, asc * 2, d_ka, d_scr, d_rc0, d_rs0, 0);
+    pearl::launch_prequant_row_fp8_merkle(dA_fp8, dA_sc, d_c1, d_s1, d_ssq1, d_amax1, d_ka, d_scr, d_rc1, d_rs1, M, K, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    uint8_t rc0[32], rs0[32], rc1[32], rs1[32];
+    CUDA_CHECK(cudaMemcpy(rc0, d_rc0, 32, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(rs0, d_rs0, 32, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(rc1, d_rc1, 32, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(rs1, d_rs1, 32, cudaMemcpyDeviceToHost));
+    if (memcmp(rc0, rc1, 32) != 0 || memcmp(rs0, rs1, 32) != 0) {
+      fprintf(stderr, "  [FAIL] fused prequant+merkle mismatch for %dx%d!\n", M, K);
+      print_hex("  rc0", rc0, 32); print_hex("  rc1", rc1, 32);
+      print_hex("  rs0", rs0, 32); print_hex("  rs1", rs1, 32);
+      exit(1);
+    }
+    printf("  [PASS] fused launch_prequant_row_fp8_merkle %dx%d bit-exact match\n", M, K);
+    CUDA_CHECK(cudaFree(dA_fp8)); CUDA_CHECK(cudaFree(dA_sc));
+    CUDA_CHECK(cudaFree(d_c0)); CUDA_CHECK(cudaFree(d_c1));
+    CUDA_CHECK(cudaFree(d_s0)); CUDA_CHECK(cudaFree(d_s1));
+    CUDA_CHECK(cudaFree(d_ssq0)); CUDA_CHECK(cudaFree(d_amax0));
+    CUDA_CHECK(cudaFree(d_ssq1)); CUDA_CHECK(cudaFree(d_amax1));
+    CUDA_CHECK(cudaFree(d_rc0)); CUDA_CHECK(cudaFree(d_rs0));
+    CUDA_CHECK(cudaFree(d_rc1)); CUDA_CHECK(cudaFree(d_rs1));
+    CUDA_CHECK(cudaFree(d_scr));
+  }
+  CUDA_CHECK(cudaFree(d_ka));
+
+  // 4d: Decode 1-CTA prep + BM=16 decode GEMM on wq_b (8192x1280) and wo_b (5120x2048), M=4, 8, 12, 16 + CUDA Graph!
+  const int dec_shapes[2][2] = {{8192, 1280}, {5120, 2048}};
+  const char* dec_names[2] = {"wq_b", "wo_b"};
+  for (int ds = 0; ds < 2; ++ds) {
+    const int N = dec_shapes[ds][0], K = dec_shapes[ds][1];
+    const uint32_t nbits = 0x1e0fffff;
+    uint8_t parent108[108], proposed76[76];
+    make_linked_headers(nbits, parent108, proposed76);
+    uint8_t ka_h[32], kb_h[32], target32[32], bound32[32];
+    pearl_v4_key_a(proposed76, ka_h);
+    pearl_v4_key_b(parent108, kb_h);
+    pearl_v4_nbits_to_target(nbits, target32);
+    pearl_v4_compute_bound(target32, 4, 128, K, bound32);
+
+    std::vector<__nv_bfloat16> hB((size_t)N * K);
+    for (auto& x : hB) x = __float2bfloat16(dist(rng));
+
+    size_t bb = (size_t)N * K, bsc = (size_t)N * (K / 8);
+    size_t ml = (bb + 1023) / 1024, mls = (bsc * 2 + 1023) / 1024;
+    __nv_bfloat16 *dB_bf16, *dB_peel;
+    int8_t* d_bc;
+    uint16_t* d_bs;
+    float *d_bssq, *d_bamax, *d_ib;
+    uint8_t *d_bp, *d_fa, *d_fb;
+    uint32_t *d_ka2, *d_kb, *d_sb, *d_nkb, *d_hb, *d_bnd, *d_rbc, *d_rbs, *d_scr;
+    CUDA_CHECK(cudaMalloc(&dB_bf16, bb * 2)); CUDA_CHECK(cudaMalloc(&dB_peel, (size_t)N * 64 * 2));
+    CUDA_CHECK(cudaMalloc(&d_bc, bb)); CUDA_CHECK(cudaMalloc(&d_bs, bsc * 2));
+    CUDA_CHECK(cudaMalloc(&d_bssq, N * 4)); CUDA_CHECK(cudaMalloc(&d_bamax, N * 4));
+    CUDA_CHECK(cudaMalloc(&d_ib, N * 4)); CUDA_CHECK(cudaMalloc(&d_bp, bb));
+    CUDA_CHECK(cudaMalloc(&d_fa, (size_t)K * 32)); CUDA_CHECK(cudaMalloc(&d_fb, (size_t)K * 32));
+    CUDA_CHECK(cudaMalloc(&d_ka2, 32)); CUDA_CHECK(cudaMalloc(&d_kb, 32));
+    CUDA_CHECK(cudaMalloc(&d_sb, 32)); CUDA_CHECK(cudaMalloc(&d_nkb, 32));
+    CUDA_CHECK(cudaMalloc(&d_hb, 32)); CUDA_CHECK(cudaMalloc(&d_bnd, 32));
+    CUDA_CHECK(cudaMalloc(&d_rbc, 32)); CUDA_CHECK(cudaMalloc(&d_rbs, 32));
+    CUDA_CHECK(cudaMalloc(&d_scr, 2 * (ml + mls) * 32));
+    CUDA_CHECK(cudaMemcpy(dB_bf16, hB.data(), bb * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ka2, ka_h, 32, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_kb, kb_h, 32, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_bnd, bound32, 32, cudaMemcpyHostToDevice));
+
+    pearl::launch_prequant_bf16(dB_bf16, d_bc, d_bs, d_bssq, d_bamax, N, K, 0);
+    pearl::launch_merkle_roots_pair_1024(d_bc, bb, d_bs, bsc * 2, d_kb, d_scr, d_rbc, d_rbs, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    uint8_t h_rbc[32], h_rbs[32], hb[32], sb[32], nkb[32];
+    CUDA_CHECK(cudaMemcpy(h_rbc, d_rbc, 32, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_rbs, d_rbs, 32, cudaMemcpyDeviceToHost));
+    pearl_v4_operand_digest(h_rbc, h_rbs, kb_h, hb);
+    pearl_v4_seed_b(hb, kb_h, K, 32, N, pearl::kHashId1024, 128, sb, nkb);
+    CUDA_CHECK(cudaMemcpy(d_hb, hb, 32, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_sb, sb, 32, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_nkb, nkb, 32, cudaMemcpyHostToDevice));
+    pearl::launch_generate_noise_lines(d_nkb, 0, 1, d_fa, K, 0);
+    pearl::launch_generate_noise_lines(d_nkb, 1, 1, d_fb, K, 0);
+    pearl::launch_noisy_quant(d_bc, d_bs, d_bssq, d_bamax, d_nkb, 1, d_fb, d_fa,
+                              d_bp, nullptr, d_ib, dB_peel, N, K, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<int8_t> h_bc(bb);
+    std::vector<uint16_t> h_bs(bsc);
+    CUDA_CHECK(cudaMemcpy(h_bc.data(), d_bc, bb, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_bs.data(), d_bs, bsc * 2, cudaMemcpyDeviceToHost));
+
+    const int dec_ms[4] = {4, 8, 12, 16};
+    for (int M : dec_ms) {
+      size_t ab = (size_t)M * K, asc = (size_t)M * (K / 8);
+      std::vector<uint8_t> hA_fp8(ab), hA_sc((size_t)M * (K / 32));
+      std::vector<float> hA_f32(ab);
+      for (int i = 0; i < M; ++i) {
+        for (int g = 0; g < K / 32; ++g) {
+          float vals[32], amax = 0.0f;
+          for (int t = 0; t < 32; ++t) { vals[t] = dist(rng); amax = std::max(amax, std::fabs(vals[t])); }
+          int e = (amax > 0.0f) ? int(std::ceil(std::log2(amax / 448.0f))) : -126;
+          e = std::max(-126, std::min(127, e));
+          uint8_t ue = uint8_t(e + 127);
+          float sc = std::ldexp(1.0f, e);
+          hA_sc[i * (K / 32) + g] = ue;
+          for (int t = 0; t < 32; ++t) {
+            uint8_t q = f32_to_e4m3_host(vals[t] / sc);
+            hA_fp8[i * K + g * 32 + t] = q;
+            hA_f32[i * K + g * 32 + t] = e4m3_to_f32_host(q) * sc;
+          }
+        }
+      }
+      double ref_norm2 = 0.0;
+      std::vector<float> ref(M * 32);
+      for (int i = 0; i < M; ++i)
+        for (int j = 0; j < 32; ++j) {
+          float acc = 0.0f;
+          for (int kk = 0; kk < K; ++kk) acc += hA_f32[i * K + kk] * __bfloat162float(hB[j * K + kk]);
+          ref[i * 32 + j] = acc;
+          ref_norm2 += double(acc) * double(acc);
+        }
+
+      uint8_t *dA_fp8, *dA_sc, *d_ap;
+      int8_t *d_ac, *d_snap_ac;
+      uint16_t *d_as, *d_snap_as;
+      float* d_ia;
+      __nv_bfloat16 *dA_peel, *dD_out;
+      pearl::DeviceAKeys* d_ak;
+      pearl::HitRecord* d_hit;
+      pearl::DecodeStats *h_ds, *d_ds;
+      CUDA_CHECK(cudaMalloc(&dA_fp8, ab)); CUDA_CHECK(cudaMalloc(&dA_sc, (size_t)M * (K / 32)));
+      CUDA_CHECK(cudaMalloc(&d_ap, ab)); CUDA_CHECK(cudaMalloc(&d_ac, ab)); CUDA_CHECK(cudaMalloc(&d_snap_ac, ab));
+      CUDA_CHECK(cudaMalloc(&d_as, asc * 2)); CUDA_CHECK(cudaMalloc(&d_snap_as, asc * 2));
+      CUDA_CHECK(cudaMalloc(&d_ia, M * 4));
+      CUDA_CHECK(cudaMalloc(&dA_peel, (size_t)M * 64 * 2));
+      CUDA_CHECK(cudaMalloc(&dD_out, (size_t)M * N * 2));
+      CUDA_CHECK(cudaMalloc(&d_ak, sizeof(pearl::DeviceAKeys)));
+      CUDA_CHECK(cudaMallocHost(&d_hit, sizeof(pearl::HitRecord)));
+      CUDA_CHECK(cudaHostAlloc(&h_ds, sizeof(pearl::DecodeStats), cudaHostAllocMapped));
+      CUDA_CHECK(cudaHostGetDevicePointer(&d_ds, h_ds, 0));
+      memset(d_hit, 0, sizeof(pearl::HitRecord));
+      memset(h_ds, 0, sizeof(pearl::DecodeStats));
+      CUDA_CHECK(cudaMemcpy(dA_fp8, hA_fp8.data(), ab, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(dA_sc, hA_sc.data(), (size_t)M * (K / 32), cudaMemcpyHostToDevice));
+
+      // Capture & replay inside a real CUDA Graph!
+      cudaStream_t gst;
+      CUDA_CHECK(cudaStreamCreateWithFlags(&gst, cudaStreamNonBlocking));
+      cudaGraph_t graph;
+      cudaGraphExec_t exec;
+      CUDA_CHECK(cudaStreamBeginCapture(gst, cudaStreamCaptureModeThreadLocal));
+      pearl::launch_decode_prep_a_fp8(dA_fp8, dA_sc, d_ac, d_as, d_ka2, d_sb, d_fa, d_fb,
+                                      d_ak, d_ap, d_ia, dA_peel, M, K, gst);
+      pearl::launch_decode_gemm_sm121(d_ap, d_bp, dA_peel, dB_peel, d_ia, d_ib, dD_out,
+                                      M, N, K, d_ak, d_hb, d_bnd, 42, d_hit,
+                                      d_snap_ac, d_ac, d_snap_as, d_as, d_ds, gst);
+      CUDA_CHECK(cudaStreamEndCapture(gst, &graph));
+      CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+      CUDA_CHECK(cudaGraphLaunch(exec, gst));
+      CUDA_CHECK(cudaStreamSynchronize(gst));
+
+      std::vector<__nv_bfloat16> hD((size_t)M * N);
+      CUDA_CHECK(cudaMemcpy(hD.data(), dD_out, (size_t)M * N * 2, cudaMemcpyDeviceToHost));
+      double err2 = 0.0;
+      for (int i = 0; i < M; ++i)
+        for (int j = 0; j < 32; ++j) {
+          double diff = double(__bfloat162float(hD[(size_t)i * N + j])) - double(ref[i * 32 + j]);
+          err2 += diff * diff;
+        }
+      double rel = sqrt(err2 / ref_norm2);
+      if (rel > 0.12 || !d_hit->found || h_ds->calls != 1ull) {
+        fprintf(stderr, "  [FAIL] decode %s M=%d rel=%.4f found=%u calls=%llu\n",
+                dec_names[ds], M, rel, d_hit->found, (unsigned long long)h_ds->calls);
+        exit(1);
+      }
+
+      std::vector<int8_t> h_ac(ab);
+      std::vector<uint16_t> h_as(asc);
+      CUDA_CHECK(cudaMemcpy(h_ac.data(), d_snap_ac, ab, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(h_as.data(), d_snap_as, asc * 2, cudaMemcpyDeviceToHost));
+      PearlV4ProofRequest req{};
+      req.proposed_header76 = proposed76; req.ancestor_headers = parent108;
+      req.num_ancestors = 1; req.ancestor_index = 0;
+      req.m = M; req.n = N; req.k = K; req.r = 32;
+      req.hash_id_a = pearl::kHashId1024; req.hash_id_b = pearl::kHashId1024;
+      req.tile_rows = 4; req.tile_cols = 128;
+      req.tile_row_idx = d_hit->tile_row; req.tile_col_idx = d_hit->tile_col;
+      req.a_codes = h_ac.data(); req.a_scales = h_as.data();
+      req.b_codes = h_bc.data(); req.b_scales = h_bs.data();
+      char *b64 = nullptr, *err = nullptr;
+      int rc = pearl_v4_build_and_verify_proof(&req, &b64, &err);
+      if (rc != 0) {
+        fprintf(stderr, "  [FAIL] decode %s M=%d zk-pow verify failed: %s\n", dec_names[ds], M, err ? err : "(null)");
+        exit(1);
+      }
+      pearl_v4_free_string(b64);
+
+      // Latency benchmark inside CUDA Graph (100 replays, bound=0)
+      CUDA_CHECK(cudaMemset(d_bnd, 0, 32));
+      cudaEvent_t t0, t1;
+      CUDA_CHECK(cudaEventCreate(&t0)); CUDA_CHECK(cudaEventCreate(&t1));
+      const int iters = 100;
+      CUDA_CHECK(cudaEventRecord(t0, gst));
+      for (int it = 0; it < iters; ++it) CUDA_CHECK(cudaGraphLaunch(exec, gst));
+      CUDA_CHECK(cudaEventRecord(t1, gst));
+      CUDA_CHECK(cudaEventSynchronize(t1));
+      float ms = 0.0f;
+      CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
+      double us = (ms * 1000.0) / iters;
+      double bw_gbs = (double(bb) / 1e9) / (us * 1e-6);
+      printf("  [PASS] DECODE CUDA-GRAPH %s M=%2d (%dx%d): rel_L2=%.4f, zk-pow VERIFIED, latency=%.1f us (%.0f GB/s eff, calls=%llu)\n",
+             dec_names[ds], M, N, K, rel, us, bw_gbs, (unsigned long long)h_ds->calls);
+
+      CUDA_CHECK(cudaMemcpy(d_bnd, bound32, 32, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaEventDestroy(t0)); CUDA_CHECK(cudaEventDestroy(t1));
+      CUDA_CHECK(cudaGraphExecDestroy(exec)); CUDA_CHECK(cudaGraphDestroy(graph));
+      CUDA_CHECK(cudaStreamDestroy(gst));
+      CUDA_CHECK(cudaFree(dA_fp8)); CUDA_CHECK(cudaFree(dA_sc)); CUDA_CHECK(cudaFree(d_ap));
+      CUDA_CHECK(cudaFree(d_ac)); CUDA_CHECK(cudaFree(d_snap_ac));
+      CUDA_CHECK(cudaFree(d_as)); CUDA_CHECK(cudaFree(d_snap_as));
+      CUDA_CHECK(cudaFree(d_ia)); CUDA_CHECK(cudaFree(dA_peel)); CUDA_CHECK(cudaFree(dD_out));
+      CUDA_CHECK(cudaFree(d_ak)); CUDA_CHECK(cudaFreeHost(d_hit)); CUDA_CHECK(cudaFreeHost(h_ds));
+    }
+    CUDA_CHECK(cudaFree(dB_bf16)); CUDA_CHECK(cudaFree(dB_peel));
+    CUDA_CHECK(cudaFree(d_bc)); CUDA_CHECK(cudaFree(d_bs));
+    CUDA_CHECK(cudaFree(d_bssq)); CUDA_CHECK(cudaFree(d_bamax)); CUDA_CHECK(cudaFree(d_ib));
+    CUDA_CHECK(cudaFree(d_bp)); CUDA_CHECK(cudaFree(d_fa)); CUDA_CHECK(cudaFree(d_fb));
+    CUDA_CHECK(cudaFree(d_ka2)); CUDA_CHECK(cudaFree(d_kb)); CUDA_CHECK(cudaFree(d_sb));
+    CUDA_CHECK(cudaFree(d_nkb)); CUDA_CHECK(cudaFree(d_hb)); CUDA_CHECK(cudaFree(d_bnd));
+    CUDA_CHECK(cudaFree(d_rbc)); CUDA_CHECK(cudaFree(d_rbs)); CUDA_CHECK(cudaFree(d_scr));
+  }
+}
+
 int main(int argc, char** argv) {
   bool run_zk = (argc > 1 && strcmp(argv[1], "--zk") == 0);
   test_merkle_gpu_vs_rust();
   test_idle_mine_and_verify_zk(run_zk);
   test_infer_peel_and_verify();
   test_infer_wqb_row_fp8_and_bench();
+  test_v02_fused_prequant_merkle_and_decode_graph();
   bench_idle_throughput();
   printf("\nALL TESTS PASSED!\n");
   return 0;

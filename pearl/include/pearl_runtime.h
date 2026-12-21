@@ -38,20 +38,27 @@ struct RuntimeConfig {
   int idle_n = 16384;
   int idle_k = 4096;
 
-  // Inference mining (during DeepSeek-V4.1-Flash prefill dense FP8 GEMMs when cert_version == 4)
+  // Inference mining (during DeepSeek-V4.1-Flash prefill & decode dense FP8 GEMMs when cert_version == 4)
   bool infer_mine = true;
   int infer_min_m = 32;
   int infer_layer_stride = 1;
   bool infer_wkv = true;
   bool infer_wqb = true;
+  bool infer_toa_wqb = true;
+  bool infer_wob = true;
+  bool infer_decode = true;
+  int infer_decode_stride = 2;
 };
 
 struct MiningStats {
   uint64_t idle_iters = 0;
   uint64_t infer_calls = 0;
+  uint64_t decode_calls = 0;
   double total_tflops_done = 0.0;
   double idle_tflops_done = 0.0;
   double infer_tflops_done = 0.0;
+  double prefill_tflops_done = 0.0;
+  double decode_tflops_done = 0.0;
   double recent_tflops_s = 0.0;
   double recent_tmac_s = 0.0;  // 1 T-MAC/s = 2 TFLOP/s (Peryn & Pearl V3 standard unit)
   uint64_t hits_found = 0;
@@ -107,6 +114,24 @@ class PearlRuntime {
   // Same as try_infer_gemm, but takes row-major FP8 E4M3 activations [m][k] + ue8m0 [m][k/32] directly (2x less bandwidth).
   bool try_infer_gemm_fp8(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
                           __nv_bfloat16* d_out_bf16, int m, cudaStream_t st, bool reuse_prev_a = false);
+
+  // Same as try_infer_gemm_fp8, but fuses + sum3_part[0] + sum3_part[1] + sum3_part[2] into d_out_bf16 (for wo_b k=3!).
+  bool try_infer_gemm_fp8_sum4(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
+                               __nv_bfloat16* d_out_bf16, int m,
+                               const __nv_bfloat16* d_sum3_part, size_t sum3_slot, cudaStream_t st);
+
+  // CUDA-graph-safe decode FP8 PoUW mining (m = 4, 8, 12, 16, ..., 64; zero host copies, zero syncs, zero allocs!).
+  bool try_decode_gemm_fp8(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
+                           __nv_bfloat16* d_out_bf16, int m, cudaStream_t st);
+
+  // Record active inference/decode execution so background ancestor rotation waits for an idle gap.
+  void touch_active();
+
+  // Wait up to timeout_s for initial V4 job + all registered layers to be prepared on prep_st.
+  bool wait_initial_ready(double timeout_s = 15.0);
+
+  // True if decode mining is enabled and configured.
+  bool decode_enabled() const;
 
   // True if a live V3 or V4 mining job is active.
   bool has_job() const;

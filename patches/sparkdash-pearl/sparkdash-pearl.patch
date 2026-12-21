@@ -1,0 +1,384 @@
+diff --git i/server/__tests__/isolatedEnv.js w/server/__tests__/isolatedEnv.js
+index 64204af..a2d2c83 100644
+--- i/server/__tests__/isolatedEnv.js
++++ w/server/__tests__/isolatedEnv.js
+@@ -41,10 +41,12 @@ export const CONFIG_PATH_VARS = [
+   "MODEL_PRICES_FETCH",
+   // Opt-in power meters: the isolated path never exists, so tests run with them off.
+   "POWER_METERS_CONFIG_PATH",
++  "PEARL_CONF_PATH",
++  "PEARL_HISTORY_PATH",
+ ];
+ 
+ /** Variables that point at a directory the server writes into. */
+-export const CONFIG_DIR_VARS = ["TOOL_EVAL_RESULTS_DIR", "QUALITY_FIDELITY_DIR"];
++export const CONFIG_DIR_VARS = ["TOOL_EVAL_RESULTS_DIR", "QUALITY_FIDELITY_DIR", "PEARL_RUN_DIR"];
+ 
+ /** Env entries mapping each config path variable to a file (or directory) inside `dir`. */
+ export function isolatedConfigEnv(dir) {
+diff --git i/server/index.js w/server/index.js
+index 3e7f655..d55dc85 100644
+--- i/server/index.js
++++ w/server/index.js
+@@ -108,6 +108,7 @@ import { readServerVersion } from "./serverVersion.js";
+ import { createUpdateChecker } from "./updateCheck.js";
+ import { PROMETHEUS_CONTENT_TYPE, metricsEntries, renderPrometheusMetrics } from "./prometheus.js";
+ import { eventI18n, responseI18n } from "./i18n/messages.js";
++import { registerPearlMiningRoutes } from "./pearl/pearlMining.js";
+ 
+ const __filename = fileURLToPath(import.meta.url);
+ const __dirname = path.dirname(__filename);
+@@ -671,6 +672,7 @@ powerMeters.register(app);
+ registerLlmTokenTotalsRoute(app, llmTokenLedger);
+ app.get("/api/model-prices", createModelPricesHandler());
+ registerAlertRoutes(app, alertsRuntime);
++const pearlMining = registerPearlMiningRoutes(app, { monitors, getSettings });
+ 
+ // Never return SSH passwords in any response
+ app.get("/api/sparks", (_req, res) => {
+@@ -3108,6 +3110,11 @@ async function shutdown(signal) {
+   } catch (err) {
+     console.error("[sparkDash] failed to stop power meters:", err.message);
+   }
++  try {
++    pearlMining.stop();
++  } catch (err) {
++    console.error("[sparkDash] failed to stop Pearl mining poller:", err.message);
++  }
+   const energyPersistenceSucceeded = fleetEnergyRuntime.stop();
+   const [streamAgentClosedGracefully] = await Promise.all([closeLlmStreamAgent(), mqttStopped]);
+   if (!streamAgentClosedGracefully) {
+diff --git i/server/prices/ModelPrices.js w/server/prices/ModelPrices.js
+index 393f5a0..50df02e 100644
+--- i/server/prices/ModelPrices.js
++++ w/server/prices/ModelPrices.js
+@@ -26,6 +26,62 @@ const MAX_BODY_BYTES = 10 * 1024 * 1024;
+ /** Modes whose per-token input/output costs map onto our prompt/completion counters. */
+ const CHAT_MODES = new Set(["chat", "completion"]);
+ 
++/** Custom local-accurate TEE comparison entries always merged into the catalog. */
++export const CUSTOM_MODEL_PRICES = [
++  {
++    id: "tee/NemoChonk-Flash-422B-TEE",
++    provider: "tee-confidential",
++    mode: "chat",
++    inputCostPerToken: 5.5e-7,       // $0.55 / 1M input (TEE enclave equivalent, matching Chutes 8xH200/2xB200 TEE)
++    outputCostPerToken: 1.4e-6,      // $1.40 / 1M output
++    cacheReadCostPerToken: 7.7e-8,   // $0.077 / 1M cached read
++    cacheWriteCostPerToken: null,
++    maxInputTokens: 1048576,
++    maxOutputTokens: 262144,
++  },
++  {
++    id: "openrouter/mistral-5-flash-zdr",
++    provider: "mistral-zdr",
++    mode: "chat",
++    inputCostPerToken: 1.05e-7,      // $0.105 / 1M input (OpenRouter live Mistral ZDR)
++    outputCostPerToken: 3.0e-7,      // $0.30 / 1M output
++    cacheReadCostPerToken: 1.25e-8,  // $0.0125 / 1M cached read
++    cacheWriteCostPerToken: null,
++    maxInputTokens: 1048576,
++    maxOutputTokens: 262144,
++  },
++  {
++    id: "tee/chutes/DeepSeek-V4.1-Flash-1214-TEE",
++    provider: "tee-chutes",
++    mode: "chat",
++    inputCostPerToken: 5.5e-7,       // $0.55 / 1M input (OpenRouter Chutes TEE)
++    outputCostPerToken: 1.4e-6,      // $1.40 / 1M output
++    cacheReadCostPerToken: 7.7e-8,   // $0.077 / 1M cached read
++    cacheWriteCostPerToken: null,
++    maxInputTokens: 1048576,
++    maxOutputTokens: 262144,
++  },
++  {
++    id: "tee/tinfoil/DeepSeek-V4.1-Flash-1214-TEE",
++    provider: "tee-tinfoil",
++    mode: "chat",
++    inputCostPerToken: 6.0e-7,       // $0.60 / 1M input (OpenRouter Tinfoil TEE)
++    outputCostPerToken: 1.45e-6,     // $1.45 / 1M output
++    cacheReadCostPerToken: 1.0e-8,   // $0.010 / 1M cached read
++    cacheWriteCostPerToken: null,
++    maxInputTokens: 1048576,
++    maxOutputTokens: 262144,
++  },
++];
++
++function mergeCustomPrices(models) {
++  const byId = new Map(models.map((m) => [m.id, m]));
++  for (const entry of CUSTOM_MODEL_PRICES) {
++    byId.set(entry.id, entry);
++  }
++  return Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
++}
++
+ /** Numbers only; anything else is "unknown" and the entry is skipped. */
+ function num(v) {
+   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+@@ -137,7 +193,7 @@ export function createModelPricesHandler(opts = {}) {
+     if (disk) return disk;
+     try {
+       const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+-      if (Array.isArray(parsed?.models) && parsed.models.length > 0) disk = parsed;
++      if (Array.isArray(parsed?.models) && parsed.models.length > 0) disk = { ...parsed, models: mergeCustomPrices(parsed.models) };
+     } catch {
+       /* no disk fallback */
+     }
+@@ -145,7 +201,7 @@ export function createModelPricesHandler(opts = {}) {
+   };
+ 
+   const refresh = async (at) => {
+-    const models = parseModelPrices(await fetchJson(LITELLM_PRICES_URL));
++    const models = mergeCustomPrices(parseModelPrices(await fetchJson(LITELLM_PRICES_URL)));
+     if (models.length === 0) throw new Error("price source had no usable entries");
+     const payload = { models, fetchedAt: at, source: LITELLM_PRICES_URL, stale: false };
+     mem = { at, payload };
+diff --git i/server/validate.js w/server/validate.js
+index fbc43e5..e8afda9 100644
+--- i/server/validate.js
++++ w/server/validate.js
+@@ -384,7 +384,7 @@ export function createRateLimiter(maxRequests, windowMs, options = {}) {
+   return rateLimit;
+ }
+ 
+-export const DECODE_BENCH_WORK_LIMIT = 262_144;
++export const DECODE_BENCH_WORK_LIMIT = 1_048_576;
+ 
+ export function validateDecodeBudget(concurrencies, maxTokens, limit = DECODE_BENCH_WORK_LIMIT) {
+   const work = (Array.isArray(concurrencies) ? concurrencies : []).reduce(
+@@ -399,7 +399,7 @@ export function validateDecodeBudget(concurrencies, maxTokens, limit = DECODE_BE
+   return work;
+ }
+ 
+-export const DECODE_CONTEXT_WORK_LIMIT = 4_000_000;
++export const DECODE_CONTEXT_WORK_LIMIT = 32_000_000;
+ 
+ /** Deep-context decode prefills every stream of every level, so cap the total prompt tokens. */
+ export function validateDecodeContextBudget(concurrencies, contextTokens, limit = DECODE_CONTEXT_WORK_LIMIT) {
+@@ -415,7 +415,7 @@ export function validateDecodeContextBudget(concurrencies, contextTokens, limit
+   return work;
+ }
+ 
+-export function validatePrefillBudget(contextSizes, limit = 600_000) {
++export function validatePrefillBudget(contextSizes, limit = 4_000_000) {
+   const work = (Array.isArray(contextSizes) ? contextSizes : []).reduce(
+     (total, value) => total + Number(value || 0),
+     0
+diff --git i/src/App.tsx w/src/App.tsx
+index 2f3522d..9564b6a 100644
+--- i/src/App.tsx
++++ w/src/App.tsx
+@@ -65,6 +65,7 @@ import {
+   TEMPS_ID,
+   TOKENS_ID,
+   COST_ID,
++  MINING_ID,
+   KIOSK_ID,
+   API_KEYS_ID,
+   LLM_SERVERS_ID,
+@@ -79,6 +80,7 @@ import {
+ } from "./constants";
+ import { TokensPage } from "./components/TokensPage/TokensPage";
+ import { CostPage } from "./components/CostPage/CostPage";
++import { MiningPage } from "./components/MiningPage/MiningPage";
+ import { ApiKeysPage } from "./components/ApiKeysPage/ApiKeysPage";
+ import { TrainingPage } from "./components/TrainingPage/TrainingPage";
+ import { EnergyPage } from "./components/EnergyPage/EnergyPage";
+@@ -545,6 +547,7 @@ function DashboardApp() {
+       { id: "nav:tokens", group: t("commands.goTo"), label: t("nav.tokens"), hint: t("commands.page"), icon: <TokensIcon className="h-4 w-4" />, keywords: "Token totals llm tokens generated prompt cached usage", run: () => navigate(TOKENS_ID) },
+       { id: "nav:llm", group: t("commands.goTo"), label: t("nav.llmServers"), hint: t("commands.page"), icon: <BotIcon className="h-4 w-4" />, keywords: "LLM servers queue prefill decode cache KV tok/s engine models", run: () => navigate(LLM_SERVERS_ID) },
+       { id: "nav:cost", group: t("commands.goTo"), label: t("nav.cost"), hint: t("commands.page"), icon: <CoinsIcon className="h-4 w-4" />, keywords: "Cost compare cost price money usd dollars api hosted opus sonnet gpt gemini compare", run: () => navigate(COST_ID) },
++      { id: "nav:mining", group: t("commands.goTo"), label: t("nav.mining"), hint: t("commands.page"), icon: <BoltIcon className="h-4 w-4" />, keywords: "Pearl mining hashrate peryn prl earnings watts power slider idle", run: () => navigate(MINING_ID) },
+       { id: "nav:energy", group: t("commands.goTo"), label: t("nav.energy"), hint: t("commands.page"), icon: <BoltIcon className="h-4 w-4" />, keywords: "Fleet energy power kwh watts cost electricity", run: () => navigate(ENERGY_ID) },
+       { id: "nav:temps", group: t("commands.goTo"), label: t("nav.temps"), hint: t("commands.page"), icon: <ThermometerIcon className="h-4 w-4" />, keywords: "Temps gpu temperature thermal temps heat cooling", run: () => navigate(TEMPS_ID) },
+       { id: "nav:showcase", group: t("commands.goTo"), label: t("nav.showcase"), hint: t("commands.page"), icon: <TerminalIcon className="h-4 w-4" />, keywords: "Showcase prompts terminals stream demo", run: () => navigate(SHOWCASE_ID) },
+@@ -687,6 +690,8 @@ function DashboardApp() {
+                 />
+               ) : activeId === COST_ID ? (
+                 <CostPage />
++              ) : activeId === MINING_ID ? (
++                <MiningPage sparks={displaySparks} settings={settings} onSelectSpark={navigate} />
+               ) : activeId === API_KEYS_ID ? (
+                 apiKeysEnabled ? <ApiKeysPage /> : null
+               ) : activeId === TRAINING_ID ? (
+diff --git i/src/components/CostPage/CostPage.tsx w/src/components/CostPage/CostPage.tsx
+index 975af5b..e6f567b 100644
+--- i/src/components/CostPage/CostPage.tsx
++++ w/src/components/CostPage/CostPage.tsx
+@@ -26,7 +26,8 @@ import "../../styles/cost.css";
+ 
+ const POLL_MS = 30_000;
+ const fmt = formatTokensCompact;
+-const MODEL_KEY = "sparkdash.cost.model";
++const MODEL_KEY = "sparkdash.cost.model.v2";
++const DEFAULT_MODEL_ID = "tee/chutes/DeepSeek-V4.1-Flash-1214-TEE";
+ 
+ interface Usage {
+   history: TokenHistory;
+@@ -50,9 +51,9 @@ export function CostPage() {
+   const [tick, setTick] = useState(0);
+   const [modelId, setModelId] = useState<string>(() => {
+     try {
+-      return localStorage.getItem(MODEL_KEY) || "";
++      return localStorage.getItem(MODEL_KEY) || DEFAULT_MODEL_ID;
+     } catch {
+-      return "";
++      return DEFAULT_MODEL_ID;
+     }
+   });
+ 
+@@ -116,7 +117,13 @@ export function CostPage() {
+     }
+   }, []);
+ 
+-  const price = useMemo(() => prices?.models.find((m) => m.id === modelId) ?? null, [prices, modelId]);
++  const price = useMemo(
++    () =>
++      prices?.models.find((m) => m.id === modelId) ??
++      prices?.models.find((m) => m.id === DEFAULT_MODEL_ID) ??
++      null,
++    [prices, modelId]
++  );
+ 
+   const view = useMemo(() => {
+     if (!usage || !price) return null;
+diff --git i/src/components/OverviewPage/OverviewPage.tsx w/src/components/OverviewPage/OverviewPage.tsx
+index caf3569..36cdf3a 100644
+--- i/src/components/OverviewPage/OverviewPage.tsx
++++ w/src/components/OverviewPage/OverviewPage.tsx
+@@ -6,11 +6,12 @@ import { isWorkerSpark, resolveSparkRole } from "../../api/sparkRole";
+ import { updateAllHermes, wakeAllSparks } from "../../api/client";
+ import { ShutdownAll } from "../ShutdownAll";
+ import { FleetEnergyCard } from "./FleetEnergyCard";
++import { PearlMiningCard } from "./PearlMiningCard";
+ import { FleetAlertStrip } from "./FleetAlertStrip";
+ import { FleetTokenTotals } from "./FleetTokenTotals";
+ import { InferenceTrafficCard } from "./InferenceTrafficCard";
+ import { FleetKpis, type KpiVisibility } from "./FleetKpis";
+-import { ACTIVITY_ID, ENERGY_ID, TOKENS_ID } from "../../constants";
++import { ACTIVITY_ID, ENERGY_ID, MINING_ID, TOKENS_ID } from "../../constants";
+ import { SparkCard } from "./SparkCard";
+ import { ActivityFeed } from "./ActivityFeed";
+ import { ActivityIcon, PowerOnIcon, RotateIcon } from "../ui/icons";
+@@ -366,8 +367,8 @@ export function OverviewPage({
+           })}
+         </div>
+         <FleetKpis sparks={sparks} snapshotKey={sparks} show={kpis} />
+-        {showFleetEnergy || showLlmTokenTotals || showActivityFeed || showInferenceActivity ? (
+         <div className="ov-side">
++          <PearlMiningCard onOpenDetails={onNavigate ? () => onNavigate(MINING_ID) : undefined} />
+           {showInferenceActivity ? <InferenceTrafficCard /> : null}
+           {showFleetEnergy ? <FleetEnergyCard nodeCount={energySparks(sparks).length} nodeNames={Object.fromEntries(energySparks(sparks).map((s) => [s.id, s.name]))} onOpenDetails={onNavigate ? () => onNavigate(ENERGY_ID) : undefined} /> : null}
+           {showLlmTokenTotals ? <FleetTokenTotals onOpenDetails={onNavigate ? () => onNavigate(TOKENS_ID) : undefined} /> : null}
+@@ -377,7 +378,6 @@ export function OverviewPage({
+             </section>
+           ) : null}
+         </div>
+-        ) : null}
+       </div>
+     </div>
+   );
+diff --git i/src/components/shell/AppSidebar.tsx w/src/components/shell/AppSidebar.tsx
+index 7e823c6..bfe4cb9 100644
+--- i/src/components/shell/AppSidebar.tsx
++++ w/src/components/shell/AppSidebar.tsx
+@@ -21,7 +21,7 @@ import {
+ import { CSS } from "@dnd-kit/utilities";
+ import type { AuthMode, SparkSnapshot } from "../../api/types";
+ import { isWorkerSpark } from "../../api/sparkRole";
+-import { ACTIVITY_ID, API_KEYS_ID, benchId, COST_ID, ENERGY_ID, idToPath, KIOSK_ID, LLM_SERVERS_ID, llmServerIdOf, OVERVIEW_ID, SHOWCASE_ID, STORAGE_ID, TEMPS_ID, TOKENS_ID, TRAINING_ID } from "../../constants";
++import { ACTIVITY_ID, API_KEYS_ID, benchId, COST_ID, ENERGY_ID, idToPath, KIOSK_ID, LLM_SERVERS_ID, llmServerIdOf, MINING_ID, OVERVIEW_ID, SHOWCASE_ID, STORAGE_ID, TEMPS_ID, TOKENS_ID, TRAINING_ID } from "../../constants";
+ import { NAV_BENCH_TYPES, benchNavActive } from "../bench/benchCatalog";
+ import { BoltIcon, BotIcon, ChevronDownIcon, CoinsIcon, DiskIcon, ExpandIcon, GearIcon, GithubIcon, GlobeIcon, GridIcon, KeyIcon, ListIcon, PanelLeftIcon, PlusIcon, SearchIcon, TerminalIcon, ThermometerIcon, TokensIcon, XLogoIcon } from "../ui/icons";
+ import { OpenAccessChip } from "../OpenAccessChip";
+@@ -388,6 +388,15 @@ export function AppSidebar({
+             <CoinsIcon className="h-4 w-4" />
+             <span className="rail-item__name">{t("nav.cost")}</span>
+           </a>
++          <a
++            href={idToPath(MINING_ID)}
++            className={`rail-item ${activeId === MINING_ID ? "is-active" : ""}`}
++            onClick={inApp(() => onSelect(MINING_ID))}
++            aria-current={activeId === MINING_ID ? "page" : undefined}
++          >
++            <BoltIcon className="h-4 w-4" />
++            <span className="rail-item__name">{t("nav.mining")}</span>
++          </a>
+           {showTraining ? (
+             <a
+               href={idToPath(TRAINING_ID)}
+diff --git i/src/components/shell/MobileTabBar.tsx w/src/components/shell/MobileTabBar.tsx
+index 88b54d6..9134aae 100644
+--- i/src/components/shell/MobileTabBar.tsx
++++ w/src/components/shell/MobileTabBar.tsx
+@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
+ import { useFocusTrap } from "../../hooks/useFocusTrap";
+ import { useInertBackground } from "../../hooks/useInertBackground";
+ import type { SparkSnapshot } from "../../api/types";
+-import { ACTIVITY_ID, API_KEYS_ID, TRAINING_ID, benchId, benchTypeOf, COST_ID, ENERGY_ID, isPageId, OVERVIEW_ID, SHOWCASE_ID, STORAGE_ID, TEMPS_ID, TOKENS_ID } from "../../constants";
++import { ACTIVITY_ID, API_KEYS_ID, TRAINING_ID, benchId, benchTypeOf, COST_ID, ENERGY_ID, isPageId, MINING_ID, OVERVIEW_ID, SHOWCASE_ID, STORAGE_ID, TEMPS_ID, TOKENS_ID } from "../../constants";
+ import { NAV_BENCH_TYPES, benchNavActive } from "../bench/benchCatalog";
+ import { BoltIcon, ChartIcon, CoinsIcon, DiskIcon, GearIcon, GridIcon, KeyIcon, ListIcon, PlusIcon, ServerIcon, TerminalIcon, ThermometerIcon, TokensIcon } from "../ui/icons";
+ import { isThrottling, railSubLabel } from "./sparkSummary";
+@@ -68,7 +68,7 @@ export function MobileTabBar({ sparks, activeId, onSelect, onAdd, onOpenSettings
+     return () => document.removeEventListener("keydown", onKey);
+   }, [sheet]);
+   // Which tab the sliding highlight sits under (-1 hides it, e.g. while on a Settings dialog).
+-  const statsActive = activeId === TOKENS_ID || activeId === COST_ID || (showApiKeys && activeId === API_KEYS_ID) || (showTraining && activeId === TRAINING_ID) || activeId === ENERGY_ID || activeId === TEMPS_ID || activeId === ACTIVITY_ID || activeId === STORAGE_ID;
++  const statsActive = activeId === TOKENS_ID || activeId === COST_ID || activeId === MINING_ID || (showApiKeys && activeId === API_KEYS_ID) || (showTraining && activeId === TRAINING_ID) || activeId === ENERGY_ID || activeId === TEMPS_ID || activeId === ACTIVITY_ID || activeId === STORAGE_ID;
+   const tabIndex =
+     sheetKind === "sparks" ? 1 : sheetKind === "stats" ? 2 : activeId === OVERVIEW_ID ? 0 : onSpark ? 1 : statsActive ? 2 : -1;
+   const pageButton = (id: string, label: string, icon: ReactNode, compact = false) => (
+@@ -125,6 +125,7 @@ export function MobileTabBar({ sparks, activeId, onSelect, onAdd, onOpenSettings
+                     ([
+                       [TOKENS_ID, t("nav.tokens"), <TokensIcon key="t" className="h-4 w-4" />],
+                       [COST_ID, t("nav.cost"), <CoinsIcon key="c" className="h-4 w-4" />],
++                      [MINING_ID, t("nav.mining"), <BoltIcon key="mi" className="h-4 w-4" />],
+                       [ENERGY_ID, t("nav.energy"), <BoltIcon key="e" className="h-4 w-4" />],
+                       [TEMPS_ID, t("nav.temps"), <ThermometerIcon key="tp" className="h-4 w-4" />],
+                       [ACTIVITY_ID, t("nav.activity"), <ListIcon key="a" className="h-4 w-4" />],
+diff --git i/src/constants.ts w/src/constants.ts
+index a364667..e9cfc5a 100644
+--- i/src/constants.ts
++++ w/src/constants.ts
+@@ -10,6 +10,8 @@ export const STORAGE_ID = "__storage__";
+ export const SHOWCASE_ID = "__showcase__";
+ /** Cost compare page: fleet token usage priced as a hosted API model. */
+ export const COST_ID = "__cost__";
++/** Pearl idle PoUW / V3-V4 mining page (power %, hashrate, projected earnings). */
++export const MINING_ID = "__mining__";
+ /** Kiosk wall display: rendered outside the dashboard shell (useAppRoute), so the app never navigates to it in place. */
+ export const KIOSK_ID = "__kiosk__";
+ /** Opt-in API Keys page (Settings → API Keys); only reachable while that setting is on. */
+@@ -41,6 +43,7 @@ const FIXED_PATHS: Record<string, string> = {
+   [STORAGE_ID]: "/storage",
+   [SHOWCASE_ID]: "/showcase",
+   [COST_ID]: "/cost",
++  [MINING_ID]: "/mining",
+   [KIOSK_ID]: "/kiosk",
+   [API_KEYS_ID]: "/api-keys",
+   [LLM_SERVERS_ID]: "/llm",
+diff --git i/src/locales/en/shell.json w/src/locales/en/shell.json
+index f4c232f..585ba34 100644
+--- i/src/locales/en/shell.json
++++ w/src/locales/en/shell.json
+@@ -3,6 +3,7 @@
+     "overview": "Overview",
+     "tokens": "Token totals",
+     "cost": "Cost compare",
++    "mining": "Pearl Mining",
+     "energy": "Fleet energy",
+     "temps": "Temps",
+     "activity": "Activity",
+diff --git i/src/locales/zh-CN/shell.json w/src/locales/zh-CN/shell.json
+index 74af942..3353aa6 100644
+--- i/src/locales/zh-CN/shell.json
++++ w/src/locales/zh-CN/shell.json
+@@ -3,6 +3,7 @@
+     "overview": "总览",
+     "tokens": "Token 总量",
+     "cost": "成本对比",
++    "mining": "Pearl 挖矿",
+     "energy": "集群能耗",
+     "temps": "温度",
+     "activity": "活动",

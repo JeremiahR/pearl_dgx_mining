@@ -1,0 +1,222 @@
+import { test } from "node:test";
+import { strict as assert } from "node:assert";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+function setupFixture({ certVersion = 3, inferCert = 4, tmac = 48.0, inferTflops = 2.0, inferCalls = 12 } = {}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pearl-test-"));
+  const confPath = path.join(tmpDir, "pearl.conf");
+  const histPath = path.join(tmpDir, "pearl-mining-history.json");
+  fs.writeFileSync(confPath, "PEARL_ENABLE=1\nPEARL_IDLE_POWER_PCT=50\n", "utf8");
+  fs.writeFileSync(path.join(tmpDir, "pearl_idle_pct"), "50\n", "utf8");
+  const nowS = Math.floor(Date.now() / 1000);
+  fs.writeFileSync(
+    path.join(tmpDir, "pearl_stats.json"),
+    JSON.stringify({
+      rank: 0,
+      ts: nowS,
+      gateway_connected: true,
+      cert_version: certVersion,
+      protocol: certVersion === 4 ? "v4-fp8" : "v3-int7",
+      network: "mainnet",
+      pool: "Peryn",
+      wallet: "prl1test",
+      tmac_s: tmac,
+      tflops_s: tmac * 2,
+      total_tflops: 100.0,
+      idle_tflops: 98.0,
+      infer_tflops: inferTflops,
+      infer_calls: inferCalls,
+      gpu_power_w: 55.0,
+      gpu_temp_c: 62.0,
+      max_power_w: 100.0,
+      idle_power_pct: 50.0,
+      idle_duty: 0.55,
+      infer_gateway_connected: inferCert === 4,
+      infer_network: certVersion === 4 ? "mainnet" : "testnet2",
+      infer_cert_version: inferCert,
+      infer_proofs_submitted: 1,
+      infer_proofs_accepted: 1,
+      infer_proofs_rejected: 0,
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, "pearl_gateway_stats.json"),
+    JSON.stringify({
+      ts: nowS,
+      uptime_s: 120,
+      connected: true,
+      pool: "singapore.pool.peryn.ai:3333",
+      on_primary_pool: true,
+      failovers: 0,
+      wallet: "prl1test",
+      worker: "dgx4",
+      height: 160000,
+      cert_version: certVersion,
+      share_diff: 1048576,
+      shares_submitted: 10,
+      shares_accepted: 10,
+      shares_rejected: 0,
+      shares_stale: 0,
+      last_share_ts: nowS - 10,
+    }),
+    "utf8"
+  );
+  const monitors = new Map([
+    [
+      "spark-1",
+      {
+        snapshot: () => ({
+          id: "spark-1",
+          name: "Spark 1",
+          online: true,
+          metrics: { gpu: { power: { draw: 55.0 }, temperature: 62.0, usage: 58 } },
+        }),
+      },
+    ],
+    [
+      "spark-2",
+      {
+        snapshot: () => ({
+          id: "spark-2",
+          name: "Spark 2",
+          online: true,
+          metrics: { gpu: { power: { draw: 55.0 }, temperature: 64.0, usage: 60 } },
+        }),
+      },
+    ],
+  ]);
+  return { tmpDir, confPath, histPath, monitors };
+}
+
+test("accurate $0.145/kWh electric cost with 12.5W/Spark measured idle floor & health telemetry", async () => {
+  const { tmpDir, confPath, histPath, monitors } = setupFixture();
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+  const { createPearlMiningService } = await import(`../pearlMining.js?t=1-${Date.now()}`);
+  const svc = createPearlMiningService({
+    monitors,
+    getSettings: () => ({ energyPricePerKwh: 0.145, energyCurrency: "$" }),
+  });
+  try {
+    const st = svc.buildStatus();
+    assert.equal(st.labels.idle, "mainnet-int7");
+    assert.equal(st.labels.infer, "testnet-fp8");
+    assert.equal(st.earnings.energyPricePerKwh, 0.145);
+    // 110W total - 2*12.5W measured floor = 85W -> 2.04 kWh/day * $0.145 = $0.2958/day
+    assert.equal(st.earnings.incrementalMiningW, 85);
+    assert.ok(Math.abs(st.earnings.powerCostPerDay - 0.2958) < 0.005);
+    assert.equal(st.health.mainnetGateway.ok, true);
+    assert.equal(st.health.testnetFp8.ok, true);
+    assert.equal(st.health.cluster.onlineSparks, 2);
+    assert.deepEqual(st.windows.map((w) => w.key), ["m5", "m60", "d1", "d30"]);
+  } finally {
+    svc.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("auto-renames labels to mainnet-fp8 when cert_version == 4", async () => {
+  const { tmpDir, confPath, histPath, monitors } = setupFixture({ certVersion: 4, inferCert: 4 });
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+  const { createPearlMiningService } = await import(`../pearlMining.js?t=2-${Date.now()}`);
+  const svc = createPearlMiningService({ monitors, getSettings: () => ({}) });
+  try {
+    const st = svc.buildStatus();
+    assert.equal(st.labels.idle, "mainnet-fp8 (idle)");
+    assert.equal(st.labels.infer, "mainnet-fp8 (infer)");
+  } finally {
+    svc.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("counter-reset resilience across miner restarts keeps 5m history accurate", async () => {
+  const { tmpDir, confPath, histPath, monitors } = setupFixture({ inferTflops: 50.0, inferCalls: 100 });
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+  const { createPearlMiningService } = await import(`../pearlMining.js?t=3-${Date.now()}`);
+  const svc = createPearlMiningService({ monitors, getSettings: () => ({}) });
+  try {
+    svc.recordSample(svc.buildStatus());
+    // Simulate dsgb10_rank restart where counters reset from 50 -> 4.0 TFLOPs
+    const statsPath = path.join(tmpDir, "pearl_stats.json");
+    const raw = JSON.parse(fs.readFileSync(statsPath, "utf8"));
+    raw.infer_tflops = 4.0;
+    raw.infer_calls = 10;
+    fs.writeFileSync(statsPath, JSON.stringify(raw), "utf8");
+
+    svc.recordSample(svc.buildStatus());
+    svc.recordSample(svc.buildStatus());
+    assert.ok(fs.existsSync(histPath));
+    const st = svc.buildStatus();
+    // 2 Sparks * 4.0 = 8.0 TFLOPs counted cleanly instead of clamped to 0
+    assert.equal(st.history5m[0].inferTflopsDelta, 8);
+    assert.equal(st.history5m[0].inferCallsDelta, 20);
+  } finally {
+    svc.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("graceful degradation on missing or corrupt stats files + HTTP config route validation", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pearl-corrupt-"));
+  const confPath = path.join(tmpDir, "pearl.conf");
+  const histPath = path.join(tmpDir, "hist.json");
+  fs.writeFileSync(path.join(tmpDir, "pearl_stats.json"), "{corrupt json", "utf8");
+  fs.writeFileSync(histPath, "not-an-array", "utf8");
+
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+  const { registerPearlMiningRoutes } = await import(`../pearlMining.js?t=4-${Date.now()}`);
+
+  const routes = {};
+  const fakeApp = {
+    get: (p, fn) => { routes[`GET ${p}`] = fn; },
+    post: (p, fn) => { routes[`POST ${p}`] = fn; },
+  };
+  const svc = registerPearlMiningRoutes(fakeApp, { monitors: new Map(), getSettings: () => ({}) });
+  try {
+    let statusCode = 200;
+    let body = null;
+    const makeRes = () => ({
+      set() { return this; },
+      status(c) { statusCode = c; return this; },
+      json(b) { body = b; return this; },
+    });
+
+    await routes["GET /api/pearl/status"]({}, makeRes());
+    assert.equal(statusCode, 200);
+    assert.equal(body.minerOnline, false);
+    assert.equal(body.health.overall, "offline");
+
+    // Reject out-of-range idlePowerPct
+    statusCode = 200;
+    routes["POST /api/pearl/config"]({ body: { idlePowerPct: 150 } }, makeRes());
+    assert.equal(statusCode, 400);
+
+    // Accept valid idlePowerPct
+    statusCode = 200;
+    routes["POST /api/pearl/config"]({ body: { idlePowerPct: 35 } }, makeRes());
+    assert.equal(statusCode, 200);
+    assert.equal(body.config.idlePowerPct, 35);
+  } finally {
+    svc.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

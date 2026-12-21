@@ -85,13 +85,15 @@ def main() -> None:
                 "  std::array<int, kLayers> pearl_wqa_handles = [] { std::array<int, kLayers> a; a.fill(-1); return a; }();\n"
                 "  std::array<int, kLayers> pearl_wkv_handles = [] { std::array<int, kLayers> a; a.fill(-1); return a; }();\n"
                 "  std::array<int, kLayers> pearl_wqb_handles = [] { std::array<int, kLayers> a; a.fill(-1); return a; }();\n"
+                "  std::array<std::array<int, kRanks>, 20> pearl_toa_wqb_handles = [] { std::array<std::array<int, kRanks>, 20> a; for (auto& r : a) r.fill(-1); return a; }();\n"
+                "  std::array<std::array<int, kRanks>, kLayers> pearl_wob_handles = [] { std::array<std::array<int, kRanks>, kLayers> a; for (auto& r : a) r.fill(-1); return a; }();\n"
                 "  void pearl_register_prefill_layers();",
             ),
         ],
         "PEARL_V4_FP8",
     )
 
-    # 5. engine/model/model.cu: implement Model::set_pearl / pearl / pearl_mine_idle_slice
+    # 5. engine/model/model.cu: Model::set_pearl + touch_active + CUDA-graph-safe decode mining (wq_b & wo_b)
     patch_file(
         eng / "model" / "model.cu",
         [
@@ -107,12 +109,113 @@ def main() -> None:
                 "int Model::pearl_mine_idle_slice(int max_iters) {\n"
                 "  return d_->pearl_rt ? d_->pearl_rt->run_idle_slice(d_->st, max_iters) : 50;\n"
                 "}",
-            )
+            ),
+            (
+                "  const int slot = (int)(n % ops::kOutSlots);\n"
+                "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));",
+                "  if (pearl_rt) pearl_rt->touch_active();\n"
+                "  const int slot = (int)(n % ops::kOutSlots);\n"
+                "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));",
+            ),
+            (
+                "  } else if (wide) {\n"
+                "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));\n"
+                "    dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);\n"
+                "  } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)\n"
+                "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy\n"
+                "    if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)\n"
+                "      dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
+                "    else\n"
+                "      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
+                "  } else {\n"
+                "    dsk::GemvCfg cq = c8k;\n"
+                "    if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
+                "    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st, nullptr, nullptr, nullptr,\n"
+                "                       sk_ix);\n"
+                "  }",
+                "  } else if (wide) {\n"
+                "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));\n"
+                "    const int r4 = R & ~3;\n"
+                "    if (pearl_rt && pearl_wqb_handles[L] >= 0 && r4 > 0 &&\n"
+                "        pearl_rt->try_decode_gemm_fp8(pearl_wqb_handles[L], oq, os, q, r4, st)) {\n"
+                "      if (R > r4) {\n"
+                "        const dsk::Fp8Seg qt{w.wqb, w.sqb, q + (size_t)r4 * kQ, kQ};\n"
+                "        dsk::gemm_fp8_p(oq + (size_t)r4 * kQLora, os + (size_t)r4 * (kQLora / 32), R - r4, &qt, 1, kQLora, st);\n"
+                "      }\n"
+                "      if (idx_src(L)) dsk::gemm_fp8_p(oq, os, R, &qseg[1], 1, kQLora, st);\n"
+                "    } else {\n"
+                "      dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);\n"
+                "    }\n"
+                "  } else if (pearl_rt && pearl_rt->decode_enabled() && pearl_wqb_handles[L] >= 0 && R >= 4 && (R % 4) == 0) {\n"
+                "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));\n"
+                "    if (pearl_rt->try_decode_gemm_fp8(pearl_wqb_handles[L], oq, os, q, R, st)) {\n"
+                "      if (idx_src(L)) dsk::gemv_fp8_multi(oq, os, R, &qseg[1], 1, kQLora, c8k, st, sk_ix);\n"
+                "    } else if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows) {\n"
+                "      dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
+                "    } else {\n"
+                "      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
+                "    }\n"
+                "  } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)\n"
+                "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy\n"
+                "    if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)\n"
+                "      dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
+                "    else\n"
+                "      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
+                "  } else {\n"
+                "    dsk::GemvCfg cq = c8k;\n"
+                "    if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
+                "    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st, nullptr, nullptr, nullptr,\n"
+                "                       sk_ix);\n"
+                "  }",
+            ),
+            (
+                "  } else if (wide) {\n"
+                "    dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oq, os, st);\n"
+                "    const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};\n"
+                "    dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);\n"
+                "  } else {\n"
+                "    dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);\n"
+                "    if ((target_mt2() & 64) && R > dsk::kLowRows && R <= kDecodeRows) {\n"
+                "      const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};\n"
+                "      dsk::gemv_fp8_r16_mt2(oq, os, R, &bseg, 1, kOPart, c8, st);\n"
+                "    } else {\n"
+                "      dsk::GemvCfg cb = c8;\n"
+                "      if ((target_mt2() & 1) && R >= 1 && R <= dsk::kLowRows) cb.mt = 2;\n"
+                "      dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, cb, st);\n"
+                "    }\n"
+                "  }",
+                "  } else if (wide) {\n"
+                "    dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oq, os, st);\n"
+                "    const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};\n"
+                "    const int r4 = R & ~3;\n"
+                "    if (pearl_rt && pearl_wob_handles[L][rank] >= 0 && r4 > 0 &&\n"
+                "        pearl_rt->try_decode_gemm_fp8(pearl_wob_handles[L][rank], oq, os, part, r4, st)) {\n"
+                "      if (R > r4) {\n"
+                "        const dsk::Fp8Seg bt{w.wob, w.sob, part + (size_t)r4 * kDim, kDim};\n"
+                "        dsk::gemm_fp8_p(oq + (size_t)r4 * kOPart, os + (size_t)r4 * (kOPart / 32), R - r4, &bt, 1, kOPart, st);\n"
+                "      }\n"
+                "    } else {\n"
+                "      dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);\n"
+                "    }\n"
+                "  } else {\n"
+                "    dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);\n"
+                "    if (pearl_rt && pearl_wob_handles[L][rank] >= 0 && R >= 4 && (R % 4) == 0 &&\n"
+                "        pearl_rt->try_decode_gemm_fp8(pearl_wob_handles[L][rank], oq, os, part, R, st)) {\n"
+                "    } else if ((target_mt2() & 64) && R > dsk::kLowRows && R <= kDecodeRows) {\n"
+                "      const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};\n"
+                "      dsk::gemv_fp8_r16_mt2(oq, os, R, &bseg, 1, kOPart, c8, st);\n"
+                "    } else {\n"
+                "      dsk::GemvCfg cb = c8;\n"
+                "      if ((target_mt2() & 1) && R >= 1 && R <= dsk::kLowRows) cb.mt = 2;\n"
+                "      dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, cb, st);\n"
+                "    }\n"
+                "  }",
+            ),
         ],
         "PEARL_V4_FP8",
     )
 
-    # 6. engine/model/prefill.cu: register wq_a layers + mine during prefill attention_p / attention_p_pair
+    # 6. engine/model/prefill.cu: register VRAM-slim layers (wq_a, wkv, TOA wq_b, wq_b, wo_b) + mine all dense projections
     patch_file(
         eng / "model" / "prefill.cu",
         [
@@ -132,7 +235,11 @@ def main() -> None:
                 "  if (!pearl_rt || !pf) return;\n"
                 "  const bool do_wkv = !std::getenv(\"PEARL_INFER_WKV\") || std::atoi(std::getenv(\"PEARL_INFER_WKV\")) != 0;\n"
                 "  const bool do_wqb = !std::getenv(\"PEARL_INFER_WQB\") || std::atoi(std::getenv(\"PEARL_INFER_WQB\")) != 0;\n"
-                "  int reg_wqa = 0, reg_wkv = 0, reg_wqb = 0;\n"
+                "  const bool do_toa_wqb = !std::getenv(\"PEARL_INFER_TOA_WQB\") || std::atoi(std::getenv(\"PEARL_INFER_TOA_WQB\")) != 0;\n"
+                "  const bool do_wob = !std::getenv(\"PEARL_INFER_WOB\") || std::atoi(std::getenv(\"PEARL_INFER_WOB\")) != 0;\n"
+                "  const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);\n"
+                "  const size_t wob_b = (size_t)kDim * kOPart, sob_b = (size_t)(kDim / 32) * (kOPart / 32);\n"
+                "  int reg_wqa = 0, reg_wkv = 0, reg_wqb = 0, reg_toa_wqb = 0, reg_wob = 0;\n"
                 "  for (int L = 0; L < kLayers; ++L) {\n"
                 "    const PLayer& g = pf->pl[L];\n"
                 "    if (pearl_wqa_handles[L] < 0 && g.wqa && g.sqa) {\n"
@@ -143,12 +250,36 @@ def main() -> None:
                 "      int h = pearl_rt->register_infer_layer_l1_fp8(L, g.wkv, g.skv, kHead, kDim, st);\n"
                 "      if (h >= 0) { pearl_wkv_handles[L] = h; ++reg_wkv; }\n"
                 "    }\n"
-                "    if (do_wqb && L >= 20 && pearl_wqb_handles[L] < 0 && lw[L].wqb && lw[L].sqb) {\n"
+                "    if (do_toa_wqb && L < 20 && pf->toa && g.wqb && g.sqb) {\n"
+                "      for (int k = 0; k < kRanks; ++k) {\n"
+                "        if (pearl_toa_wqb_handles[L][k] < 0) {\n"
+                "          int h = pearl_rt->register_infer_layer_l1_fp8(L, g.wqb + k * wqb_b, g.sqb + k * sqb_b, kQ, kQLora, st);\n"
+                "          if (h >= 0) { pearl_toa_wqb_handles[L][k] = h; ++reg_toa_wqb; }\n"
+                "        }\n"
+                "      }\n"
+                "      if (pearl_wqb_handles[L] < 0 && pearl_toa_wqb_handles[L][rank] >= 0)\n"
+                "        pearl_wqb_handles[L] = pearl_toa_wqb_handles[L][rank];  // zero-VRAM alias for decode!\n"
+                "    } else if (do_wqb && pearl_wqb_handles[L] < 0 && lw[L].wqb && lw[L].sqb) {\n"
                 "      int h = pearl_rt->register_infer_layer_l1_fp8(L, lw[L].wqb, lw[L].sqb, kQ, kQLora, st);\n"
                 "      if (h >= 0) { pearl_wqb_handles[L] = h; ++reg_wqb; }\n"
                 "    }\n"
+                "    if (do_wob && g.wob && g.sob) {\n"
+                "      if (L < 20) {\n"
+                "        for (int k = 0; k < kRanks; ++k) {\n"
+                "          if (pearl_wob_handles[L][k] < 0) {\n"
+                "            int h = pearl_rt->register_infer_layer_l1_fp8(L, g.wob + k * wob_b, g.sob + k * sob_b, kDim, kOPart, st);\n"
+                "            if (h >= 0) { pearl_wob_handles[L][k] = h; ++reg_wob; }\n"
+                "          }\n"
+                "        }\n"
+                "      } else if (pearl_wob_handles[L][rank] < 0 && lw[L].wob && lw[L].sob) {\n"
+                "        int h = pearl_rt->register_infer_layer_l1_fp8(L, lw[L].wob, lw[L].sob, kDim, kOPart, st);\n"
+                "        if (h >= 0) { pearl_wob_handles[L][rank] = h; ++reg_wob; }\n"
+                "      }\n"
+                "    }\n"
                 "  }\n"
-                '  if (rank == 0 && (reg_wqa + reg_wkv + reg_wqb) > 0) std::printf("pearl[rank 0]: registered FP8 infer layers: wq_a=%d wkv=%d wq_b=%d\\n", reg_wqa, reg_wkv, reg_wqb);\n'
+                '  if (rank == 0 && (reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob) > 0)\n'
+                '    std::printf("pearl[rank 0]: registered VRAM-slim FP8 layers: wq_a=%d wkv=%d wq_b=%d toa_wqb=%d wo_b=%d (total=%d)\\n",\n'
+                "                reg_wqa, reg_wkv, reg_wqb, reg_toa_wqb, reg_wob, reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob);\n"
                 "}",
             ),
             (
@@ -186,6 +317,153 @@ def main() -> None:
                 "    } else {\n"
                 "      dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);\n"
                 "    }",
+            ),
+            (
+                "  auto run_local_wqb = [&]() {\n"
+                "    if (n <= 0) return;\n"
+                "    const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);\n"
+                "    const uint8_t* const qq_loc = p.qq + (size_t)r0 * kQLora;\n"
+                "    const uint8_t* const qs_loc = p.qs + (size_t)r0 * (kQLora / 32);\n"
+                "    for (int k = 0; k < kRanks; ++k) {\n"
+                "      const dsk::Fp8Seg qseg{g.wqb + k * wqb_b, g.sqb + k * sqb_b, p.q + (size_t)k * n * kQ, kQ};\n"
+                "      dsk::gemm_fp8_p(qq_loc, qs_loc, n, &qseg, 1, kQLora, st);\n"
+                "    }\n"
+                "  };",
+                "  auto run_local_wqb = [&]() {\n"
+                "    if (n <= 0) return;\n"
+                "    const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);\n"
+                "    const uint8_t* const qq_loc = p.qq + (size_t)r0 * kQLora;\n"
+                "    const uint8_t* const qs_loc = p.qs + (size_t)r0 * (kQLora / 32);\n"
+                "    const int n4 = n & ~3;\n"
+                "    bool prev_mined = false;\n"
+                "    for (int k = 0; k < kRanks; ++k) {\n"
+                "      const dsk::Fp8Seg qseg{g.wqb + k * wqb_b, g.sqb + k * sqb_b, p.q + (size_t)k * n * kQ, kQ};\n"
+                "      if (pearl_rt && L < 20 && pearl_toa_wqb_handles[L][k] >= 0 && n4 > 0 &&\n"
+                "          pearl_rt->try_infer_gemm_fp8(pearl_toa_wqb_handles[L][k], qq_loc, qs_loc,\n"
+                "                                       p.q + (size_t)k * n * kQ, n4, st, prev_mined)) {\n"
+                "        prev_mined = true;\n"
+                "        if (n > n4) {\n"
+                "          const dsk::Fp8Seg qseg_t{g.wqb + k * wqb_b, g.sqb + k * sqb_b, p.q + ((size_t)k * n + n4) * kQ, kQ};\n"
+                "          dsk::gemm_fp8_p(qq_loc + (size_t)n4 * kQLora, qs_loc + (size_t)n4 * (kQLora / 32), n - n4, &qseg_t, 1, kQLora, st);\n"
+                "        }\n"
+                "      } else {\n"
+                "        dsk::gemm_fp8_p(qq_loc, qs_loc, n, &qseg, 1, kQLora, st);\n"
+                "      }\n"
+                "    }\n"
+                "  };",
+            ),
+            (
+                "            if (fuse_s4 && k == kRanks - 1) {\n"
+                "              if (!defer_wob3) {\n"
+                "                const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart,\n"
+                "                                       g.sob + (size_t)k * (kDim / 32) * (kOPart / 32), p.sub, kDim};\n"
+                "                dsk::gemm_fp8_sum4_p(p.oq, p.os, n, bseg, kOPart, p.part, (size_t)Q * kDim, st);\n"
+                "              }\n"
+                "            } else {\n"
+                "              const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                                     p.part + (size_t)k * Q * kDim, kDim};\n"
+                "              dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);\n"
+                "            }",
+                "            const int n4 = n & ~3;\n"
+                "            if (fuse_s4 && k == kRanks - 1) {\n"
+                "              if (!defer_wob3) {\n"
+                "                const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart,\n"
+                "                                       g.sob + (size_t)k * (kDim / 32) * (kOPart / 32), p.sub, kDim};\n"
+                "                if (pearl_rt && pearl_wob_handles[L][k] >= 0 && n4 > 0 &&\n"
+                "                    pearl_rt->try_infer_gemm_fp8_sum4(pearl_wob_handles[L][k], p.oq, p.os, p.sub, n4,\n"
+                "                                                      p.part, (size_t)Q * kDim, st)) {\n"
+                "                  if (n > n4) {\n"
+                "                    const dsk::Fp8Seg bseg_t{g.wob + (size_t)k * kDim * kOPart,\n"
+                "                                             g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                                             p.sub + (size_t)n4 * kDim, kDim};\n"
+                "                    dsk::gemm_fp8_sum4_p(p.oq + (size_t)n4 * kOPart, p.os + (size_t)n4 * (kOPart / 32), n - n4,\n"
+                "                                         bseg_t, kOPart, p.part + (size_t)n4 * kDim, (size_t)Q * kDim, st);\n"
+                "                  }\n"
+                "                } else {\n"
+                "                  dsk::gemm_fp8_sum4_p(p.oq, p.os, n, bseg, kOPart, p.part, (size_t)Q * kDim, st);\n"
+                "                }\n"
+                "              }\n"
+                "            } else {\n"
+                "              const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                                     p.part + (size_t)k * Q * kDim, kDim};\n"
+                "              if (pearl_rt && pearl_wob_handles[L][k] >= 0 && n4 > 0 &&\n"
+                "                  pearl_rt->try_infer_gemm_fp8(pearl_wob_handles[L][k], p.oq, p.os,\n"
+                "                                               p.part + (size_t)k * Q * kDim, n4, st, false)) {\n"
+                "                if (n > n4) {\n"
+                "                  const dsk::Fp8Seg bseg_t{g.wob + (size_t)k * kDim * kOPart,\n"
+                "                                           g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                                           p.part + ((size_t)k * Q + n4) * kDim, kDim};\n"
+                "                  dsk::gemm_fp8_p(p.oq + (size_t)n4 * kOPart, p.os + (size_t)n4 * (kOPart / 32), n - n4, &bseg_t, 1, kOPart, st);\n"
+                "                }\n"
+                "              } else {\n"
+                "                dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);\n"
+                "              }\n"
+                "            }",
+            ),
+            (
+                "  auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {\n"
+                "    const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                          p.part + (size_t)k * Q * kDim, kDim};\n"
+                "    dsk::gemm_fp8_p(xq, xs, n, &seg, 1, kOPart, st);\n"
+                "  };",
+                "  auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {\n"
+                "    const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                          p.part + (size_t)k * Q * kDim, kDim};\n"
+                "    const int n4 = n & ~3;\n"
+                "    if (pearl_rt && pearl_wob_handles[L][k] >= 0 && n4 > 0 &&\n"
+                "        pearl_rt->try_infer_gemm_fp8(pearl_wob_handles[L][k], xq, xs,\n"
+                "                                     p.part + (size_t)k * Q * kDim, n4, st, false)) {\n"
+                "      if (n > n4) {\n"
+                "        const dsk::Fp8Seg seg_t{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                                p.part + ((size_t)k * Q + n4) * kDim, kDim};\n"
+                "        dsk::gemm_fp8_p(xq + (size_t)n4 * kOPart, xs + (size_t)n4 * (kOPart / 32), n - n4, &seg_t, 1, kOPart, st);\n"
+                "      }\n"
+                "    } else {\n"
+                "      dsk::gemm_fp8_p(xq, xs, n, &seg, 1, kOPart, st);\n"
+                "    }\n"
+                "  };",
+            ),
+            (
+                "        const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                               p.part + (size_t)k * Qh * kDim, kDim};\n"
+                "        dsk::gemm_fp8_p(p.oq, p.os, Qh, &bseg, 1, kOPart, st);",
+                "        const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                               p.part + (size_t)k * Qh * kDim, kDim};\n"
+                "        const int q4 = Qh & ~3;\n"
+                "        if (pearl_rt && pearl_wob_handles[L][k] >= 0 && q4 > 0 &&\n"
+                "            pearl_rt->try_infer_gemm_fp8(pearl_wob_handles[L][k], p.oq, p.os,\n"
+                "                                         p.part + (size_t)k * Qh * kDim, q4, st, false)) {\n"
+                "          if (Qh > q4) {\n"
+                "            const dsk::Fp8Seg bseg_t{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                                     p.part + ((size_t)k * Qh + q4) * kDim, kDim};\n"
+                "            dsk::gemm_fp8_p(p.oq + (size_t)q4 * kOPart, p.os + (size_t)q4 * (kOPart / 32), Qh - q4, &bseg_t, 1, kOPart, st);\n"
+                "          }\n"
+                "        } else {\n"
+                "          dsk::gemm_fp8_p(p.oq, p.os, Qh, &bseg, 1, kOPart, st);\n"
+                "        }",
+            ),
+            (
+                "      const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                             p.sub + (size_t)off * kDim, kDim};\n"
+                "      dsk::gemm_fp8_sum4_p(p.oq + (size_t)off * kOPart, p.os + (size_t)off * (kOPart / 32), Qh, bseg, kOPart,\n"
+                "                           p.part + (size_t)off * kDim, (size_t)Q * kDim, st);",
+                "      const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                             p.sub + (size_t)off * kDim, kDim};\n"
+                "      const int q4 = Qh & ~3;\n"
+                "      if (pearl_rt && pearl_wob_handles[L][k] >= 0 && q4 > 0 &&\n"
+                "          pearl_rt->try_infer_gemm_fp8_sum4(pearl_wob_handles[L][k], p.oq + (size_t)off * kOPart,\n"
+                "                                            p.os + (size_t)off * (kOPart / 32), p.sub + (size_t)off * kDim, q4,\n"
+                "                                            p.part + (size_t)off * kDim, (size_t)Q * kDim, st)) {\n"
+                "        if (Qh > q4) {\n"
+                "          const dsk::Fp8Seg bseg_t{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),\n"
+                "                                   p.sub + (size_t)(off + q4) * kDim, kDim};\n"
+                "          dsk::gemm_fp8_sum4_p(p.oq + (size_t)(off + q4) * kOPart, p.os + (size_t)(off + q4) * (kOPart / 32), Qh - q4,\n"
+                "                               bseg_t, kOPart, p.part + (size_t)(off + q4) * kDim, (size_t)Q * kDim, st);\n"
+                "        }\n"
+                "      } else {\n"
+                "        dsk::gemm_fp8_sum4_p(p.oq + (size_t)off * kOPart, p.os + (size_t)off * (kOPart / 32), Qh, bseg, kOPart,\n"
+                "                             p.part + (size_t)off * kDim, (size_t)Q * kDim, st);\n"
+                "      }",
             ),
             (
                 "  const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};\n"
@@ -246,13 +524,19 @@ def main() -> None:
         "PEARL_V4_FP8",
     )
 
-    # 9. engine/server/main.cpp: initialize PearlRuntime on all 4 ranks
+    # 9. engine/server/main.cpp: initialize PearlRuntime BEFORE m.spec_graphs() so decode graphs capture Pearl FP8 PoUW!
     patch_file(
         eng / "server" / "main.cpp",
         [
             (
                 '#include "server/serve.h"',
                 '#include "server/serve.h"\n#include "pearl_runtime.h"  // PEARL_V4_FP8',
+            ),
+            (
+                "  if (a.mode == \"serve\") {\n"
+                "    if (a.spec) m.spec_graphs();",
+                "  if (a.mode == \"serve\") {\n"
+                "    // PEARL_V4_FP8: defer m.spec_graphs() until after session store + Pearl layer registration/prep!",
             ),
             (
                 "  Watchdog wd(a.step_timeout_s, ring);",
@@ -265,8 +549,47 @@ def main() -> None:
                 "  if (pearl_cfg.enabled) {\n"
                 "    pearl_rt.start();\n"
                 "    m.set_pearl(&pearl_rt);\n"
+                "    if (pearl_cfg.infer_mine && pearl_cfg.infer_decode) {\n"
+                "      bool ready = pearl_rt.wait_initial_ready(15.0);\n"
+                "      if (a.rank == 0) std::printf(\"pearl[rank 0]: initial V4 layer prep %s before decode CUDA graph capture\\n\", ready ? \"READY\" : \"TIMED OUT\");\n"
+                "    }\n"
+                "  }\n"
+                "  if (a.mode == \"serve\" && a.spec) {\n"
+                "    ring.barrier();\n"
+                "    m.spec_graphs();\n"
+                "    ring.barrier();\n"
                 "  }\n"
                 "  Watchdog wd(a.step_timeout_s, ring);",
+            ),
+        ],
+        "PEARL_V4_FP8",
+    )
+
+    # 9b. engine/model/spec.cu: call pearl_rt->touch_active() on all speculative decode launches
+    patch_file(
+        eng / "model" / "spec.cu",
+        [
+            (
+                "uint64_t Model::launch_spec_batch(const SpecBatch& b) { return d_->launch_spec_batch(b); }\n"
+                "uint64_t Model::launch_verify_batch(const SpecBatch& b) { return d_->launch_verify_batch(b); }",
+                "uint64_t Model::launch_spec_batch(const SpecBatch& b) { if (d_->pearl_rt) d_->pearl_rt->touch_active(); return d_->launch_spec_batch(b); }  // PEARL_V4_FP8\n"
+                "uint64_t Model::launch_verify_batch(const SpecBatch& b) { if (d_->pearl_rt) d_->pearl_rt->touch_active(); return d_->launch_verify_batch(b); }",
+            ),
+            (
+                "uint64_t Model::launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c, bool verify) {\n"
+                "  return d_->launch_spec(R, pos0, tokens, sp, c, verify);\n"
+                "}\n"
+                "uint64_t Model::launch_verify(const Sampling& sp, const SpecCfg& c, int pos_bound) {\n"
+                "  return d_->launch_verify(sp, c, pos_bound);\n"
+                "}",
+                "uint64_t Model::launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c, bool verify) {\n"
+                "  if (d_->pearl_rt) d_->pearl_rt->touch_active();\n"
+                "  return d_->launch_spec(R, pos0, tokens, sp, c, verify);\n"
+                "}\n"
+                "uint64_t Model::launch_verify(const Sampling& sp, const SpecCfg& c, int pos_bound) {\n"
+                "  if (d_->pearl_rt) d_->pearl_rt->touch_active();\n"
+                "  return d_->launch_verify(sp, c, pos_bound);\n"
+                "}",
             ),
         ],
         "PEARL_V4_FP8",

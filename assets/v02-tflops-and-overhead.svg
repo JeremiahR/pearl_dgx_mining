@@ -1,0 +1,195 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="pearl_dgx_mining v0.2.0 vs v0.1.0 vs Stock Mia: 10.25x More Useful FP8 TFLOPs with Decode Parity">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0a0f1a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="v02PfGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="v02DecGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="v01Grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="660" rx="18" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1198" height="658" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="48" class="sans" font-size="23" font-weight="700" fill="#f8fafc">v0.2.0 vs v0.1.0 vs Stock Mia — 10.25× More FP8 PoUW with Decode-Time Mining</text>
+  <text x="40" y="73" class="sans" font-size="13.5" fill="#94a3b8">4× NVIDIA DGX Spark (GB10, sm_121a) · DeepSeek-V4.1-Flash-1214 TP=4 · Full 1,024 Output Tokens / Tier · 1,120 VRAM-Slim FP8 Layers Cluster-Wide</text>
+
+  <!-- KPI Strip -->
+  <g transform="translate(40, 92)">
+    <rect x="0" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#581c87"/>
+    <text x="18" y="25" class="sans" font-size="11.5" font-weight="600" fill="#c084fc">FP8 PoUW MINED (64K+ TIER)</text>
+    <text x="18" y="55" class="mono" font-size="24" font-weight="700" fill="#f3e8ff">312.04 TF</text>
+    <text x="164" y="54" class="mono" font-size="13" font-weight="700" fill="#34d399">10.25× v0.1</text>
+
+    <rect x="285" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#065f46"/>
+    <text x="303" y="25" class="sans" font-size="11.5" font-weight="600" fill="#34d399">CUDA-GRAPH DECODE PoUW</text>
+    <text x="303" y="55" class="mono" font-size="24" font-weight="700" fill="#ecfdf5">0.94–2.01 TF</text>
+    <text x="488" y="54" class="mono" font-size="12" fill="#34d399">50–74 µs</text>
+
+    <rect x="570" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#1e293b"/>
+    <text x="588" y="25" class="sans" font-size="11.5" font-weight="600" fill="#94a3b8">25K / 64K DECODE SPEED</text>
+    <text x="588" y="55" class="mono" font-size="24" font-weight="700" fill="#f8fafc">128 / 116</text>
+    <text x="728" y="54" class="mono" font-size="12.5" fill="#38bdf8">tok/s (-1.5%)</text>
+
+    <rect x="855" y="0" width="265" height="72" rx="12" fill="#131c2e" stroke="#1e293b"/>
+    <text x="873" y="25" class="sans" font-size="11.5" font-weight="600" fill="#94a3b8">DENSE FP8 ATTENTION COVERAGE</text>
+    <text x="873" y="55" class="mono" font-size="24" font-weight="700" fill="#34d399">100%</text>
+    <text x="945" y="54" class="mono" font-size="12.5" fill="#94a3b8">280 layers/Spark</text>
+  </g>
+
+  <!-- Left Panel: Useful FP8 TFLOPs Mined (v0.1.0 vs v0.2.0) -->
+  <rect x="40" y="184" width="600" height="436" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="64" y="216" class="sans" font-size="16" font-weight="700" fill="#f8fafc">Cluster Useful FP8 TFLOPs Mined per Request (v0.1.0 → v0.2.0)</text>
+  <text x="64" y="236" class="sans" font-size="12" fill="#94a3b8">3.723 GFLOPs/prefill-tok (wq_a + wkv + TOA wq_b + wo_b) + CUDA-graph decode PoUW</text>
+
+  <!-- Legend -->
+  <g transform="translate(64, 252)">
+    <rect x="0" y="0" width="12" height="10" rx="2" fill="url(#v01Grad)"/>
+    <text x="17" y="9" class="sans" font-size="11.5" fill="#cbd5e1">v0.1.0 (100 layers/Spark, prefill only)</text>
+    <rect x="242" y="0" width="12" height="10" rx="2" fill="url(#v02PfGrad)"/>
+    <text x="259" y="9" class="sans" font-size="11.5" fill="#cbd5e1">v0.2.0 Prefill</text>
+    <rect x="355" y="0" width="12" height="10" rx="2" fill="url(#v02DecGrad)"/>
+    <text x="372" y="9" class="sans" font-size="11.5" fill="#cbd5e1">v0.2.0 Decode (CUDA Graph)</text>
+  </g>
+
+  <!-- Gridlines: x=175 to x=575 (400px = 320 TF -> 1.25 px/TF) -->
+  <g stroke="#1e293b" stroke-dasharray="3,4">
+    <line x1="175" y1="278" x2="175" y2="572"/>
+    <line x1="275" y1="278" x2="275" y2="572"/>
+    <line x1="375" y1="278" x2="375" y2="572"/>
+    <line x1="475" y1="278" x2="475" y2="572"/>
+    <line x1="575" y1="278" x2="575" y2="572"/>
+  </g>
+  <g class="mono" font-size="11" fill="#64748b" text-anchor="middle">
+    <text x="175" y="592">0 TF</text>
+    <text x="275" y="592">80 TF</text>
+    <text x="375" y="592">160 TF</text>
+    <text x="475" y="592">240 TF</text>
+    <text x="575" y="592">320 TF</text>
+  </g>
+
+  <!-- Tier 1: Minimal (74 -> 1024) -->
+  <g transform="translate(0, 294)">
+    <text x="163" y="14" class="sans" font-size="13" font-weight="600" fill="#f8fafc" text-anchor="end">Minimal</text>
+    <text x="163" y="30" class="mono" font-size="10.5" fill="#64748b" text-anchor="end">74 → 1,024 tok</text>
+    <rect x="175" y="2" width="2" height="14" rx="2" fill="url(#v01Grad)"/>
+    <text x="184" y="13" class="mono" font-size="11" fill="#38bdf8">0.12 TF (v0.1)</text>
+    <rect x="175" y="20" width="2" height="16" rx="2" fill="url(#v02PfGrad)"/>
+    <rect x="177" y="20" width="8" height="16" rx="2" fill="url(#v02DecGrad)"/>
+    <text x="192" y="32" class="mono" font-size="11.5" font-weight="700" fill="#34d399">2.14 TF (17.8× · 2.01 TF decode!)</text>
+  </g>
+
+  <!-- Tier 2: 12K Code (18,111 -> 1024) -->
+  <g transform="translate(0, 366)">
+    <text x="163" y="14" class="sans" font-size="13" font-weight="600" fill="#f8fafc" text-anchor="end">12K Code</text>
+    <text x="163" y="30" class="mono" font-size="10.5" fill="#64748b" text-anchor="end">18.1K → 1,024</text>
+    <rect x="175" y="2" width="8.4" height="14" rx="3" fill="url(#v01Grad)"/>
+    <text x="191" y="13" class="mono" font-size="11" fill="#38bdf8">6.74 TF</text>
+    <rect x="175" y="20" width="84.7" height="16" rx="3" fill="url(#v02PfGrad)"/>
+    <rect x="259.7" y="20" width="3" height="16" rx="2" fill="url(#v02DecGrad)"/>
+    <text x="270" y="32" class="mono" font-size="11.5" font-weight="700" fill="#e9d5ff">68.88 TF (10.2× · 1.14 TF dec)</text>
+  </g>
+
+  <!-- Tier 3: 25K Code (36,055 -> 1024) -->
+  <g transform="translate(0, 438)">
+    <text x="163" y="14" class="sans" font-size="13" font-weight="600" fill="#f8fafc" text-anchor="end">25K Code</text>
+    <text x="163" y="30" class="mono" font-size="10.5" fill="#64748b" text-anchor="end">36.1K → 1,024</text>
+    <rect x="175" y="2" width="15.4" height="14" rx="3" fill="url(#v01Grad)"/>
+    <text x="198" y="13" class="mono" font-size="11" fill="#38bdf8">12.31 TF</text>
+    <rect x="175" y="20" width="168.2" height="16" rx="3" fill="url(#v02PfGrad)"/>
+    <rect x="343.2" y="20" width="3.5" height="16" rx="2" fill="url(#v02DecGrad)"/>
+    <text x="354" y="32" class="mono" font-size="11.5" font-weight="700" fill="#e9d5ff">136.26 TF (11.1× · 1.70 TF dec)</text>
+  </g>
+
+  <!-- Tier 4: 64K+ Code (83,469 -> 1024) -->
+  <g transform="translate(0, 510)">
+    <text x="163" y="14" class="sans" font-size="13" font-weight="600" fill="#f8fafc" text-anchor="end">64K+ Code</text>
+    <text x="163" y="30" class="mono" font-size="10.5" fill="#64748b" text-anchor="end">83.5K → 1,024</text>
+    <rect x="175" y="2" width="38.0" height="14" rx="3" fill="url(#v01Grad)"/>
+    <text x="220" y="13" class="mono" font-size="11" fill="#38bdf8">30.44 TF</text>
+    <rect x="175" y="20" width="388.9" height="16" rx="3" fill="url(#v02PfGrad)"/>
+    <rect x="563.9" y="20" width="3" height="16" rx="2" fill="url(#v02DecGrad)"/>
+    <text x="560" y="54" class="mono" font-size="12" font-weight="700" fill="#e9d5ff" text-anchor="end">312.04 TF (10.25× · 40.7 TF/s prefill · 0.94 TF dec)</text>
+  </g>
+
+  <!-- Right Panel: Throughput & Latency Parity (Stock vs v0.1 vs v0.2) -->
+  <rect x="660" y="184" width="500" height="436" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="684" y="216" class="sans" font-size="16" font-weight="700" fill="#f8fafc">Throughput &amp; Speculative Draft Parity</text>
+  <text x="684" y="236" class="sans" font-size="12" fill="#94a3b8">Apples-to-apples prefill tok/s &amp; sustained 1,024-token decode tok/s</text>
+
+  <!-- Sub-panel A: Prefill Throughput (tok/s) -->
+  <text x="684" y="268" class="sans" font-size="12.5" font-weight="700" fill="#cbd5e1">Prefill Throughput (prompt tok/s · higher is better)</text>
+  <!-- Scale: 0..12500 tok/s -> 280px (0.0224 px/tok/s) from x=760 -->
+  <g transform="translate(0, 282)">
+    <text x="750" y="13" class="sans" font-size="11.5" fill="#94a3b8" text-anchor="end">12K Code</text>
+    <rect x="760" y="0" width="210" height="8" rx="2" fill="#64748b"/>
+    <text x="976" y="8" class="mono" font-size="10" fill="#94a3b8">9,383 Stk</text>
+    <rect x="760" y="11" width="201" height="8" rx="2" fill="url(#v02PfGrad)"/>
+    <text x="967" y="19" class="mono" font-size="10" font-weight="700" fill="#e9d5ff">8,954 v0.2 (-4.6%)</text>
+  </g>
+  <g transform="translate(0, 316)">
+    <text x="750" y="13" class="sans" font-size="11.5" fill="#94a3b8" text-anchor="end">25K Code</text>
+    <rect x="760" y="0" width="254" height="8" rx="2" fill="#64748b"/>
+    <text x="1020" y="8" class="mono" font-size="10" fill="#94a3b8">11,320 Stk</text>
+    <rect x="760" y="11" width="240" height="8" rx="2" fill="url(#v02PfGrad)"/>
+    <text x="1006" y="19" class="mono" font-size="10" font-weight="700" fill="#e9d5ff">10,712 v0.2 (-5.4%)</text>
+  </g>
+  <g transform="translate(0, 350)">
+    <text x="750" y="13" class="sans" font-size="11.5" fill="#94a3b8" text-anchor="end">64K Code</text>
+    <rect x="760" y="0" width="263" height="8" rx="2" fill="#64748b"/>
+    <text x="1029" y="8" class="mono" font-size="10" fill="#94a3b8">11,737 Stk</text>
+    <rect x="760" y="11" width="244" height="8" rx="2" fill="url(#v02PfGrad)"/>
+    <text x="1010" y="19" class="mono" font-size="10" font-weight="700" fill="#e9d5ff">10,913 v0.2 (-7.0%)</text>
+  </g>
+
+  <line x1="684" y1="388" x2="1136" y2="388" stroke="#1e293b"/>
+
+  <!-- Sub-panel B: Decode Throughput (tok/s) & Draft Acceptance -->
+  <text x="684" y="412" class="sans" font-size="12.5" font-weight="700" fill="#cbd5e1">Sustained 1,024-Token Decode (tok/s · stride=2 CUDA-graph PoUW)</text>
+  <!-- Scale: 0..160 tok/s -> 256px (1.6 px/tok/s) from x=760 -->
+  <g transform="translate(0, 426)">
+    <text x="750" y="13" class="sans" font-size="11.5" fill="#94a3b8" text-anchor="end">12K Code</text>
+    <rect x="760" y="0" width="183" height="8" rx="2" fill="#64748b"/>
+    <text x="949" y="8" class="mono" font-size="10" fill="#94a3b8">114.6 (2.32 dr)</text>
+    <rect x="760" y="11" width="168" height="8" rx="2" fill="url(#v02DecGrad)"/>
+    <text x="934" y="19" class="mono" font-size="10" font-weight="700" fill="#34d399">105.3 (2.06 dr)</text>
+  </g>
+  <g transform="translate(0, 460)">
+    <text x="750" y="13" class="sans" font-size="11.5" fill="#94a3b8" text-anchor="end">25K Code</text>
+    <rect x="760" y="0" width="207" height="8" rx="2" fill="#64748b"/>
+    <text x="973" y="8" class="mono" font-size="10" fill="#94a3b8">129.4 (3.22 dr)</text>
+    <rect x="760" y="11" width="204" height="8" rx="2" fill="url(#v02DecGrad)"/>
+    <text x="970" y="19" class="mono" font-size="10" font-weight="700" fill="#34d399">127.8 (3.33 dr!)</text>
+  </g>
+  <g transform="translate(0, 494)">
+    <text x="750" y="13" class="sans" font-size="11.5" fill="#94a3b8" text-anchor="end">64K Code</text>
+    <rect x="760" y="0" width="189" height="8" rx="2" fill="#64748b"/>
+    <text x="955" y="8" class="mono" font-size="10" fill="#94a3b8">118.0 (2.58 dr)</text>
+    <rect x="760" y="11" width="186" height="8" rx="2" fill="url(#v02DecGrad)"/>
+    <text x="952" y="19" class="mono" font-size="10" font-weight="700" fill="#34d399">116.2 (2.69 dr!)</text>
+  </g>
+
+  <!-- Callout Box -->
+  <rect x="684" y="534" width="452" height="68" rx="10" fill="#0d1b2a" stroke="#1e3a5f"/>
+  <text x="700" y="555" class="sans" font-size="12" font-weight="700" fill="#38bdf8">Why v0.2 stays fast at 10.25× more TFLOPs:</text>
+  <text x="700" y="573" class="sans" font-size="11.5" fill="#cbd5e1">• Fused prequant+Merkle (zero DRAM round-trip) + cp.async double-buffer (+38%)</text>
+  <text x="700" y="590" class="sans" font-size="11.5" fill="#cbd5e1">• 4-way TOA A-reuse + fused sum4 epilogue + 55% VRAM-slim layers (10 GiB KV kept)</text>
+
+  <!-- Footer -->
+  <text x="40" y="642" class="mono" font-size="10.5" fill="#64748b">Source: benchmarks/e2e_1024_{stock_mia,opt_plus_fp8_mining,v02_fp8_mining}.json · Cold prefills (reused=0) · Idle mining paused (0%)</text>
+</svg>

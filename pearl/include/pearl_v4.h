@@ -40,6 +40,14 @@ struct alignas(64) HitRecord {
   uint32_t hash_b[8];   // HB at time of hit
 };
 
+// GPU-updated decode mining counters (pinned mapped memory, safe inside captured CUDA graphs).
+struct alignas(64) DecodeStats {
+  uint64_t calls;
+  uint64_t total_flops;  // exact FLOPs accumulated on GPU (divide by 1e12 for TFLOPs)
+  uint32_t nonce;
+  uint32_t pad;
+};
+
 // Precomputed per-ancestor B-side state (cached for up to 4 blocks!).
 struct PreparedB {
   int n = 0;
@@ -106,6 +114,26 @@ void launch_merkle_roots_pair_1024(const void* d_data_a, size_t bytes_a,
                                    const uint32_t* d_key8, uint32_t* d_scratch_u32,
                                    uint32_t* d_root_a8, uint32_t* d_root_b8, cudaStream_t st);
 
+// 6c. Fused row-FP8 prequant + dual 1024-byte Blake3 Merkle roots (ZERO DRAM round-trip for leaf hashing!).
+//     Falls back automatically to unfused pair if (rows, k) isn't aligned to an exact leaf-tile multiple.
+void launch_prequant_row_fp8_merkle(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_row,
+                                    int8_t* d_codes, uint16_t* d_scales,
+                                    float* d_sumsq, float* d_amax,
+                                    const uint32_t* d_key8, uint32_t* d_scratch_u32,
+                                    uint32_t* d_root_codes8, uint32_t* d_root_scales8,
+                                    int rows, int k, cudaStream_t st);
+
+// 6d. Single-CTA fused decode A-prep: prequant_row_fp8 + dual Merkle + finalize_a_keys + noisy_quant_a.
+//     Supports m <= 16 (m % 4 == 0) and (m * k) <= 32768 (covers all decode wq_b/wo_b M=4..16 and wq_a M=4).
+//     100% CUDA-graph-capturable (zero host syncs, zero host copies, fixed device pointers).
+void launch_decode_prep_a_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_row,
+                              int8_t* d_codes, uint16_t* d_scales,
+                              const uint32_t* d_key_a8, const uint32_t* d_seed_b8,
+                              const uint8_t* d_f_a, const uint8_t* d_f_b,
+                              DeviceAKeys* d_a_keys_out,
+                              uint8_t* d_prime_out, float* d_inv_alpha_out, __nv_bfloat16* d_peel_out,
+                              int m, int k, cudaStream_t st);
+
 // 7. Derive HA, seed_A, noise_key_A, jackpot_key on GPU (1-thread kernel, zero host sync).
 void launch_finalize_a_keys(const uint32_t* d_root_codes8, const uint32_t* d_root_scales8,
                             const uint32_t* d_key_a8, const uint32_t* d_seed_b8,
@@ -158,6 +186,7 @@ void launch_mine_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
 
 // 11. Inference-fused SM121 FP8 NoisyGEMM (computes lottery + BF16 peel + unscale -> BF16 D!).
 //     D[m, n] = bf16((A' @ B'^T + A_peel @ B_peel^T) * inv_alpha_a[m] * inv_alpha_b[n])
+//     If d_sum3_part != nullptr, fuses + part[0] + part[1] + part[2] (with stride sum3_slot bf16 elems) into D_out!
 void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                              const __nv_bfloat16* d_a_peel, const __nv_bfloat16* d_b_peel,
                              const float* d_inv_alpha_a, const float* d_inv_alpha_b,
@@ -169,6 +198,29 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                              HitRecord* d_hit,
                              int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
                              uint16_t* d_snapshot_a_scales, const uint16_t* d_a_scales_src,
-                             cudaStream_t st);
+                             cudaStream_t st,
+                             const __nv_bfloat16* d_sum3_part = nullptr,
+                             size_t sum3_slot = 0,
+                             DecodeStats* d_dec_stats = nullptr);
+
+// 12. Dedicated small-M (m = 4, 8, 12, 16) SM121 Decode Mining GEMM (BM=16, BN=128, BK=64, 1x4 warps).
+//     Saturates GB10 SMs & DRAM bandwidth with zero wasted M-tiles, exact 4x128 lottery, BF16 peel, CUDA-graph-safe!
+void launch_decode_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
+                              const __nv_bfloat16* d_a_peel, const __nv_bfloat16* d_b_peel,
+                              const float* d_inv_alpha_a, const float* d_inv_alpha_b,
+                              __nv_bfloat16* d_out,
+                              int m, int n, int k,
+                              const DeviceAKeys* d_a_keys, const uint32_t* d_hash_b8,
+                              const uint32_t* d_bound8,
+                              uint32_t layer_id,
+                              HitRecord* d_hit,
+                              int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
+                              uint16_t* d_snapshot_a_scales, const uint16_t* d_a_scales_src,
+                              DecodeStats* d_dec_stats,
+                              cudaStream_t st);
+
+// Warm one-time cudaFuncSetAttribute calls at startup so CUDA graph capture never touches them.
+void warm_ops_smem_attributes();
+void warm_gemm_smem_attributes();
 
 }  // namespace pearl

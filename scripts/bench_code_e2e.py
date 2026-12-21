@@ -298,20 +298,26 @@ def main() -> None:
             time.sleep(2.1)
             st1 = read_stats()
             d_calls = int(st1.get("infer_calls", 0)) - int(st0.get("infer_calls", 0))
+            d_dec_calls = int(st1.get("decode_calls", 0)) - int(st0.get("decode_calls", 0))
             d_tf = float(st1.get("infer_tflops", 0.0)) - float(st0.get("infer_tflops", 0.0))
+            d_pf_tf = float(st1.get("prefill_tflops", 0.0)) - float(st0.get("prefill_tflops", 0.0))
+            d_dec_tf = float(st1.get("decode_tflops", 0.0)) - float(st0.get("decode_tflops", 0.0))
             rec = {
                 "tier": tier_name,
                 **m,
                 **{k: v for k, v in srv.items() if k != "prompt_tokens"},
                 "rank0_fp8_calls": d_calls,
+                "rank0_decode_calls": d_dec_calls,
                 "cluster_fp8_tflops": round(4.0 * d_tf, 3),
+                "cluster_prefill_tflops": round(4.0 * d_pf_tf, 3),
+                "cluster_decode_tflops": round(4.0 * d_dec_tf, 3),
             }
             tiers_out.append(rec)
             print(
                 f"[{args.label}][{tier_name:<8}] prompt={rec['prompt_tokens']:>5} (reused={rec.get('reused_tokens', 0)}) "
                 f"TTFT={rec['ttft_ms']:>7.1f}ms TTLT={rec['ttlt_ms']:>7.1f}ms "
                 f"resp={rec['resp_tps']:>5.1f} tok/s (srv_dec={rec.get('decode_tps', 0):>5.1f}, drafts={rec.get('drafts_accepted', 0):.2f}) "
-                f"fp8_calls={d_calls} cluster_fp8={4*d_tf:.2f}TF",
+                f"fp8_calls={d_calls} (dec={d_dec_calls}) cluster_fp8={4*d_tf:.2f}TF (pf={4*d_pf_tf:.2f} dec={4*d_dec_tf:.2f})",
                 flush=True,
             )
 
