@@ -136,18 +136,23 @@ export interface PearlProfileOption {
   key: PearlProfileKey;
   label: string;
   pct: number;
+  targetTempC?: number;
   warnTempC: number;
   critTempC: number;
+  maxPct?: number;
   recommended: boolean;
   impact: string;
 }
 
 export interface PearlWatchdogStatus {
   online: boolean;
-  profile: PearlProfileKey;
+  mode?: "thermal" | "manual";
+  profile: PearlProfileKey | "custom";
   recommendedProfile: PearlProfileKey;
+  targetTempC?: number;
   targetIdlePct: number;
   effectiveIdlePct: number;
+  maxPct?: number;
   warnTempC: number;
   critTempC: number;
   thermalState: string;

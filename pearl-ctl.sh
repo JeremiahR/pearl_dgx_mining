@@ -20,23 +20,23 @@ case "${1:-}" in
   profile)
     prof="${2:-}"
     case "${prof}" in
-      off)  pct=0;   desc="0% — Inference PoUW only (~45-50W, ~50C, zero idle noise)" ;;
-      low)  pct=20;  desc="20% — Whisper-quiet (~97W, ~54C, zero thermal wear)" ;;
-      med)  pct=45;  desc="45% — RECOMMENDED sweet spot (~230W, ~62-66C, ~71% max hashrate, offsets power bill)" ;;
-      high) pct=100; desc="100% — Max hashrate (~340W, ~70-80C, active thermal watchdog enabled)" ;;
+      off)  pct=0;  desc="Off — Inference PoUW only (idle mining disabled)" ;;
+      low)  pct=20; desc="Low (<=62°C) — Cool & whisper-quiet (watchdog auto-tunes power %)" ;;
+      med)  pct=45; desc="Med (<=70°C) — RECOMMENDED longevity sweet spot (watchdog auto-tunes power %)" ;;
+      high) pct=75; desc="High (<=78°C) — Max safe hashrate (watchdog auto-tunes up to 100%)" ;;
       *)
         echo "Usage: $0 profile <off|low|med|high>" >&2
-        echo "  off  : 0%   — Inference PoUW only (~45-50W, ~50C)" >&2
-        echo "  low  : 20%  — Whisper-quiet (~97W, ~54C)" >&2
-        echo "  med  : 45%  — RECOMMENDED sweet spot (~230W, ~62-66C)" >&2
-        echo "  high : 100% — Max throughput (~340W, thermal-guarded)" >&2
+        echo "  off  : Idle off   — Inference PoUW only" >&2
+        echo "  low  : <= 62°C    — Cool & whisper-quiet (auto-tunes power %)" >&2
+        echo "  med  : <= 70°C    — RECOMMENDED sweet spot (auto-tunes power %)" >&2
+        echo "  high : <= 78°C    — Max safe hashrate (auto-tunes up to 100%)" >&2
         exit 1
         ;;
     esac
     mkdir -p "${RUN_DIR}"
-    echo "${prof}" > "${PROFILE_FILE}"
     echo "${pct}" > "${PCT_FILE}"
-    echo "Applied Pearl idle profile '${prof}': ${desc}"
+    echo "${prof}" > "${PROFILE_FILE}"
+    echo "Applied Pearl thermal profile '${prof}': ${desc}"
     ;;
   pct)
     val="${2:-}"

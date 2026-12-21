@@ -12,11 +12,11 @@ interface PearlMiningCardProps {
   onOpenDetails?: () => void;
 }
 
-const QUICK_PROFILES: Array<{ key: PearlProfileKey; label: string; pct: number; rec?: boolean }> = [
-  { key: "off", label: "Off", pct: 0 },
-  { key: "low", label: "Low", pct: 20 },
-  { key: "med", label: "Med ★", pct: 45, rec: true },
-  { key: "high", label: "High", pct: 100 },
+const QUICK_PROFILES: Array<{ key: PearlProfileKey; label: string; temp: string; rec?: boolean }> = [
+  { key: "off", label: "Off", temp: "0%" },
+  { key: "low", label: "Low 62°C", temp: "≤ 62°C" },
+  { key: "med", label: "Med 70°C ★", temp: "≤ 70°C", rec: true },
+  { key: "high", label: "High 78°C", temp: "≤ 78°C" },
 ];
 
 export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
@@ -132,10 +132,10 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
             key={p.key}
             type="button"
             disabled={busy}
-            className={`pm-preset ${activeProfile === p.key ? "is-active" : ""}`}
-            style={{ padding: "3px 9px", fontSize: 11 }}
+            className={`pm-preset ${st.watchdog?.mode !== "manual" && activeProfile === p.key ? "is-active" : ""}`}
+            style={{ padding: "3px 8px", fontSize: 11 }}
             onClick={() => void selectProfile(p.key)}
-            title={`${p.label} (${p.pct}%)`}
+            title={`Auto-tune cluster power to hold ${p.temp}`}
           >
             {p.label}
           </button>

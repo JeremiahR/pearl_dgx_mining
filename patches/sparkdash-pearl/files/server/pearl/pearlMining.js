@@ -22,37 +22,45 @@ const IDLE_PROFILES = {
     key: "off",
     label: "Off",
     pct: 0,
-    warnTempC: 70,
+    targetTempC: 0,
+    warnTempC: 0,
     critTempC: 82,
+    maxPct: 0,
     recommended: false,
-    impact: "Inference PoUW only (~50W, ~58C, zero idle noise)",
+    impact: "Inference PoUW only (idle mining off)",
   },
   low: {
     key: "low",
     label: "Low",
     pct: 20,
-    warnTempC: 68,
-    critTempC: 78,
+    targetTempC: 62,
+    warnTempC: 62,
+    critTempC: 74,
+    maxPct: 50,
     recommended: false,
-    impact: "Whisper-quiet (~99W, ~61C, zero thermal wear)",
+    impact: "Cool & whisper-quiet — auto-tunes power to hold <= 62°C",
   },
   med: {
     key: "med",
     label: "Med",
     pct: 45,
-    warnTempC: 75,
-    critTempC: 82,
+    targetTempC: 70,
+    warnTempC: 70,
+    critTempC: 80,
+    maxPct: 85,
     recommended: true,
-    impact: "Recommended sweet spot (~211W, ~63-71C, offsets power bill)",
+    impact: "Recommended sweet spot — auto-tunes power to hold <= 70°C",
   },
   high: {
     key: "high",
     label: "High",
-    pct: 100,
-    warnTempC: 80,
+    pct: 75,
+    targetTempC: 78,
+    warnTempC: 78,
     critTempC: 84,
+    maxPct: 100,
     recommended: false,
-    impact: "Max hashrate (~348W, ~296 T-MAC/s, thermal-guarded)",
+    impact: "Max safe hashrate — auto-tunes power up to 100% at <= 78°C",
   },
 };
 
@@ -103,6 +111,14 @@ function readIdlePct(fallback = 20) {
   }
 }
 
+function getMtimeMs(filePath) {
+  try {
+    return fs.existsSync(filePath) ? fs.statSync(filePath).mtimeMs : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function readIdleProfile(fallbackPct = 45) {
   try {
     if (fs.existsSync(PROFILE_PATH)) {
@@ -123,10 +139,11 @@ function writeIdleProfile(profileKey) {
   const prof = IDLE_PROFILES[key];
   if (!prof) throw new Error("profile must be one of: off, low, med, high");
   fs.mkdirSync(RUN_DIR, { recursive: true });
+  // Write seed pct first, then profile file so watchdog always locks into thermal mode
+  writeIdlePct(prof.pct);
   const ptmp = `${PROFILE_PATH}.tmp`;
   fs.writeFileSync(ptmp, `${key}\n`, "utf8");
   fs.renameSync(ptmp, PROFILE_PATH);
-  writeIdlePct(prof.pct);
   return prof;
 }
 
@@ -636,9 +653,26 @@ export function createPearlMiningService({ monitors, getSettings }) {
     const rank0Fresh = rank0 && Number.isFinite(rank0.ts) && nowS - rank0.ts <= 15;
     const gwFresh = gw && Number.isFinite(gw.ts) && nowS - gw.ts <= 15;
     const wdFresh = wd && Number.isFinite(wd.ts) && nowS - wd.ts <= 35;
-    const activeProfile =
-      (wdFresh && wd.profile && IDLE_PROFILES[wd.profile] ? wd.profile : null) ||
-      readIdleProfile(idlePowerPct);
+
+    // Instant UI coherence on click: if profile or pct file was just written more recently than
+    // watchdog's last status file, reflect the user's new selection immediately without waiting!
+    const profMtime = getMtimeMs(PROFILE_PATH);
+    const pctMtime = getMtimeMs(PCT_PATH);
+    const wdMtime = getMtimeMs(WATCHDOG_STATUS_PATH);
+    const profJustClicked = profMtime > wdMtime + 50 && profMtime >= pctMtime - 50;
+    const manualJustDragged = pctMtime > wdMtime + 50 && pctMtime > profMtime + 50;
+
+    const diskProfile = readIdleProfile(idlePowerPct);
+    const activeMode = profJustClicked
+      ? "thermal"
+      : manualJustDragged
+        ? "manual"
+        : String(wd?.mode || "thermal");
+    const activeProfile = profJustClicked
+      ? diskProfile
+      : manualJustDragged
+        ? (idlePowerPct <= 0 ? "off" : "custom")
+        : (wdFresh && wd.profile ? String(wd.profile) : diskProfile);
     const profDef = IDLE_PROFILES[activeProfile] || IDLE_PROFILES.med;
 
     const sparkCount = fleet.count || 4;
@@ -823,16 +857,23 @@ export function createPearlMiningService({ monitors, getSettings }) {
       },
       watchdog: {
         online: Boolean(wdFresh),
+        mode: activeMode,
         profile: activeProfile,
         recommendedProfile: wd?.recommended_profile || "med",
-        targetIdlePct: Number(wd?.target_idle_pct ?? profDef.pct),
-        effectiveIdlePct: Number(wd?.effective_idle_pct ?? idlePowerPct),
-        warnTempC: Number(wd?.warn_temp_c ?? profDef.warnTempC),
-        critTempC: Number(wd?.crit_temp_c ?? profDef.critTempC),
-        thermalState: String(wd?.thermal_state || (idlePowerPct <= 0 ? "idle_off" : "cool")),
+        targetTempC: activeMode === "manual" ? 0 : Number(profJustClicked ? profDef.targetTempC : (wd?.target_temp_c ?? profDef.targetTempC ?? 0)),
+        targetIdlePct: Number(profJustClicked ? profDef.pct : (manualJustDragged ? idlePowerPct : (wd?.target_idle_pct ?? profDef.pct))),
+        effectiveIdlePct: Number(profJustClicked || manualJustDragged ? idlePowerPct : (wd?.effective_idle_pct ?? idlePowerPct)),
+        maxPct: Number(profJustClicked ? profDef.maxPct : (wd?.max_pct ?? profDef.maxPct ?? 100)),
+        warnTempC: activeMode === "manual" ? 0 : Number(profJustClicked ? profDef.targetTempC : (wd?.warn_temp_c ?? profDef.targetTempC ?? 0)),
+        critTempC: Number(profJustClicked ? profDef.critTempC : (wd?.crit_temp_c ?? profDef.critTempC)),
+        thermalState: profJustClicked
+          ? (activeProfile === "off" ? "idle_off" : "tracking")
+          : manualJustDragged
+            ? (idlePowerPct <= 0 ? "idle_off" : "manual")
+            : String(wd?.thermal_state || (idlePowerPct <= 0 ? "idle_off" : "locked")),
         hottestSpark: String(wd?.hottest_spark || ""),
         hottestTempC: Number(wd?.hottest_temp_c ?? fleet.maxTempC ?? 0),
-        thermalBackoffs: Number(wd?.thermal_backoffs ?? 0),
+        thermalBackoffs: Number(wd?.thermal_adjustments ?? wd?.thermal_backoffs ?? 0),
         gatewayRestarts: Number(wd?.gateway_restarts ?? 0),
         lastAction: String(wd?.last_action || ""),
         ts: Number(wd?.ts ?? 0),
