@@ -130,6 +130,35 @@ export interface PearlHealthStatus {
   };
 }
 
+export type PearlProfileKey = "off" | "low" | "med" | "high";
+
+export interface PearlProfileOption {
+  key: PearlProfileKey;
+  label: string;
+  pct: number;
+  warnTempC: number;
+  critTempC: number;
+  recommended: boolean;
+  impact: string;
+}
+
+export interface PearlWatchdogStatus {
+  online: boolean;
+  profile: PearlProfileKey;
+  recommendedProfile: PearlProfileKey;
+  targetIdlePct: number;
+  effectiveIdlePct: number;
+  warnTempC: number;
+  critTempC: number;
+  thermalState: string;
+  hottestSpark: string;
+  hottestTempC: number;
+  thermalBackoffs: number;
+  gatewayRestarts: number;
+  lastAction: string;
+  ts: number;
+}
+
 export interface PearlMiningStatus {
   ts: number;
   active: boolean;
@@ -152,6 +181,9 @@ export interface PearlMiningStatus {
   inference: PearlInferenceStatus;
   config: {
     idlePowerPct: number;
+    profile?: PearlProfileKey;
+    recommendedProfile?: PearlProfileKey;
+    profiles?: PearlProfileOption[];
     maxPowerW: number;
     targetWattsPerSpark: number;
     targetWattsCluster: number;
@@ -159,6 +191,7 @@ export interface PearlMiningStatus {
     peakClusterTmacS: number;
     idleBaseWPerSpark: number;
   };
+  watchdog?: PearlWatchdogStatus;
   hashrate: {
     rank0TmacS: number;
     rank0TflopsS: number;
@@ -257,6 +290,23 @@ export async function updatePearlIdlePct(idlePowerPct: number): Promise<PearlMin
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `Failed to update idle power % (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function updatePearlProfile(profile: PearlProfileKey): Promise<PearlMiningStatus> {
+  const res = await fetch("/api/pearl/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ profile }),
+  });
+  if (res.status === 401) {
+    reportAuthRequired();
+    throw new Error("Authentication required");
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `Failed to apply profile (${res.status})`);
   }
   return res.json();
 }

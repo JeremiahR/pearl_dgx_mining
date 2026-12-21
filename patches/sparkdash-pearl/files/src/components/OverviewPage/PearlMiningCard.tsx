@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { fetchPearlStatus, updatePearlIdlePct, type PearlMiningStatus } from "../../api/pearlClient";
+import {
+  fetchPearlStatus,
+  updatePearlProfile,
+  type PearlMiningStatus,
+  type PearlProfileKey,
+} from "../../api/pearlClient";
 import { usePearlAnonymize } from "../../hooks/usePearlAnonymize";
 import "../../styles/mining.css";
 
@@ -7,7 +12,12 @@ interface PearlMiningCardProps {
   onOpenDetails?: () => void;
 }
 
-const QUICK_PCTS = [0, 20, 50, 100];
+const QUICK_PROFILES: Array<{ key: PearlProfileKey; label: string; pct: number; rec?: boolean }> = [
+  { key: "off", label: "Off", pct: 0 },
+  { key: "low", label: "Low", pct: 20 },
+  { key: "med", label: "Med ★", pct: 45, rec: true },
+  { key: "high", label: "High", pct: 100 },
+];
 
 export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
   const [st, setSt] = useState<PearlMiningStatus | null>(null);
@@ -30,14 +40,16 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
 
   if (!st || (!st.minerOnline && !st.gatewayOnline)) return null;
 
-  const setPct = async (pct: number) => {
+  const selectProfile = async (profile: PearlProfileKey) => {
     setBusy(true);
     try {
-      setSt(await updatePearlIdlePct(pct));
+      setSt(await updatePearlProfile(profile));
     } finally {
       setBusy(false);
     }
   };
+
+  const activeProfile = st.watchdog?.profile ?? st.config.profile;
 
   const net = st.earnings.netUsdPerDay;
   const netLabel =
@@ -49,8 +61,20 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <span style={{ fontWeight: 600, fontSize: 12.5, color: "var(--color-text-strong)" }}>Pearl Mining</span>
           <span className={`pm-badge ${st.active ? "pm-badge--live" : "pm-badge--paused"}`}>
-            {st.active ? `${st.config.idlePowerPct}%` : "Off"}
+            {st.active ? `${(activeProfile || "custom").toUpperCase()} · ${st.config.idlePowerPct}%` : "Off"}
           </span>
+          {st.watchdog?.online && st.watchdog.hottestTempC > 0 ? (
+            <span
+              className={`pm-badge ${
+                st.watchdog.thermalState === "throttled" || st.watchdog.thermalState === "critical_cutoff"
+                  ? "pm-badge--paused"
+                  : ""
+              }`}
+              title={`Thermal watchdog: ${st.watchdog.hottestSpark} ${st.watchdog.hottestTempC.toFixed(1)}°C (warn ${st.watchdog.warnTempC}°C)`}
+            >
+              {st.watchdog.hottestTempC.toFixed(0)}°C
+            </span>
+          ) : null}
           {st.inference?.gatewayOnline && st.inference.certVersion === 4 ? (
             <span className="pm-badge pm-badge--proto" title={`Inference PoUW: ${st.labels?.infer ?? "testnet-fp8"}`}>
               {st.labels?.infer ?? "testnet-fp8"}
@@ -103,16 +127,17 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
       </div>
 
       <div className="pm-presets">
-        {QUICK_PCTS.map((p) => (
+        {QUICK_PROFILES.map((p) => (
           <button
-            key={p}
+            key={p.key}
             type="button"
             disabled={busy}
-            className={`pm-preset ${Math.round(st.config.idlePowerPct) === p ? "is-active" : ""}`}
-            style={{ padding: "3px 8px", fontSize: 11 }}
-            onClick={() => void setPct(p)}
+            className={`pm-preset ${activeProfile === p.key ? "is-active" : ""}`}
+            style={{ padding: "3px 9px", fontSize: 11 }}
+            onClick={() => void selectProfile(p.key)}
+            title={`${p.label} (${p.pct}%)`}
           >
-            {p === 0 ? "Off" : p === 100 ? "Max" : `${p}%`}
+            {p.label}
           </button>
         ))}
       </div>

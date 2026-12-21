@@ -4,9 +4,11 @@ import { usePearlAnonymize } from "../../hooks/usePearlAnonymize";
 import {
   fetchPearlStatus,
   updatePearlIdlePct,
+  updatePearlProfile,
   type PearlBucket5m,
   type PearlHistoryPoint,
   type PearlMiningStatus,
+  type PearlProfileKey,
 } from "../../api/pearlClient";
 import "../../styles/mining.css";
 
@@ -16,12 +18,26 @@ interface MiningPageProps {
   onSelectSpark?: (id: string) => void;
 }
 
+const PROFILE_CARDS: Array<{
+  key: PearlProfileKey;
+  label: string;
+  pct: number;
+  sub: string;
+  temp: string;
+  recommended?: boolean;
+}> = [
+  { key: "off", label: "Off", pct: 0, sub: "Inference only", temp: "~58°C · 50W" },
+  { key: "low", label: "Low", pct: 20, sub: "Whisper quiet", temp: "~61°C · 99W" },
+  { key: "med", label: "Med", pct: 45, sub: "Sweet spot", temp: "~67°C · 211W", recommended: true },
+  { key: "high", label: "High", pct: 100, sub: "Max hashrate", temp: "~80°C · 348W" },
+];
+
 const PRESETS = [
   { label: "Off", pct: 0 },
   { label: "10%", pct: 10 },
   { label: "20%", pct: 20 },
   { label: "35%", pct: 35 },
-  { label: "50%", pct: 50 },
+  { label: "45%", pct: 45 },
   { label: "75%", pct: 75 },
   { label: "Max", pct: 100 },
 ];
@@ -220,6 +236,23 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
       setTimeout(() => setSaveMsg(null), 3500);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update power %");
+    } finally {
+      setSaving(false);
+    }
+  }, []);
+
+  const applyProfile = useCallback(async (profile: PearlProfileKey) => {
+    setSaving(true);
+    setSaveMsg(null);
+    try {
+      const updated = await updatePearlProfile(profile);
+      setStatus(updated);
+      setDraftPct(null);
+      const card = PROFILE_CARDS.find((c) => c.key === profile);
+      setSaveMsg(`Applied ${card?.label ?? profile} profile (${card?.pct ?? updated.config.idlePowerPct}%) live across all Sparks`);
+      setTimeout(() => setSaveMsg(null), 3500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to apply mining profile");
     } finally {
       setSaving(false);
     }
@@ -425,11 +458,55 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
       <div className="pm-grid2">
         <section className="pm-card">
           <div className="pm-card__head">
-            <h2 className="pm-card__title">Idle Mining Power Limit (% of Watts)</h2>
+            <h2 className="pm-card__title">Idle Mining Profile &amp; Power Limit</h2>
             <span style={{ fontSize: 11.5, color: "var(--color-muted)" }}>
               Preempts &lt;2 ms for {inferLabel} inference
             </span>
           </div>
+
+          <div className="pm-profiles" role="group" aria-label="Idle mining thermal profiles">
+            {PROFILE_CARDS.map((p) => {
+              const activeProf = status?.watchdog?.profile ?? status?.config.profile;
+              const isSelected = draftPct === null && activeProf === p.key;
+              return (
+                <button
+                  key={p.key}
+                  type="button"
+                  disabled={saving}
+                  className={`pm-profile-btn ${isSelected ? "is-active" : ""} ${p.recommended ? "is-rec" : ""}`}
+                  onClick={() => void applyProfile(p.key)}
+                  title={`${p.label} (${p.pct}%): ${p.sub} · ${p.temp}`}
+                >
+                  <span className="pm-profile-btn__top">
+                    <span className="pm-profile-btn__name">{p.label}</span>
+                    {p.recommended ? <span className="pm-profile-btn__tag">Rec</span> : <span className="pm-profile-btn__pct">{p.pct}%</span>}
+                  </span>
+                  <span className="pm-profile-btn__sub">{p.sub}</span>
+                  <span className="pm-profile-btn__meta">{p.temp}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {status?.watchdog?.online ? (
+            <div className={`pm-wd-bar pm-wd-bar--${status.watchdog.thermalState === "throttled" || status.watchdog.thermalState === "critical_cutoff" ? "warn" : "ok"}`}>
+              <span>
+                <b>Thermal Watchdog</b>:{" "}
+                {status.watchdog.thermalState === "throttled" || status.watchdog.thermalState === "warm_hold"
+                  ? `Protecting ${status.watchdog.hottestSpark} (${status.watchdog.hottestTempC.toFixed(1)}°C / warn ${status.watchdog.warnTempC}°C) — holding ${status.watchdog.effectiveIdlePct}% (target ${status.watchdog.targetIdlePct}%)`
+                  : status.watchdog.thermalState === "critical_cutoff"
+                    ? `Critical cutoff on ${status.watchdog.hottestSpark} (${status.watchdog.hottestTempC.toFixed(1)}°C) -> 0%`
+                    : status.watchdog.thermalState === "recovering"
+                      ? `Cooling complete (${status.watchdog.hottestSpark} ${status.watchdog.hottestTempC.toFixed(1)}°C) — recovering to ${status.watchdog.targetIdlePct}%`
+                      : `Cool · hottest ${status.watchdog.hottestSpark || "cluster"} ${status.watchdog.hottestTempC.toFixed(1)}°C (warn ${status.watchdog.warnTempC}°C)`}
+              </span>
+              {status.watchdog.thermalBackoffs > 0 ? (
+                <span style={{ fontVariantNumeric: "tabular-nums" }}>
+                  {status.watchdog.thermalBackoffs} auto-backoff{status.watchdog.thermalBackoffs === 1 ? "" : "s"}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
 
           <div className="pm-slider-row">
             <input

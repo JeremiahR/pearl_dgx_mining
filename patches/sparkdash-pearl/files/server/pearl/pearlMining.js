@@ -12,8 +12,49 @@ const RUN_DIR = process.env.PEARL_RUN_DIR || path.join(HOME, "dsgb10", "service"
 const STATS_PATH = path.join(RUN_DIR, "pearl_stats.json");
 const GATEWAY_STATS_PATH = path.join(RUN_DIR, "pearl_gateway_stats.json");
 const PCT_PATH = path.join(RUN_DIR, "pearl_idle_pct");
+const PROFILE_PATH = path.join(RUN_DIR, "pearl_profile");
+const WATCHDOG_STATUS_PATH = path.join(RUN_DIR, "pearl_watchdog_status.json");
 const CONF_PATH = process.env.PEARL_CONF_PATH || path.join(HOME, "code", "fp8dgx4", "scripts", "pearl.conf");
 const HISTORY_PATH = process.env.PEARL_HISTORY_PATH || path.join(ROOT, "config", "pearl-mining-history.json");
+
+const IDLE_PROFILES = {
+  off: {
+    key: "off",
+    label: "Off",
+    pct: 0,
+    warnTempC: 70,
+    critTempC: 82,
+    recommended: false,
+    impact: "Inference PoUW only (~50W, ~58C, zero idle noise)",
+  },
+  low: {
+    key: "low",
+    label: "Low",
+    pct: 20,
+    warnTempC: 68,
+    critTempC: 78,
+    recommended: false,
+    impact: "Whisper-quiet (~99W, ~61C, zero thermal wear)",
+  },
+  med: {
+    key: "med",
+    label: "Med",
+    pct: 45,
+    warnTempC: 75,
+    critTempC: 82,
+    recommended: true,
+    impact: "Recommended sweet spot (~211W, ~63-71C, offsets power bill)",
+  },
+  high: {
+    key: "high",
+    label: "High",
+    pct: 100,
+    warnTempC: 80,
+    critTempC: 84,
+    recommended: false,
+    impact: "Max hashrate (~348W, ~296 T-MAC/s, thermal-guarded)",
+  },
+};
 
 // Consensus Pearl target block time = 3m14s = 194 seconds -> 445.3608 blocks/day
 const PEARL_BLOCK_TIME_S = 194.0;
@@ -22,7 +63,7 @@ const MARKET_TTL_MS = 60_000;
 const LIVE_HISTORY_MAX = 360; // 30 minutes at 5s cadence
 const BUCKET_MS = 5 * 60 * 1000; // 5-minute persistent buckets
 const HISTORY_5M_MAX = 8640; // 30 full days at 5m cadence
-const PEAK_CLUSTER_TMAC_S = 270.0; // Measured live 4x DGX Spark GB10 TP-lockstep V3 peak (~268 T-MAC/s)
+const PEAK_CLUSTER_TMAC_S = 296.4; // Measured live v0.3.0 4x DGX Spark 2-stream ping-pong V3 peak (~296.4 T-MAC/s)
 const IDLE_BASE_W_PER_SPARK = 12.5; // Measured 4x DGX Spark 0%-mining idle floor (~50W cluster = 12.5W/Spark)
 const DEFAULT_KWH_PRICE = 0.145; // 14.5 cents/kWh local electric default
 // Optional env override (PEARL_EXCLUDE_PAYOUT_THRESHOLD) to exclude large one-off legacy payouts from displayed mining earnings (0 = disabled)
@@ -60,6 +101,33 @@ function readIdlePct(fallback = 20) {
   } catch {
     return fallback;
   }
+}
+
+function readIdleProfile(fallbackPct = 45) {
+  try {
+    if (fs.existsSync(PROFILE_PATH)) {
+      const raw = fs.readFileSync(PROFILE_PATH, "utf8").trim().toLowerCase();
+      if (raw && IDLE_PROFILES[raw]) return raw;
+    }
+  } catch {
+    // ignore
+  }
+  if (fallbackPct <= 0) return "off";
+  if (fallbackPct <= 25) return "low";
+  if (fallbackPct <= 60) return "med";
+  return "high";
+}
+
+function writeIdleProfile(profileKey) {
+  const key = String(profileKey || "").trim().toLowerCase();
+  const prof = IDLE_PROFILES[key];
+  if (!prof) throw new Error("profile must be one of: off, low, med, high");
+  fs.mkdirSync(RUN_DIR, { recursive: true });
+  const ptmp = `${PROFILE_PATH}.tmp`;
+  fs.writeFileSync(ptmp, `${key}\n`, "utf8");
+  fs.renameSync(ptmp, PROFILE_PATH);
+  writeIdlePct(prof.pct);
+  return prof;
 }
 
 function writeIdlePct(pct) {
@@ -561,11 +629,17 @@ export function createPearlMiningService({ monitors, getSettings }) {
   function buildStatus() {
     const rank0 = readJsonSafe(STATS_PATH);
     const gw = readJsonSafe(GATEWAY_STATS_PATH);
-    const idlePowerPct = readIdlePct(rank0?.idle_power_pct ?? 20);
+    const wd = readJsonSafe(WATCHDOG_STATUS_PATH);
+    const idlePowerPct = readIdlePct(rank0?.idle_power_pct ?? 45);
     const fleet = collectFleetGpuPower();
     const nowS = Math.floor(Date.now() / 1000);
     const rank0Fresh = rank0 && Number.isFinite(rank0.ts) && nowS - rank0.ts <= 15;
     const gwFresh = gw && Number.isFinite(gw.ts) && nowS - gw.ts <= 15;
+    const wdFresh = wd && Number.isFinite(wd.ts) && nowS - wd.ts <= 35;
+    const activeProfile =
+      (wdFresh && wd.profile && IDLE_PROFILES[wd.profile] ? wd.profile : null) ||
+      readIdleProfile(idlePowerPct);
+    const profDef = IDLE_PROFILES[activeProfile] || IDLE_PROFILES.med;
 
     const sparkCount = fleet.count || 4;
     const rank0Tmac = rank0Fresh ? Number(rank0.tmac_s || 0) : 0;
@@ -732,6 +806,9 @@ export function createPearlMiningService({ monitors, getSettings }) {
       },
       config: {
         idlePowerPct,
+        profile: activeProfile,
+        recommendedProfile: "med",
+        profiles: Object.values(IDLE_PROFILES),
         maxPowerW,
         targetWattsPerSpark:
           idlePowerPct <= 0
@@ -743,6 +820,22 @@ export function createPearlMiningService({ monitors, getSettings }) {
         sparkCount,
         peakClusterTmacS: PEAK_CLUSTER_TMAC_S,
         idleBaseWPerSpark: IDLE_BASE_W_PER_SPARK,
+      },
+      watchdog: {
+        online: Boolean(wdFresh),
+        profile: activeProfile,
+        recommendedProfile: wd?.recommended_profile || "med",
+        targetIdlePct: Number(wd?.target_idle_pct ?? profDef.pct),
+        effectiveIdlePct: Number(wd?.effective_idle_pct ?? idlePowerPct),
+        warnTempC: Number(wd?.warn_temp_c ?? profDef.warnTempC),
+        critTempC: Number(wd?.crit_temp_c ?? profDef.critTempC),
+        thermalState: String(wd?.thermal_state || (idlePowerPct <= 0 ? "idle_off" : "cool")),
+        hottestSpark: String(wd?.hottest_spark || ""),
+        hottestTempC: Number(wd?.hottest_temp_c ?? fleet.maxTempC ?? 0),
+        thermalBackoffs: Number(wd?.thermal_backoffs ?? 0),
+        gatewayRestarts: Number(wd?.gateway_restarts ?? 0),
+        lastAction: String(wd?.last_action || ""),
+        ts: Number(wd?.ts ?? 0),
       },
       hashrate: {
         rank0TmacS: Math.round(rank0Tmac * 100) / 100,
@@ -823,6 +916,7 @@ export function createPearlMiningService({ monitors, getSettings }) {
     refreshMarket,
     buildStatus,
     writeIdlePct,
+    writeIdleProfile,
     recordSample,
     flushNow() {
       flushCurrentBucket(4, bucket.startTs, true);
@@ -843,6 +937,15 @@ export function registerPearlMiningRoutes(app, { monitors, getSettings }) {
   });
 
   app.post("/api/pearl/config", (req, res) => {
+    const rawProfile = req.body?.profile;
+    if (rawProfile !== undefined && rawProfile !== null && String(rawProfile).trim() !== "") {
+      try {
+        svc.writeIdleProfile(String(rawProfile));
+        return res.set("Cache-Control", "no-store").json(svc.buildStatus());
+      } catch (err) {
+        return res.status(400).json({ error: err.message || "Invalid Pearl mining profile" });
+      }
+    }
     const raw = req.body?.idlePowerPct;
     const pct = Number(raw);
     if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
