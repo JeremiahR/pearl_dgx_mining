@@ -2,8 +2,9 @@
 
 Every point release (`vX.Y.Z`) **must** follow this exact checklist so every milestone is easy to share, easy to understand in plain English, and directly comparable against **Stock Mia**, **Mining-OFF**, and **all prior releases**.
 
-## Official 5 North-Star Release KPIs
-Track and chart all 5 KPIs on every release where inference or mining kernels change:
+## Official North-Star Release KPIs
+Track and chart all KPIs on every release where inference or mining kernels change:
+0. **End-to-End Mining Overhead (`% TTFT` & `% TTLT` vs Stock Mia; `% Wall Time` vs Mining OFF)** — Featured front-and-center in the top KPI strip so first-token latency (`TTFT`) and full-response completion (`TTLT`) overhead are both transparent at a glance.
 1. **`C=1` Decode Speed (`tok/s`)** — Single-user interactive responsiveness (`64K+ Code` 1,024-token decode vs Stock Mia `118.0` & Opt OFF `117.2`).
 2. **`C=8` Multi-User Throughput (`ctok/s` mixed & `ptok/s` prefill)** — Concurrent agent-fleet capacity (`c8_mixed_16k_512` & `c8_prefill_32k_16`).
 3. **Useful vs Useless Hashrate** — Duplex FP8 PoUW (`TF` per 64K prompt & sustained `TF/s`) AND Standalone Idle (`T-MAC/s` V3 live & `TF/s` V4 kernel ceiling).

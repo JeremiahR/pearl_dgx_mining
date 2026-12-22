@@ -65,6 +65,12 @@ def main() -> None:
     c_on_p = load_conc_regime("e2e_concurrent_v02_mining_on.json", "c8_prefill_32k_16")
     c_32_p = load_conc_regime("v032_iso_concurrent_lossless.json", "c8_prefill_32k_16")
 
+    # Derived exact End-to-End Mining Overhead % (v0.3.2/3 ON vs Stock Mia & Mining OFF)
+    c1_ttlt_ov_stk = (float(t_v033["ttlt_ms"]) / float(t_stk["ttlt_ms"]) - 1.0) * 100.0
+    c1_ttft_ov_stk = (float(t_v033["ttft_ms"]) / float(t_stk["ttft_ms"]) - 1.0) * 100.0
+    c8_pf_ov_off = (float(c_32_p["wall_s"]) / float(c_off_p["wall_s"]) - 1.0) * 100.0
+    c8_mix_ov_off = (float(c_32_m["wall_s"]) / float(c_off_m["wall_s"]) - 1.0) * 100.0
+
     # Derived exact Hashrate / Total Watt metrics
     v02_pref_tf_w = float(c_on_p["sustained_cluster_tflops_s"]) / float(c_on_p["power"]["cluster_avg_w"])
     v33_pref_tf_w = float(c_32_p["sustained_cluster_tflops_s"]) / float(c_32_p["power"]["cluster_avg_w"])
@@ -75,7 +81,7 @@ def main() -> None:
     )
 
     parts = [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1000" width="1200" height="1000" role="img" aria-label="pearl_dgx_mining 5-KPI Release Progression: C=1 tok/s, C=8 tok/s, Useful vs Useless Hashrate, Power, and Hashrate per Watt">',
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1086" width="1200" height="1086" role="img" aria-label="pearl_dgx_mining 5-KPI Release Progression: End-to-End Mining Overhead, C=1 tok/s, C=8 tok/s, Useful vs Useless Hashrate, Power, and Hashrate per Watt">',
         "  <defs>",
         '    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">',
         '      <stop offset="0%" stop-color="#0a0f1a"/>',
@@ -102,10 +108,32 @@ def main() -> None:
         "      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }",
         "    </style>",
         "  </defs>",
-        '  <rect width="1200" height="1000" rx="18" fill="url(#bgGrad)"/>',
-        '  <rect x="1" y="1" width="1198" height="998" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>',
+        '  <rect width="1200" height="1086" rx="18" fill="url(#bgGrad)"/>',
+        '  <rect x="1" y="1" width="1198" height="1084" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>',
         '  <text x="40" y="42" class="sans" font-size="22" font-weight="700" fill="#f8fafc">5-KPI Release Progression (v0.1.0 → v0.3.3) vs Stock Mia &amp; Mining-OFF</text>',
-        '  <text x="40" y="65" class="sans" font-size="13" fill="#94a3b8">KPIs: (1) C=1 tok/s · (2) C=8 tok/s · (3) Useful vs Useless Hashrate · (4) Cluster Power (W) · (5) Useful &amp; Useless Hashrate / Watt</text>',
+        '  <text x="40" y="65" class="sans" font-size="13" fill="#94a3b8">E2E Mining Overhead · (1) C=1 tok/s · (2) C=8 tok/s · (3) Useful vs Useless Hashrate · (4) Power (W) · (5) Hashrate / Watt</text>',
+        '  <!-- Top Headline Strip: End-to-End Mining Overhead & Key Efficiency Deltas -->',
+        '  <g transform="translate(40, 82)">',
+        '    <rect x="0" y="0" width="270" height="72" rx="12" fill="#131c2e" stroke="#065f46"/>',
+        '    <text x="14" y="20" class="sans" font-size="10.5" font-weight="700" fill="#34d399">E2E MINING OVERHEAD (64K C=1)</text>',
+        f'    <text x="14" y="45" class="mono" font-size="18" font-weight="700" fill="#34d399">{c1_ttlt_ov_stk:+.1f}% TTLT</text>',
+        f'    <text x="148" y="45" class="mono" font-size="13" font-weight="700" fill="#fbbf24">{c1_ttft_ov_stk:+.1f}% TTFT</text>',
+        '    <text x="14" y="63" class="sans" font-size="9.5" fill="#94a3b8">TTLT 15.88 vs 15.68s · TTFT 7.52 vs 7.01s</text>',
+        '    <rect x="283" y="0" width="270" height="72" rx="12" fill="#131c2e" stroke="#1e3a5f"/>',
+        '    <text x="298" y="21" class="sans" font-size="10.5" font-weight="700" fill="#38bdf8">E2E MINING OVERHEAD (C=8)</text>',
+        f'    <text x="298" y="47" class="mono" font-size="18.5" font-weight="700" fill="#38bdf8">{c8_pf_ov_off:+.1f}% pf · {c8_mix_ov_off:+.1f}% mix</text>',
+        '    <text x="298" y="63" class="sans" font-size="10" fill="#94a3b8">Wall time vs Mining OFF (at -24% Watts!)</text>',
+        '    <rect x="566" y="0" width="270" height="72" rx="12" fill="#131c2e" stroke="#581c87"/>',
+        '    <text x="581" y="21" class="sans" font-size="10.5" font-weight="700" fill="#c084fc">USEFUL vs USELESS (PER ΔW)</text>',
+        '    <text x="581" y="47" class="mono" font-size="19.5" font-weight="700" fill="#f3e8ff">2.24 vs 1.72 TF/ΔW</text>',
+        '    <text x="581" y="63" class="sans" font-size="10" fill="#94a3b8">Useful Duplex is +30% more energy-efficient</text>',
+        '    <rect x="849" y="0" width="271" height="72" rx="12" fill="#131c2e" stroke="#78350f"/>',
+        '    <text x="864" y="21" class="sans" font-size="10.5" font-weight="700" fill="#fbbf24">CLUSTER POWER (2190 MHz LOCK)</text>',
+        '    <text x="864" y="47" class="mono" font-size="21" font-weight="700" fill="#fef3c7">-24% Watts</text>',
+        '    <text x="1008" y="46" class="mono" font-size="10.5" font-weight="700" fill="#34d399">-38 to -57W</text>',
+        '    <text x="864" y="63" class="sans" font-size="10" fill="#94a3b8">Every regime cooler, uniform, faster</text>',
+        '  </g>',
+        '  <g transform="translate(0, 86)">',
     ]
 
     # =========================================================================
@@ -320,6 +348,7 @@ def main() -> None:
     # Footer
     parts.append('  <text x="40" y="984" class="mono" font-size="10.5" fill="#64748b">Regenerate after every release: python3 scripts/gen_release_charts.py</text>')
     parts.append('  <text x="1160" y="984" class="mono" font-size="10.5" fill="#64748b" text-anchor="end">github.com/JeremiahR/pearl_dgx_mining</text>')
+    parts.append("  </g>")
     parts.append("</svg>")
 
     OUT.write_text("\n".join(parts) + "\n")
