@@ -574,10 +574,11 @@ int main() {
     const char* name;
     int pages, snaps, ends;
   };
-  for (SessProfile sp : {{"4K ctx  (1p+1s+1e)", 1, 1, 1},
-                         {"32K ctx (8p+2s+1e)", 8, 2, 1},
-                         {"128K ctx(32p+8s+1e)", 32, 8, 1},
-                         {"256K ctx(64p+16s+1e)", 64, 16, 1}}) {
+  const SessProfile profiles[] = {{"4K ctx  (1p+1s+1e)", 1, 1, 1},
+                                  {"32K ctx (8p+2s+1e)", 8, 2, 1},
+                                  {"128K ctx(32p+8s+1e)", 32, 8, 1},
+                                  {"256K ctx(64p+16s+1e)", 64, 16, 1}};
+  for (const SessProfile& sp : profiles) {
     auto total_b = [&](CodecMode m) -> double {
       return sp.pages * double(page_disk_bytes(m)) + sp.snaps * double(snap_disk_bytes(kHasSpec, m)) +
              sp.ends * double(end_disk_bytes(kHasSpec, m));

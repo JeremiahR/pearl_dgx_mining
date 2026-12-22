@@ -114,7 +114,7 @@ struct alignas(64) E8BlockHeader {
   uint32_t num_kv_rows; // number of 512-dim KV rows encoded
   uint32_t num_ik_rows; // number of 128-dim IK rows encoded (0 if Snap/End or ExactIK)
   uint32_t tail_bytes;  // verbatim lossless tail bytes (End carries or ExactIK raw bytes)
-  uint32_t reserved[5];
+  uint32_t reserved[3];
 };
 static_assert(sizeof(E8BlockHeader) == 64, "E8BlockHeader must be 64 bytes");
 
@@ -560,8 +560,9 @@ __device__ __forceinline__ void write_header(uint8_t* dst, BlockType btype, Code
                                              uint64_t raw_bytes, uint64_t disk_bytes, uint32_t num_kv_rows,
                                              uint32_t num_ik_rows, uint32_t tail_bytes) {
   E8BlockHeader hd{};
+  constexpr char kMagic[8] = {'P', 'Q', 'E', '8', 'V', '0', '4', '1'};
 #pragma unroll
-  for (int i = 0; i < 8; ++i) hd.magic[i] = kHeaderMagic[i];
+  for (int i = 0; i < 8; ++i) hd.magic[i] = kMagic[i];
   hd.version = kHeaderVersion;
   hd.block_type = (uint32_t)btype;
   hd.codec_mode = (uint32_t)mode;
@@ -579,8 +580,9 @@ __device__ __forceinline__ bool check_header(const uint8_t* src, BlockType btype
                                              uint32_t num_ik_rows, uint32_t tail_bytes) {
   const E8BlockHeader hd = *reinterpret_cast<const E8BlockHeader*>(src);
   bool ok = true;
+  constexpr char kMagic[8] = {'P', 'Q', 'E', '8', 'V', '0', '4', '1'};
 #pragma unroll
-  for (int i = 0; i < 8; ++i) ok = ok && (hd.magic[i] == kHeaderMagic[i]);
+  for (int i = 0; i < 8; ++i) ok = ok && (hd.magic[i] == kMagic[i]);
   ok = ok && hd.version == kHeaderVersion;
   ok = ok && hd.block_type == (uint32_t)btype;
   ok = ok && hd.codec_mode == (uint32_t)mode;

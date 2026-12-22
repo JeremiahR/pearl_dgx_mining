@@ -104,7 +104,7 @@ if [[ -f "${MIA_REPO}/scripts/local.sh" ]]; then
 fi
 
 export DSGB10_BIN="${BIN}"
-export ENGINE_EXTRA_ARGS="${ENGINE_EXTRA_ARGS:-} ${PEARL_SETENV_ARGS[*]}"
+export ENGINE_EXTRA_ARGS="${ENGINE_EXTRA_ARGS:-} ${PEARL_SETENV_ARGS[*]} ${EXTRA_ENGINE_ARGS:-}"
 
 echo "Starting 4x DGX Spark cluster with Pearl V3/V4 mining:"
 echo "  Binary:      ${DSGB10_BIN}"
