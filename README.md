@@ -2,7 +2,8 @@
 
 **Blackwell GB10 (`sm_121a`) Pearl V3/V4 Proof-of-Useful-Work (PoUW) mining fused directly into [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) TP=4 inference on 4× NVIDIA DGX Sparks — covering 100% of dense FP8 attention during prefill plus CUDA-graph-native decode-time PoUW.**
 
-[![Version](https://img.shields.io/badge/Release-v0.3.2-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.3.2)
+[![Version](https://img.shields.io/badge/Release-v0.3.3-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.3.3)
+[![Release Pages](https://img.shields.io/badge/Release%20Pages-v0.1.0%20%E2%86%92%20v0.3.3-34d399?style=flat-square)](docs/releases/README.md)
 [![Changelog](https://img.shields.io/badge/Changelog-CHANGELOG.md-38bdf8?style=flat-square)](CHANGELOG.md)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash--1214-ffd21e?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 [![Hardware](https://img.shields.io/badge/GPU-4x%20NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76b900?style=flat-square&logo=nvidia&logoColor=white)](#benchmarks)
@@ -10,9 +11,11 @@
 [![Rust](https://img.shields.io/badge/Rust-zk--pow%20ARMv9%20LTO-f59e0b?style=flat-square&logo=rust&logoColor=white)](#architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8?style=flat-square)](LICENSE)
 
-> **v0.3.0 TL;DR:** **+10.6% higher live idle mainnet hashrate (`267.9 → 296.4 T-MAC/s` = `592.9 TOP/s` across 4× DGX Sparks)** via a 2-stream ping-pong async pipeline, **`121.1 tok/s` sustained 64K+ decode (`+2.6%` faster than Stock Mia's `118.0 tok/s`, `+3.3%` faster than Optimized w/o Mining's `117.2 tok/s`)** while mining **`311.88 TFLOPs`** of verified Pearl V4 FP8 PoUW, **`-10.1 s` faster `c=4` batched decode**, and a turnkey **thermal-aware `pearl-watchdog` daemon** with `off / low / med (Recommended) / high` profiles that cooled our hottest Spark by **`-13°C` (`82.4°C → 69.5°C`)**.
+> **v0.3.3 TL;DR:** **New `64k_code` lossless decode record (`122.5 tok/s`, `15.88 s` TTLT — faster than Stock Mia's `118.0` and `OEA=4,12,9`'s `116.4`)**, **`-24%` lower 4-Spark cluster power (`-38 to -57 W`) across every workload** via uniform `2190 MHz` clocks, **fused zero-DRAM `v0.3.2` idle kernels (`+5.65%` V3 E2E, `242.7 T-MAC/s` live @ `74 W`)**, plus **3 validated GB10 `sm_121a` experimental tracks** featuring **bit-exact 3-stage TMA 2D FP8 GEMM (`208.6 TF/s` / `~834 TF/s` 4×, `+11.5%`)**, **PearlQuant $E_8$ KV (`190.6 GB/s`, `48.4 µs` 1M-ctx indexer)**, and **Cross-Session SAM (`0.12 µs` draft-16, `0 ms` GPU cost)**.
+>
+> **Dedicated Shareable Release Pages:** [Release Hub (`v0.1.0 → v0.3.3`)](docs/releases/README.md) · [`v0.3.3`](docs/releases/v0.3.3.md) · [`v0.3.2`](docs/releases/v0.3.2.md) · [`v0.3.1`](docs/releases/v0.3.1.md) · [`v0.3.0`](docs/releases/v0.3.0.md) · [`v0.2.1`](docs/releases/v0.2.1.md) · [`v0.2.0`](docs/releases/v0.2.0.md) · [`v0.1.0`](docs/releases/v0.1.0.md)
 
-![v0.3.0 Hashrate, 3-Way Decode tok/s, and Thermal Watchdog Profiles](assets/v03-hashrate-and-thermals.svg)
+![v0.3.3 GB10 sm_121a Experimental Tracks & Uniform 2190 MHz -24% Power](assets/v033-gb10-experiments-and-2190mhz.svg)
 
 ---
 
@@ -25,17 +28,23 @@
 
 ---
 
-## What's New in `v0.3.0`
+## What's New in `v0.3.2` & `v0.3.3`
 
-- **+10.6% Live Idle Hashrate (`267.9 → 296.4 T-MAC/s` / `592.9 TOP/s` Cluster V3 Mainnet):** Dedicated 2-stream ping-pong async pipeline (`idle_prep_st` + `st` with double-buffered A-slots) overlaps `fill + Merkle + seed + noise` behind active Tensor Core GEMMs for both V3 INT7 and V4 FP8 with zero per-iteration sync stalls (`+7.7%` better Watt efficiency: `0.790 → 0.851 T-MAC/s per W`).
-- **64K+ Decode Beats Stock Mia (`121.1 tok/s` vs `118.0 tok/s`) & `-10.1 s` Faster `c=4` Batched Decode:** Trimmed CED-skipped `L=20..39` layers (`200` active `L=0..19` FP8 layers/Spark, reclaiming `~0.7–1.0 GiB` RAM/Spark while keeping **100% of dense FP8 prefill FLOPs = `311.88 TF`**) and added `PEARL_DECODE_MAX_M=12` (mines single-user/small-batch `R = 4, 8, 12` CUDA-graph steps while letting `c=4+` `R >= 16` batches run full-speed stock GEMV — cutting `c=4` mixed median TTLT from **`44.5 s → 34.4 s`**!).
-- **Turnkey Thermal-Aware Watchdog & `off / low / med / high` Profiles:** Fixed the multi-Spark thermal imbalance (where higher-boosting Sparks hit `82.4°C` while `rank 0` stayed `70°C`) with a **per-rank thermal guard** inside `pearl_runtime.cpp` + lightweight **`pearl-watchdog.service`** (`±5°C` hysteresis backoff/recovery, manual slider non-interference, and non-invasive gateway self-healing without touching the 106 GiB LLM engine).
-- **Zero-Waste Self-Healing Guards:** `PEARL_IDLE_RESUME_MS=250` agentic turn-gap hysteresis, `PEARL_STALE_JOB_TIMEOUT_S=180` runtime stale-job auto-pause, and `120 s` Stratum silent-hang failover in `peryn-gateway.py`.
+- **Uniform `2190 MHz` Lock (`-24%` Cluster Power) & New `122.5 tok/s` `64k_code` Record ([`v0.3.3` Page](docs/releases/v0.3.3.md)):** Isolated zero-traffic A/B confirms `v0.3.2` Lossless (`OEA=off`) hits **`122.5 tok/s`** on `64k_code` (`15.88 s` TTLT) and **`107.0 tok/s`** on `12k_code` (`+5.2%` vs `v0.3.0` and `OEA=4,12,9`), while cutting cluster power **`-24%` (`-38 to -57 W`)** across every concurrency regime (`38.2 W` quiet idle, `118.1 W` `c=8` mixed, `179.1 W` `c=8` prefill).
+- **Fused Zero-DRAM Idle Kernels & Expanded Self-Healing ([`v0.3.2` Page](docs/releases/v0.3.2.md)):** Single-kernel 16 KB-SMEM `launch_v3_fill_i8_merkle` / `launch_fill_idle_a_merkle` cut `idle_prep_st` DRAM traffic by 50% (`+5.65%` V3 E2E, `242.7 T-MAC/s` live @ `74 W`), paired with a `2.0 GiB` unified-memory OOM guard, SSH ControlMaster pooling, testnet2/vision/dsfront health checks, and 4 s reconnect share buffering in `peryn-gateway.py`.
+- **3 Independent GB10 `sm_121a` Experimental Tracks ([`experiments/`](experiments/), [`v0.3.3` Page](docs/releases/v0.3.3.md)):**
+  - **Track 2 (`bench_tma_sm121`):** Bit-exact (`max_abs_diff = 0`) 3-stage TMA 2D `SWIZZLE_64B` FP8 GEMM hits **`208.6 TF/s` (`~834 TF/s` 4×, `+8.6% to +12.1%` vs `cp.async`)** and proves GB10's 101 KB SMEM occupancy cliff (`3-stage = 2 CTA/SM` vs `4-stage = 1 CTA/SM`).
+  - **Track 1 (`bench_kv_e8`):** PearlQuant $E_8$ `E8-3bit + RHT` cold session store is **`1.44×` smaller than MXFP4** (`cos = 0.98304`, `190.6 GB/s` decompress) and `E8-2bit` scans a **1M-context indexer in `48.4 µs` (`8.47×` faster, `368.1 GB/s`)**.
+  - **Track 3 (`bench_ibgda`, `bench_spec_tree`):** Rules out IBGDA (`bf.reg` blocked + `0.086 ms` proxy floor = `0.46%`) and naive wider speculative trees (`~2.85 ms/row` GB10 slope), while proving **Cross-Session SAM draft-16 lookups in `0.12 µs` (`0 ms` GPU cost, 100% lossless)**.
 
 <details>
-<summary>What shipped in v0.2.0 / v0.2.1</summary>
+<summary>What shipped in v0.3.0 / v0.3.1 / v0.2.1 / v0.2.0 / v0.1.0 (see full <a href="docs/releases/README.md">Release Pages</a>)</summary>
 
-- **10.25× More Useful FP8 TFLOPs (`30.44 TF → 312.04 TF` on 64K+ prompts):** Mines 100% of dense FP8 attention (`wq_a`, `wkv`, 4-slice `TOA wq_b` with 4-way A-reuse, and `wo_b` with fused `sum4`), 55% VRAM-slim `InferLayer`, CUDA-graph decode PoUW (`50–74 µs`), 36-trial 2×2 economic crossover study (`v0.2.1`), and bundled `sparkDash` Pearl mining patch.
+- **[`v0.3.1`](docs/releases/v0.3.1.md):** Closed-loop `°C` thermal-target profiles (`62 / 70 / 78°C`) & `sparkDash` live net projected earnings cards.
+- **[`v0.3.0`](docs/releases/v0.3.0.md):** +10.6% 2-stream ping-pong idle hashrate (`296.4 T-MAC/s`), `121.1 tok/s` 64K decode, `-10.1 s` `c=4` fix (`PEARL_DECODE_MAX_M=12`), per-rank thermal guard + `pearl-watchdog.service`.
+- **[`v0.2.1`](docs/releases/v0.2.1.md):** 36-trial 2×2 factorial economic crossover study (`0.447` vs `0.582 J/TF` at `c=1`).
+- **[`v0.2.0`](docs/releases/v0.2.0.md):** 10.25× more useful FP8 PoUW (`312.04 TF` on 64K+ prompts, 100% dense attention), 55% VRAM-slim `InferLayer`, CUDA-graph decode PoUW (`50–74 µs`), NVML power A/B, and `sparkDash` patch.
+- **[`v0.1.0`](docs/releases/v0.1.0.md):** Initial Blackwell GB10 `sm_121a` Pearl V3/V4 PoUW engine (`30–97×` TC peel, `100` layers/Spark).
 
 </details>
 
@@ -247,7 +256,7 @@ Custom pure-CUDA SM121 `128×128×64`, 3-stage (48 KB SMEM), `2×2` warp (`64×6
 ## Tuning Notes: TP=4 vs TP=8 & Replicating 140+ tok/s
 
 - **Why TP=4 vs TP=8?** Tensor Parallelism `TP=8` requires **8 physical GPUs / 8 DGX Sparks** and an 8-rank RDMA collective ring. Upstream [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) (`ds41f-4xgx10-switchless`) hardcodes `kRanks = 4` for a 4-Spark ring, whereas our **`pearl/` CUDA library and `PearlRuntime` are completely rank-agnostic** and will drop directly into an 8-rank TP=8 engine without kernel changes.
-- **Replicating Mia's `140–151 tok/s`:** Mia's headline `140–151 tok/s` benchmark runs over a **200GbE RDMA switch** with `DSGB10_RING_DIRECT=2` and `DSGB10_RING_RSBAL=1`. On a **switchless 4-Spark ring**, we already hit **`123–158 tok/s`** depending on prompt/speculative draft acceptance (`4.52` drafts/step on short prompts = `158 tok/s`; `3.33` on 25K code = `128 tok/s`). Setting `DSGB10_OEA=4,12,9` (opt-in) can add up to `+15%` decode throughput under multi-user batching.
+- **Replicating Mia's `140–151 tok/s`:** Mia's headline `140–151 tok/s` benchmark runs over a **200GbE RDMA switch** with `DSGB10_RING_DIRECT=2` and `DSGB10_RING_RSBAL=1`. On a **switchless 4-Spark ring**, we already hit **`122.5–158 tok/s`** depending on prompt/speculative draft acceptance (`4.52` drafts/step on short prompts = `158 tok/s`; `2.96` on 64K code = **`122.5 tok/s`** lossless). Isolated A/B testing in [`v0.3.3`](docs/releases/v0.3.3.md) confirmed **`DSGB10_OEA` should stay OFF** (`OEA=4,12,9` only boosted toy `minimal` prompts while losing `-5%` on real 12K/64K coding tasks due to lower speculative draft acceptance).
 
 ---
 

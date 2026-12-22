@@ -1,0 +1,37 @@
+{
+  "ts": 1797937996,
+  "tracks": {
+    "track1_kv_e8": {
+      "name": "bench_kv_e8",
+      "ok": true,
+      "rc": 0,
+      "elapsed_s": 2.04,
+      "stdout": "=== Track 1: PearlQuant E8 Lattice + RHT + QJL KV & Indexer Benchmark (GB10 sm_121a) ===\n\n--- Part A: Cold Session-Store Compression (N=65536 x 512-dim KV, 8x Outlier Channels) ---\n  E8-2bit + RHT      | 136 B/entry (2.12x vs MXFP4 288B, 3.88x vs FP8 528B) | SQNR= 8.08 dB cos=0.91890 | comp=147.1 GB/s (0.46ms) decomp=194.8 GB/s (0.34ms)\n  E8-3bit + RHT      | 200 B/entry (1.44x vs MXFP4 288B, 2.64x vs FP8 528B) | SQNR=14.72 dB cos=0.98304 | comp=137.4 GB/s (0.49ms) decomp=190.6 GB/s (0.35ms)\n\n--- Part B: Long-Context Indexer Scoring (MXFP4 68B vs E8-2bit 34B vs E8-2bit+QJL 52B) ---\n  Top-512 Recall @ T=64K:  MXFP4 (68B)=81.84%  |  E8-2bit (34B)=77.15%  |  E8-2bit+QJL (52B)=78.91%\n  T= 65536 ( 128K ctx): MXFP4=  54.9 us ( 81.2 GB/s) | E8-2bit=   8.2 us (6.66x faster, 270.4 GB/s) | E8+QJL=  11.1 us (4.93x)\n  T=262144 ( 512K ctx): MXFP4= 195.9 us ( 91.0 GB/s) | E8-2bit=  25.4 us (7.72x faster, 351.1 GB/s) | E8+QJL=  34.9 us (5.61x)\n  T=524288 (1024K ctx): MXFP4= 410.0 us ( 87.0 GB/s) | E8-2bit=  48.4 us (8.47x faster, 368.1 GB/s) | E8+QJL= 112.1 us (3.66x)\n\n=== Track 1 PASS ===\n",
+      "stderr": ""
+    },
+    "track2_tma_sm121": {
+      "name": "bench_tma_sm121",
+      "ok": true,
+      "rc": 0,
+      "elapsed_s": 0.7,
+      "stdout": "=== Track 2: Blackwell sm_121a TMA 2D vs cp.async FP8 GEMM Benchmark ===\n\n  [VERIFY] c0[0..3]=(9.888, 13.040, 22.359, -16.618) c1[0..3]=(9.888, 13.040, 22.359, -16.618)\n  [VERIFY] TMA 2D SWIZZLE_64B vs cp.async 512x512x512: max_abs_diff = 0 -> BIT-EXACT PASS!\n\n  DS41F wq_a   (512-row interleave) | cp.async(3s)= 118.0 TF/s (0.057ms) | TMA(3s)=  91.5 | TMA(4s)= 134.1 | delta=+13.63%\n  DS41F wq_b   (512-row interleave) | cp.async(3s)= 157.9 TF/s (0.068ms) | TMA(3s)= 174.1 | TMA(4s)= 136.0 | delta=+10.28%\n  DS41F wo_b   (3072-row prefill)   | cp.async(3s)= 186.3 TF/s (0.346ms) | TMA(3s)= 191.7 | TMA(4s)= 157.4 | delta=+2.93%\n  DS41F TOA_qb (3072-row prefill)   | cp.async(3s)= 176.7 TF/s (0.365ms) | TMA(3s)= 201.4 | TMA(4s)= 152.3 | delta=+13.96%\n  Pearl V4 Idle (2048x16384x4096)   | cp.async(3s)= 182.0 TF/s (1.510ms) | TMA(3s)= 200.0 | TMA(4s)= 155.0 | delta=+9.89%\n  Pearl V4 Idle (4096x16384x4096)   | cp.async(3s)= 175.8 TF/s (3.128ms) | TMA(3s)= 208.1 | TMA(4s)= 152.9 | delta=+18.40%\n\n=== Track 2 PASS ===\n",
+      "stderr": ""
+    },
+    "track3a_ibgda": {
+      "name": "bench_ibgda",
+      "ok": true,
+      "rc": 0,
+      "elapsed_s": 0.31,
+      "stdout": "=== Track 3A: IBGDA / ConnectX-7 Zero-Proxy Collective Probe (GB10 sm_121a) ===\n\n--- Part A: ConnectX-7 IBGDA (GPU-Direct BlueFlame UAR) Hardware Probe ---\n  Device: rocep1s0f0 (mlx5_supported=1)\n  DevX open: OK (MLX5DV_CONTEXT_FLAGS_DEVX supported!)\n  mlx5dv_init_obj(QP): OK! sq.buf=0xc749a4a7f200 sq.wqe_cnt=256 dbrec=0xc749a4a7d040 bf.reg=0xfcbdf8113800 bf.size=256\n  GPU map QP dbrec (host doorbell record): no error\n  GPU map QP bf.reg (PCIe BlueFlame UAR MMIO): operation not permitted\n  >>> PCIe UAR MMIO GPU-map blocked (operation not permitted); requires nvidia-peermem / DevX NC UAR or host-proxy bypass <<<\n  mlx5dv_devx_alloc_uar: OK! reg_addr=0xfcbdf8114800 page_id=264\n  GPU map DevX UAR: invalid argument\n\n--- Part B: GPU <-> CPU Proxy Signaling Floor (x80 Collectives/Step Impact) ---\n  Unpinned CPU proxy         : 1.078 us/round-trip  ->  80 collectives/step = 0.086 ms pure proxy tax\n  Pinned big-core (CPU 7)    : 1.090 us/round-trip  ->  80 collectives/step = 0.087 ms pure proxy tax\n\n=== Track 3A PASS ===\n",
+      "stderr": ""
+    },
+    "track3b_spec_tree": {
+      "name": "bench_spec_tree",
+      "ok": true,
+      "rc": 0,
+      "elapsed_s": 0.34,
+      "stdout": "=== Track 3B: Lossless Tree Speculative Verify + Cross-Session SAM Drafter ===\n\n  [VERIFY] GPU 12-node Tree Verifier (path 0->2->5->9 + bonus): len=4 -> EXACT PASS!\n  [BENCH]  GPU Tree Verifier kernel latency: 2.29 us/step (zero overhead inside CUDA graph!)\n\n--- Lossless C=1 Throughput Projection (Measured GB10 4x-Spark Step Curve) ---\n  Chat / Prose (hardest):\n    Baseline Linear R=5  (DSpark 2.5ms):  2.19 tok/step ->  71.7 tok/s\n    Tree Verify    R=8   (DSpark 2.8ms):  2.48 tok/step ->  67.0 tok/s (-6.6%)\n    Tree Verify    R=12  (DSpark 3.0ms):  2.72 tok/step ->  62.1 tok/s (-13.5%)\n    1L FP4 EAGLE-3 R=12  (Draft  0.8ms):  3.50 tok/step ->  84.2 tok/s (+17.3%)\n  Coding / Agentic      :\n    Baseline Linear R=5  (DSpark 2.5ms):  3.23 tok/step -> 106.0 tok/s\n    Tree Verify    R=8   (DSpark 2.8ms):  3.21 tok/step ->  87.0 tok/s (-18.0%)\n    Tree Verify    R=12  (DSpark 3.0ms):  3.77 tok/step ->  86.2 tok/s (-18.7%)\n    1L FP4 EAGLE-3 R=12  (Draft  0.8ms):  4.20 tok/step -> 101.2 tok/s (-4.6%)\n\n--- Cross-Session Suffix Automaton (SAM) Coding Drafter Benchmark ---\n  SAM indexed 100K tokens (102661 states) in 7.5 ms | draft-16 lookup = 0.12 us (drafted 16 tokens, 0 ms GPU cost!)\n\n=== Track 3B PASS ===\n",
+      "stderr": ""
+    }
+  }
+}

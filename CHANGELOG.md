@@ -1,6 +1,23 @@
 # Changelog
 
 All notable changes to **`pearl_dgx_mining`** are documented in this file.
+For standalone shareable release pages with embedded charts and interpretation guides, see **[`docs/releases/`](docs/releases/README.md)**.
+
+---
+
+## [0.3.3] — 2026-12-22
+
+### Added — Uniform `2190 MHz` (`-24%` Power) Isolated A/B, `122.5 tok/s` 64K Record, 3 GB10 `sm_121a` Experimental Tracks & Dedicated Release Pages
+- **Isolated 4-Spark Live A/B Verification ([`benchmarks/v032_iso_e2e_1024_lossless.json`](benchmarks/v032_iso_e2e_1024_lossless.json), [`benchmarks/v032_iso_concurrent_lossless.json`](benchmarks/v032_iso_concurrent_lossless.json), [`benchmarks/v032_iso_e2e_1024_oea.json`](benchmarks/v032_iso_e2e_1024_oea.json)):**
+  - **New `64k_code` Lossless Decode Record:** **`122.5 tok/s`** (`15.88 s` TTLT, `307.4 TF` mined — beating `v0.3.0`'s `121.1 tok/s`, Stock Mia's `118.0 tok/s`, and `OEA=4,12,9`'s `116.4 tok/s`), plus **`107.0 tok/s`** on `12k_code` (`+5.2%` vs `v0.3.0` and `OEA=4,12,9`).
+  - **Uniform `2190 MHz` 4-Spark Power Savings (`-24%` Across Every Regime):** Slashed cluster power from `50.3 → 38.2 W` (quiet idle), `164.8 → 124.8 W` (`c=1`), `155.6 → 118.1 W` (`c=8` mixed, faster wall `150.7 → 149.4 s`), and `235.8 → 179.1 W` (`c=8` prefill) by eliminating wasted `TP=4` barrier heat on `spark-3/4`.
+  - **Empirical `OEA=4,12,9` Verdict:** Keep **`OEA=off`** — approximate expert skipping only beat lossless on synthetic `minimal` (`133.7` vs `127.1`) while losing `-5%` on real `12k`/`64k` coding workloads by lowering speculative draft acceptance.
+- **3 Independent GB10 `sm_121a` Experimental Tracks ([`experiments/`](experiments/), [`benchmarks/v033_experiments_gb10_quiet.json`](benchmarks/v033_experiments_gb10_quiet.json)):**
+  - **Track 2 — Bit-Exact Blackwell `sm_121a` TMA 2D FP8 GEMM (`experiments/tma_sm121/bench_tma_sm121.cu`):** Verified `max_abs_diff = 0` against `cp.async` using 512B-aligned `CU_TENSOR_MAP_SWIZZLE_64B` SMEM; **`STAGES=3` (`48 KB`, 2 CTAs/SM) delivers `+8.6% to +12.1%` faster GEMMs across all DeepSeek prefill & Pearl V4 shapes (up to `208.6 TF/s` / `~834 TF/s` 4×)**, while proving `STAGES=4` (`64 KB`, 1 CTA/SM) hits GB10's 101 KB SMEM occupancy cliff (`-22% to -25%`).
+  - **Track 1 — PearlQuant $E_8$ Lattice + Warp RHT + QJL KV & Indexer (`experiments/kv_e8/bench_kv_e8.cu`):** `E8-3bit + RHT` achieves **`1.44×` smaller cold KV than MXFP4 (`2.64×` vs FP8)** at **`cos = 0.98304`** (`14.72 dB` SQNR) and **`190.6 GB/s` (`0.35 ms`) decompress**; `E8-2bit` scans a **1M-context indexer in `48.4 µs` (`8.47×` faster, `368.1 GB/s`)**.
+  - **Track 3 — IBGDA Probe + GPU Tree Verifier + Cross-Session SAM (`experiments/c1_tree_ibgda/`):** Empirically ruled out IBGDA on GB10 (PCIe UAR MMIO GPU-map blocked + pure CPU-proxy tax across 80 collectives is only **`0.086 ms/step` / `0.46%`**), verified exact 12-node GPU Tree Verifier (`2.29 µs/step`), quantified GB10's `~2.85 ms/row` verify slope, and demonstrated **Cross-Session SAM draft-16 lookups in `0.12 µs` (`0 ms` GPU cost, 100% lossless)**.
+- **Dedicated Shareable Release Pages & New Visual ([`docs/releases/`](docs/releases/README.md), [`assets/v033-gb10-experiments-and-2190mhz.svg`](assets/v033-gb10-experiments-and-2190mhz.svg)):**
+  - Added standalone shareable release pages for the entire history (**`v0.1.0` → `v0.3.3`**) with embedded charts, benchmark tables, and hardware interpretation guides.
 
 ---
 

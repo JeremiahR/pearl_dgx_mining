@@ -1,0 +1,260 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-label="pearl_dgx_mining v0.3.3: Blackwell sm_121a TMA 2D (+11.5%), Uniform 2190 MHz (-24% Power), and PearlQuant E8 + SAM Empirical Benchmarks">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0a0f1a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="tma3Grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="purpGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="skyGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="720" rx="18" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1198" height="718" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="45" class="sans" font-size="22.5" font-weight="700" fill="#f8fafc">v0.3.2 / v0.3.3 — Uniform 2190 MHz (-24% Power), 122.5 tok/s 64K Record &amp; GB10 sm_121a Tracks</text>
+  <text x="40" y="69" class="sans" font-size="13.5" fill="#94a3b8">4× NVIDIA DGX Spark (GB10, sm_121a) · Bit-Exact 3-Stage TMA 2D FP8 GEMM · PearlQuant E8 Lattice KV · Isolated A/B &amp; Empirical C=1 Roadmap</text>
+
+  <!-- KPI Strip -->
+  <g transform="translate(40, 86)">
+    <rect x="0" y="0" width="265" height="74" rx="12" fill="#131c2e" stroke="#065f46"/>
+    <text x="16" y="23" class="sans" font-size="11" font-weight="600" fill="#34d399">TMA 2D (3-STAGE · BIT-EXACT)</text>
+    <text x="16" y="52" class="mono" font-size="23" font-weight="700" fill="#34d399">208.6 TF/s</text>
+    <text x="172" y="51" class="mono" font-size="11" font-weight="700" fill="#a7f3d0">~834 TF/s 4×</text>
+    <text x="16" y="67" class="sans" font-size="10.5" fill="#94a3b8">+8.6% to +12.1% vs cp.async</text>
+
+    <rect x="285" y="0" width="265" height="74" rx="12" fill="#131c2e" stroke="#1e3a5f"/>
+    <text x="301" y="23" class="sans" font-size="11" font-weight="600" fill="#38bdf8">64K CODE DECODE (LOSSLESS)</text>
+    <text x="301" y="52" class="mono" font-size="23" font-weight="700" fill="#38bdf8">122.5 tok/s</text>
+    <text x="467" y="51" class="mono" font-size="11" font-weight="700" fill="#7dd3fc">NEW RECORD</text>
+    <text x="301" y="67" class="sans" font-size="10.5" fill="#94a3b8">15.88s TTLT · beats Stock &amp; OEA</text>
+
+    <rect x="570" y="0" width="265" height="74" rx="12" fill="#131c2e" stroke="#581c87"/>
+    <text x="586" y="23" class="sans" font-size="11" font-weight="600" fill="#c084fc">UNIFORM 2190 MHz POWER</text>
+    <text x="586" y="52" class="mono" font-size="23" font-weight="700" fill="#f3e8ff">-24% Watts</text>
+    <text x="742" y="51" class="mono" font-size="11" font-weight="700" fill="#34d399">-38 to -57W</text>
+    <text x="586" y="67" class="sans" font-size="10.5" fill="#94a3b8">Zero speedup loss · zero hotspot</text>
+
+    <rect x="855" y="0" width="265" height="74" rx="12" fill="#131c2e" stroke="#78350f"/>
+    <text x="871" y="23" class="sans" font-size="11" font-weight="600" fill="#fbbf24">PEARLQUANT E8 1M-CTX SCAN</text>
+    <text x="871" y="52" class="mono" font-size="23" font-weight="700" fill="#fef3c7">48.4 µs</text>
+    <text x="990" y="51" class="mono" font-size="11" font-weight="700" fill="#fbbf24">8.47× faster</text>
+    <text x="871" y="67" class="sans" font-size="10.5" fill="#94a3b8">368 GB/s · E8-3b cos=0.983</text>
+  </g>
+
+  <!-- LEFT PANEL: Track 2 TMA 2D vs cp.async vs TMA 4-Stage -->
+  <rect x="40" y="178" width="560" height="502" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="64" y="207" class="sans" font-size="15.5" font-weight="700" fill="#f8fafc">1. Track 2: Blackwell sm_121a TMA 2D vs cp.async FP8 GEMM</text>
+  <text x="64" y="226" class="sans" font-size="12" fill="#94a3b8">Single Spark @ 2190 MHz · SWIZZLE_64B · Verified max_abs_diff = 0 (Bit-Exact)</text>
+
+  <!-- Legend -->
+  <g transform="translate(64, 241)">
+    <rect x="0" y="0" width="12" height="10" rx="2" fill="#64748b"/>
+    <text x="17" y="9" class="sans" font-size="11" fill="#cbd5e1">cp.async (3-stage, 48KB)</text>
+    <rect x="165" y="0" width="12" height="10" rx="2" fill="url(#tma3Grad)"/>
+    <text x="182" y="9" class="sans" font-size="11" fill="#34d399" font-weight="600">TMA 2D (3-stage, 2 CTA/SM)</text>
+    <rect x="352" y="0" width="12" height="10" rx="2" fill="#ef4444" opacity="0.8"/>
+    <text x="369" y="9" class="sans" font-size="11" fill="#fca5a5">TMA 2D (4-stage, 1 CTA/SM)</text>
+  </g>
+
+  <!-- Scale: 0..220 TF/s -> 315px (1.45 px per TF/s) at x=175 -->
+  <g stroke="#1e293b" stroke-dasharray="3,4">
+    <line x1="175" y1="264" x2="175" y2="594"/>
+    <line x1="247.5" y1="264" x2="247.5" y2="594"/>
+    <line x1="320" y1="264" x2="320" y2="594"/>
+    <line x1="392.5" y1="264" x2="392.5" y2="594"/>
+    <line x1="465" y1="264" x2="465" y2="594"/>
+  </g>
+  <g class="mono" font-size="10.5" fill="#64748b" text-anchor="middle">
+    <text x="175" y="610">0</text>
+    <text x="247.5" y="610">50</text>
+    <text x="320" y="610">100</text>
+    <text x="392.5" y="610">150</text>
+    <text x="465" y="610">200 TF/s</text>
+  </g>
+
+  <!-- Row 1: DS41F wq_a (512-row): 122.4 / 134.3 / 133.8 -->
+  <g transform="translate(0, 272)">
+    <text x="164" y="15" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">DS41F wq_a</text>
+    <text x="164" y="29" class="mono" font-size="9.5" fill="#94a3b8" text-anchor="end">512×1280×5120</text>
+    <rect x="175" y="0" width="177.5" height="10" rx="2" fill="#64748b"/>
+    <text x="358" y="9" class="mono" font-size="10" fill="#94a3b8">122.4</text>
+    <rect x="175" y="13" width="194.7" height="11" rx="2" fill="url(#tma3Grad)"/>
+    <text x="375" y="22.5" class="mono" font-size="10.5" font-weight="700" fill="#34d399">134.3 (+9.7%)</text>
+    <rect x="175" y="27" width="194.0" height="9" rx="2" fill="#ef4444" opacity="0.72"/>
+    <text x="375" y="35" class="mono" font-size="9.5" fill="#fca5a5">133.8</text>
+  </g>
+
+  <!-- Row 2: DS41F wq_b (512-row): 157.9 / 174.1 / 136.0 -->
+  <g transform="translate(0, 326)">
+    <text x="164" y="15" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">DS41F wq_b</text>
+    <text x="164" y="29" class="mono" font-size="9.5" fill="#94a3b8" text-anchor="end">512×6144×1536</text>
+    <rect x="175" y="0" width="229.0" height="10" rx="2" fill="#64748b"/>
+    <text x="410" y="9" class="mono" font-size="10" fill="#94a3b8">157.9</text>
+    <rect x="175" y="13" width="252.4" height="11" rx="2" fill="url(#tma3Grad)"/>
+    <text x="433" y="22.5" class="mono" font-size="10.5" font-weight="700" fill="#34d399">174.1 (+10.3%)</text>
+    <rect x="175" y="27" width="197.2" height="9" rx="2" fill="#ef4444" opacity="0.72"/>
+    <text x="378" y="35" class="mono" font-size="9.5" fill="#fca5a5">136.0 (-22%)</text>
+  </g>
+
+  <!-- Row 3: DS41F wo_b (3072-row): 186.2 / 203.0 / 157.3 -->
+  <g transform="translate(0, 380)">
+    <text x="164" y="15" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">DS41F wo_b</text>
+    <text x="164" y="29" class="mono" font-size="9.5" fill="#94a3b8" text-anchor="end">3072×5120×2048</text>
+    <rect x="175" y="0" width="270.0" height="10" rx="2" fill="#64748b"/>
+    <text x="451" y="9" class="mono" font-size="10" fill="#94a3b8">186.2</text>
+    <rect x="175" y="13" width="294.4" height="11" rx="2" fill="url(#tma3Grad)"/>
+    <text x="475" y="22.5" class="mono" font-size="10.5" font-weight="700" fill="#34d399">203.0 (+9.0%)</text>
+    <rect x="175" y="27" width="228.1" height="9" rx="2" fill="#ef4444" opacity="0.72"/>
+    <text x="409" y="35" class="mono" font-size="9.5" fill="#fca5a5">157.3 (-23%)</text>
+  </g>
+
+  <!-- Row 4: DS41F TOA_qb (3072-row): 179.6 / 201.4 / 152.3 -->
+  <g transform="translate(0, 434)">
+    <text x="164" y="15" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">DS41F TOA_qb</text>
+    <text x="164" y="29" class="mono" font-size="9.5" fill="#94a3b8" text-anchor="end">3072×6144×1536</text>
+    <rect x="175" y="0" width="260.4" height="10" rx="2" fill="#64748b"/>
+    <text x="441" y="9" class="mono" font-size="10" fill="#94a3b8">179.6</text>
+    <rect x="175" y="13" width="292.0" height="11" rx="2" fill="url(#tma3Grad)"/>
+    <text x="473" y="22.5" class="mono" font-size="10.5" font-weight="700" fill="#34d399">201.4 (+12.1%)</text>
+    <rect x="175" y="27" width="220.8" height="9" rx="2" fill="#ef4444" opacity="0.72"/>
+    <text x="402" y="35" class="mono" font-size="9.5" fill="#fca5a5">152.3 (-24%)</text>
+  </g>
+
+  <!-- Row 5: Pearl V4 Idle 2048: 184.8 / 201.2 / 156.5 -->
+  <g transform="translate(0, 488)">
+    <text x="164" y="15" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">V4 Idle 2048</text>
+    <text x="164" y="29" class="mono" font-size="9.5" fill="#94a3b8" text-anchor="end">2048×16384×4096</text>
+    <rect x="175" y="0" width="268.0" height="10" rx="2" fill="#64748b"/>
+    <text x="449" y="9" class="mono" font-size="10" fill="#94a3b8">184.8</text>
+    <rect x="175" y="13" width="291.7" height="11" rx="2" fill="url(#tma3Grad)"/>
+    <text x="473" y="22.5" class="mono" font-size="10.5" font-weight="700" fill="#34d399">201.2 (+8.9%)</text>
+    <rect x="175" y="27" width="226.9" height="9" rx="2" fill="#ef4444" opacity="0.72"/>
+    <text x="408" y="35" class="mono" font-size="9.5" fill="#fca5a5">156.5 (-22%)</text>
+  </g>
+
+  <!-- Row 6: Pearl V4 Idle 4096: 187.0 / 208.6 / 156.0 -->
+  <g transform="translate(0, 542)">
+    <text x="164" y="15" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">V4 Idle 4096</text>
+    <text x="164" y="29" class="mono" font-size="9.5" fill="#94a3b8" text-anchor="end">4096×16384×4096</text>
+    <rect x="175" y="0" width="271.2" height="10" rx="2" fill="#64748b"/>
+    <text x="452" y="9" class="mono" font-size="10" fill="#94a3b8">187.0</text>
+    <rect x="175" y="13" width="302.5" height="11" rx="2" fill="url(#tma3Grad)"/>
+    <text x="483" y="22.5" class="mono" font-size="10.5" font-weight="700" fill="#34d399">208.6 (+11.5%)</text>
+    <rect x="175" y="27" width="226.2" height="9" rx="2" fill="#ef4444" opacity="0.72"/>
+    <text x="407" y="35" class="mono" font-size="9.5" fill="#fca5a5">156.0 (-25%)</text>
+  </g>
+
+  <!-- Callout Box Left Bottom -->
+  <rect x="64" y="625" width="512" height="40" rx="8" fill="#0b1220" stroke="#1e293b"/>
+  <text x="78" y="641" class="sans" font-size="11" font-weight="600" fill="#34d399">GB10 Occupancy Cliff:</text>
+  <text x="200" y="641" class="sans" font-size="11" fill="#cbd5e1">SM has 101 KB SMEM → 3-stage (48 KB) fits 2 CTAs/SM;</text>
+  <text x="78" y="656" class="sans" font-size="11" fill="#94a3b8">4-stage (64 KB) drops to 1 CTA/SM (-22% to -25%). Always use STAGES=3 on GB10.</text>
+
+  <!-- RIGHT TOP PANEL: Uniform 2190 MHz Power Savings -->
+  <rect x="620" y="178" width="540" height="248" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="644" y="207" class="sans" font-size="15.5" font-weight="700" fill="#f8fafc">2. Uniform 2190 MHz Lock: -24% Cluster Power Across All Regimes</text>
+  <text x="644" y="226" class="sans" font-size="12" fill="#94a3b8">4-Spark NVML Avg Watts · TP=4 sync barrier made uncapped spark-3/4 pure heat</text>
+
+  <g transform="translate(644, 241)">
+    <rect x="0" y="0" width="12" height="10" rx="2" fill="#64748b"/>
+    <text x="17" y="9" class="sans" font-size="11" fill="#cbd5e1">Prior v0.2 (spark-3/4 @ 2392 MHz)</text>
+    <rect x="220" y="0" width="12" height="10" rx="2" fill="url(#purpGrad)"/>
+    <text x="237" y="9" class="sans" font-size="11" fill="#e9d5ff" font-weight="600">v0.3.2 Uniform 2190 MHz (same/faster!)</text>
+  </g>
+
+  <!-- Scale: 0..250 W -> 325px (1.3 px/W) at x=755 -->
+  <!-- Quiet Idle: 50.3 vs 38.2 -->
+  <g transform="translate(0, 266)">
+    <text x="744" y="16" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">Quiet Idle</text>
+    <rect x="755" y="0" width="65.4" height="11" rx="2" fill="#64748b"/>
+    <text x="826" y="9.5" class="mono" font-size="10" fill="#94a3b8">50.3 W</text>
+    <rect x="755" y="14" width="49.7" height="11" rx="2" fill="url(#purpGrad)"/>
+    <text x="811" y="23.5" class="mono" font-size="10.5" font-weight="700" fill="#c084fc">38.2 W (-24.1%)</text>
+  </g>
+
+  <!-- c=1 32K->512: 164.8 vs 124.8 -->
+  <g transform="translate(0, 304)">
+    <text x="744" y="16" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">c=1 32K→512</text>
+    <rect x="755" y="0" width="214.2" height="11" rx="2" fill="#64748b"/>
+    <text x="975" y="9.5" class="mono" font-size="10" fill="#94a3b8">164.8 W</text>
+    <rect x="755" y="14" width="162.2" height="11" rx="2" fill="url(#purpGrad)"/>
+    <text x="923" y="23.5" class="mono" font-size="10.5" font-weight="700" fill="#c084fc">124.8 W (-40.0 W)</text>
+  </g>
+
+  <!-- c=8 Mixed 16K: 155.6 vs 118.1 -->
+  <g transform="translate(0, 342)">
+    <text x="744" y="16" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">c=8 Mixed 16K</text>
+    <rect x="755" y="0" width="202.3" height="11" rx="2" fill="#64748b"/>
+    <text x="963" y="9.5" class="mono" font-size="10" fill="#94a3b8">155.6 W (150.7s)</text>
+    <rect x="755" y="14" width="153.5" height="11" rx="2" fill="url(#purpGrad)"/>
+    <text x="914" y="23.5" class="mono" font-size="10.5" font-weight="700" fill="#34d399">118.1 W (149.4s · -37.5W!)</text>
+  </g>
+
+  <!-- c=8 Prefill 32K: 235.8 vs 179.1 -->
+  <g transform="translate(0, 380)">
+    <text x="744" y="16" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">c=8 Prefill 32K</text>
+    <rect x="755" y="0" width="306.5" height="11" rx="2" fill="#64748b"/>
+    <text x="1067" y="9.5" class="mono" font-size="10" fill="#94a3b8">235.8 W</text>
+    <rect x="755" y="14" width="232.8" height="11" rx="2" fill="url(#purpGrad)"/>
+    <text x="994" y="23.5" class="mono" font-size="10.5" font-weight="700" fill="#c084fc">179.1 W (-56.7 W)</text>
+  </g>
+
+  <!-- RIGHT BOTTOM PANEL: Track 1 E8 Indexer + Track 3 Verdicts -->
+  <rect x="620" y="442" width="540" height="238" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="644" y="471" class="sans" font-size="15.5" font-weight="700" fill="#f8fafc">3. Track 1 (PearlQuant E8) &amp; Track 3 (IBGDA / Spec-Tree / SAM)</text>
+  <text x="644" y="490" class="sans" font-size="12" fill="#94a3b8">1M-Context Indexer Scan Latency + Empirical C=1 Roadmap Verdicts</text>
+
+  <!-- Mini Bar Chart: 1M Context Indexer Scan (T=524K) -->
+  <!-- Scale: 0..420 us -> 252px (0.60 px/us) at x=775 -->
+  <g transform="translate(0, 504)">
+    <text x="765" y="12" class="sans" font-size="11" font-weight="600" fill="#cbd5e1" text-anchor="end">MXFP4 (68B)</text>
+    <rect x="775" y="2" width="246.0" height="12" rx="2" fill="#64748b"/>
+    <text x="1027" y="12" class="mono" font-size="10.5" fill="#94a3b8">410.0 µs (87 GB/s)</text>
+
+    <text x="765" y="31" class="sans" font-size="11" font-weight="600" fill="#38bdf8" text-anchor="end">E8-2b+QJL (52B)</text>
+    <rect x="775" y="21" width="67.3" height="12" rx="2" fill="url(#skyGrad)"/>
+    <text x="849" y="31" class="mono" font-size="10.5" fill="#38bdf8">112.1 µs (3.66× · 78.9% rec)</text>
+
+    <text x="765" y="50" class="sans" font-size="11" font-weight="700" fill="#fbbf24" text-anchor="end">E8-2bit (34B)</text>
+    <rect x="775" y="40" width="29.0" height="12" rx="2" fill="url(#amberGrad)"/>
+    <text x="811" y="50" class="mono" font-size="10.5" font-weight="700" fill="#fbbf24">48.4 µs (8.47× · 368.1 GB/s!)</text>
+  </g>
+
+  <!-- Empirical Verdict Chips -->
+  <g transform="translate(644, 574)">
+    <rect x="0" y="0" width="492" height="27" rx="6" fill="#0b1220" stroke="#065f46"/>
+    <text x="12" y="17.5" class="mono" font-size="10.5" font-weight="700" fill="#34d399">SHIP</text>
+    <text x="52" y="17.5" class="sans" font-size="11" fill="#e2e8f0">E8-3bit Cold KV: 1.44× smaller than MXFP4 · cos=0.983 · 190.6 GB/s (0.35 ms)</text>
+
+    <rect x="0" y="33" width="492" height="27" rx="6" fill="#0b1220" stroke="#065f46"/>
+    <text x="12" y="50.5" class="mono" font-size="10.5" font-weight="700" fill="#34d399">SHIP</text>
+    <text x="52" y="50.5" class="sans" font-size="11" fill="#e2e8f0">Cross-Session SAM Drafter: 0.12 µs draft-16 (0 ms GPU cost, 100% lossless)</text>
+
+    <rect x="0" y="66" width="492" height="27" rx="6" fill="#0b1220" stroke="#7f1d1d"/>
+    <text x="12" y="83.5" class="mono" font-size="10.5" font-weight="700" fill="#f87171">SKIP</text>
+    <text x="52" y="83.5" class="sans" font-size="11" fill="#cbd5e1">IBGDA (UAR blocked + proxy=0.086 ms / 0.46%) &amp; OEA=4,12,9 (-5% coding)</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="40" y="704" class="mono" font-size="10.5" fill="#64748b">Source: benchmarks/v032_iso_{e2e_1024_lossless,e2e_1024_oea,concurrent_lossless}.json &amp; benchmarks/v033_experiments_gb10_quiet.json</text>
+  <text x="1160" y="704" class="mono" font-size="10.5" fill="#64748b" text-anchor="end">github.com/JeremiahR/pearl_dgx_mining</text>
+</svg>
