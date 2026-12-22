@@ -100,10 +100,26 @@ void launch_prequant_mia_l1_fp8(const uint8_t* d_l1_fp8, const uint8_t* d_ue8m0_
                                 int8_t* d_codes, uint16_t* d_scales,
                                 float* d_sumsq, float* d_amax, int n, int k, cudaStream_t st);
 
+// 4a. Pre-quantize two vertically-concatenated Mia L1 tiled FP8 matrices ([n_split, k] and [n - n_split, k])
+//     into a single logical [n, k] Pearl int8 + BF16 scales buffer with ZERO extra weight copy!
+//     Requires n_split > 0, n_split < n, n_split % 32 == 0, (n - n_split) % 32 == 0, k % 64 == 0.
+void launch_prequant_mia_l1_fp8_cat2(const uint8_t* d_l1_fp8_0, const uint8_t* d_ue8m0_0,
+                                     const uint8_t* d_l1_fp8_1, const uint8_t* d_ue8m0_1,
+                                     int n_split,
+                                     int8_t* d_codes, uint16_t* d_scales,
+                                     float* d_sumsq, float* d_amax, int n, int k, cudaStream_t st);
+
 // 4b. Pre-quantize row-major FP8 E4M3 activations [M][K] + row-major ue8m0 [M][K/32] scales into Pearl int8 + BF16 scales.
 void launch_prequant_row_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_row,
                              int8_t* d_codes, uint16_t* d_scales,
                              float* d_sumsq, float* d_amax, int rows, int k, cudaStream_t st);
+
+// 4c. Fused SwiGLU + BF16 round + per-32 act_quant (bit-exact with ds41f kEpiSwiglu):
+//     Reads d_w13_bf16 [m][2 * n_inter] (cols [0, n_inter) = gate w1*x, cols [n_inter, 2*n_inter) = up w3*x),
+//     writes d_hq [m][n_inter] E4M3 and d_hs [m][n_inter/32] UE8M0. Requires n_inter % 32 == 0.
+void launch_swiglu_act_quant_bf16_to_fp8(const __nv_bfloat16* d_w13_bf16,
+                                         uint8_t* d_hq, uint8_t* d_hs,
+                                         int m, int n_inter, cudaStream_t st);
 
 // 5. Compute exact per-row (sumsq, amax) from existing (int8 codes, uint16_t bf16 scales).
 void launch_exact_stats(const int8_t* d_codes, const uint16_t* d_scales,

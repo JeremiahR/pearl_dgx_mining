@@ -48,6 +48,7 @@ struct RuntimeConfig {
   bool infer_wqb = true;
   bool infer_toa_wqb = true;
   bool infer_wob = true;
+  bool infer_shared = false;          // shared FP8 expert [w1; w3] (PEARL_INFER_SHARED=1, default 0 until A/B verified)
   bool infer_decode = true;
   int infer_decode_stride = 2;
   int infer_decode_max_m = 12;        // skip c=4+ batched R>=16 decode to avoid latency dilation
@@ -111,6 +112,13 @@ class PearlRuntime {
   int register_infer_layer_l1_fp8(int layer_id, const uint8_t* d_l1_fp8, const uint8_t* d_ue8m0_scales,
                                   int n, int k, cudaStream_t st);
 
+  // Register two vertically-concatenated Mia L1 FP8 weight matrices ([n0, k] and [n1, k]) as a single
+  // logical [(n0 + n1), k] Pearl V4 layer with ZERO extra weight VRAM copy (e.g. shared expert [w1; w3] -> 1152x5120).
+  int register_infer_layer_l1_fp8_cat2(int layer_id,
+                                       const uint8_t* d_l1_fp8_0, const uint8_t* d_ue8m0_0, int n0,
+                                       const uint8_t* d_l1_fp8_1, const uint8_t* d_ue8m0_1, int n1,
+                                       int k, cudaStream_t st);
+
   // Attempt to run a Pearl-mined V4 FP8 inference GEMM for a registered layer.
   // If reuse_prev_a is true and (d_x_bf16, m, k, header) match the immediately preceding call,
   // reuses prequantized A and its Merkle roots (zero extra prequant/Merkle overhead for shared inputs like wq_a+wkv!).
@@ -125,6 +133,14 @@ class PearlRuntime {
   bool try_infer_gemm_fp8_sum4(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
                                __nv_bfloat16* d_out_bf16, int m,
                                const __nv_bfloat16* d_sum3_part, size_t sum3_slot, cudaStream_t st);
+
+  // Run Pearl-mined concatenated [w1; w3] FP8 GEMM into caller-provided BF16 scratch `d_tmp_bf16`
+  // (size >= min(m, max_chunk) * (2 * n_inter) bf16 elements, e.g. MoePWs::shout), followed by
+  // bit-exact SwiGLU + per-32 act_quant into d_hq [m][n_inter] E4M3 and d_hs [m][n_inter/32] UE8M0.
+  // Automatically balanced-chunks large m so ZERO extra Pearl workspace VRAM is needed.
+  bool try_infer_gemm_fp8_swiglu(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
+                                 __nv_bfloat16* d_tmp_bf16, uint8_t* d_hq, uint8_t* d_hs,
+                                 int m, cudaStream_t st);
 
   // CUDA-graph-safe decode FP8 PoUW mining (m = 4, 8, 12, 16, ..., 64; zero host copies, zero syncs, zero allocs!).
   bool try_decode_gemm_fp8(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,

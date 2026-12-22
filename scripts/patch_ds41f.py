@@ -680,6 +680,199 @@ def main() -> None:
         "PEARL_V4_FP8",
     )
 
+    # 11. v0.3.5 Shared FP8 Expert PoUW ([w1; w3] -> 1152x5120, gated by PEARL_INFER_SHARED=1, default 0!)
+    #     Uses a distinct marker "PEARL_V4_SHARED_FP8" so it applies cleanly to both fresh and v0.3.4-patched ds41f trees.
+    patch_file(
+        eng / "kernels" / "dsk.h",
+        [
+            (
+                "void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_slice, int row_off, int E,\n"
+                "                      const MoeWeights& w, void* ws, cudaStream_t st);",
+                "void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_slice, int row_off, int E,\n"
+                "                      const MoeWeights& w, void* ws, cudaStream_t st);\n"
+                "// PEARL_V4_SHARED_FP8: expose carved shared-expert workspace pointers (zero extra VRAM, no pearl dep in dsk_kernels)\n"
+                "void moe_shared_ptrs(void* ws, int M_full, int E, uint8_t** shq, uint8_t** shs, __nv_bfloat16** shout);",
+            )
+        ],
+        "PEARL_V4_SHARED_FP8",
+    )
+
+    patch_file(
+        eng / "kernels" / "prefill.cu",
+        [
+            (
+                "void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_slice, int row_off, int E,\n"
+                "                      const MoeWeights& w, void* ws, cudaStream_t st) {\n"
+                "  const MoePWs b = carve(ws, M_full, E);\n"
+                "  gemm_fp8_swiglu_p(xq + (size_t)row_off * kDimP, xs + (size_t)row_off * (kDimP / 32), M_slice, w.sh_w1, w.sh_s1,\n"
+                "                    w.sh_w3, w.sh_s3, kInterP, kDimP, b.shq, b.shs, st);\n"
+                "  const Fp8Seg sh2{w.sh_w2, w.sh_s2, b.shout + (size_t)row_off * kDimP, kDimP};\n"
+                "  gemm_fp8_p(b.shq, b.shs, M_slice, &sh2, 1, kInterP, st);\n"
+                "}",
+                "void moe_shared_ptrs(void* ws, int M_full, int E, uint8_t** shq, uint8_t** shs, __nv_bfloat16** shout) {  // PEARL_V4_SHARED_FP8\n"
+                "  const MoePWs b = carve(ws, M_full, E);\n"
+                "  if (shq) *shq = b.shq;\n"
+                "  if (shs) *shs = b.shs;\n"
+                "  if (shout) *shout = b.shout;\n"
+                "}\n\n"
+                "void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_slice, int row_off, int E,\n"
+                "                      const MoeWeights& w, void* ws, cudaStream_t st) {\n"
+                "  const MoePWs b = carve(ws, M_full, E);\n"
+                "  gemm_fp8_swiglu_p(xq + (size_t)row_off * kDimP, xs + (size_t)row_off * (kDimP / 32), M_slice, w.sh_w1, w.sh_s1,\n"
+                "                    w.sh_w3, w.sh_s3, kInterP, kDimP, b.shq, b.shs, st);\n"
+                "  const Fp8Seg sh2{w.sh_w2, w.sh_s2, b.shout + (size_t)row_off * kDimP, kDimP};\n"
+                "  gemm_fp8_p(b.shq, b.shs, M_slice, &sh2, 1, kInterP, st);\n"
+                "}",
+            )
+        ],
+        "PEARL_V4_SHARED_FP8",
+    )
+
+    patch_file(
+        eng / "model" / "impl.h",
+        [
+            (
+                "  std::array<std::array<int, kRanks>, kLayers> pearl_wob_handles = [] { std::array<std::array<int, kRanks>, kLayers> a; for (auto& r : a) r.fill(-1); return a; }();\n"
+                "  void pearl_register_prefill_layers();",
+                "  std::array<std::array<int, kRanks>, kLayers> pearl_wob_handles = [] { std::array<std::array<int, kRanks>, kLayers> a; for (auto& r : a) r.fill(-1); return a; }();\n"
+                "  std::array<int, kLayers> pearl_sh13_handles = [] { std::array<int, kLayers> a; a.fill(-1); return a; }();  // PEARL_V4_SHARED_FP8\n"
+                "  void pearl_register_prefill_layers();\n"
+                "  void pearl_shared_slice(int L, int M, int M_slice, int row_off, cudaStream_t s_sh);",
+            )
+        ],
+        "PEARL_V4_SHARED_FP8",
+    )
+
+    patch_file(
+        eng / "model" / "prefill.cu",
+        [
+            (
+                '  const bool do_wob = !std::getenv("PEARL_INFER_WOB") || std::atoi(std::getenv("PEARL_INFER_WOB")) != 0;\n'
+                '  const bool do_late = std::getenv("PEARL_REGISTER_LATE_LAYERS") && std::atoi(std::getenv("PEARL_REGISTER_LATE_LAYERS")) != 0;\n'
+                "  const int reg_layers = do_late ? kLayers : std::min(kLayers, 20);\n"
+                "  const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);\n"
+                "  const size_t wob_b = (size_t)kDim * kOPart, sob_b = (size_t)(kDim / 32) * (kOPart / 32);\n"
+                "  int reg_wqa = 0, reg_wkv = 0, reg_wqb = 0, reg_toa_wqb = 0, reg_wob = 0;",
+                '  const bool do_wob = !std::getenv("PEARL_INFER_WOB") || std::atoi(std::getenv("PEARL_INFER_WOB")) != 0;\n'
+                '  const bool do_shared = std::getenv("PEARL_INFER_SHARED") && std::atoi(std::getenv("PEARL_INFER_SHARED")) != 0;  // PEARL_V4_SHARED_FP8\n'
+                '  const bool do_late = std::getenv("PEARL_REGISTER_LATE_LAYERS") && std::atoi(std::getenv("PEARL_REGISTER_LATE_LAYERS")) != 0;\n'
+                "  const int reg_layers = do_late ? kLayers : std::min(kLayers, 20);\n"
+                "  const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);\n"
+                "  const size_t wob_b = (size_t)kDim * kOPart, sob_b = (size_t)(kDim / 32) * (kOPart / 32);\n"
+                "  int reg_wqa = 0, reg_wkv = 0, reg_wqb = 0, reg_toa_wqb = 0, reg_wob = 0, reg_sh13 = 0;",
+            ),
+            (
+                "      } else if (pearl_wob_handles[L][rank] < 0 && lw[L].wob && lw[L].sob) {\n"
+                "        int h = pearl_rt->register_infer_layer_l1_fp8(L, lw[L].wob, lw[L].sob, kDim, kOPart, st);\n"
+                "        if (h >= 0) { pearl_wob_handles[L][rank] = h; ++reg_wob; }\n"
+                "      }\n"
+                "    }\n"
+                "  }\n"
+                '  if (rank == 0 && (reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob) > 0)\n'
+                '    std::printf("pearl[rank 0]: registered VRAM-slim FP8 layers: wq_a=%d wkv=%d wq_b=%d toa_wqb=%d wo_b=%d (total=%d)\\n",\n'
+                "                reg_wqa, reg_wkv, reg_wqb, reg_toa_wqb, reg_wob, reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob);\n"
+                "}",
+                "      } else if (pearl_wob_handles[L][rank] < 0 && lw[L].wob && lw[L].sob) {\n"
+                "        int h = pearl_rt->register_infer_layer_l1_fp8(L, lw[L].wob, lw[L].sob, kDim, kOPart, st);\n"
+                "        if (h >= 0) { pearl_wob_handles[L][rank] = h; ++reg_wob; }\n"
+                "      }\n"
+                "    }\n"
+                "    // Shared FP8 Expert [w1; w3]: 576+576 = 1152 (9*128) x 5120 (zero weight copy, Pearl V4 consensus-valid!)\n"
+                "    // Note: sh_w2 has K = 576 < 1024 (zk-pow PublicParams::MIN_K), so sh_w2 stays on dsk::gemm_fp8_p.\n"
+                "    if (do_shared && pearl_sh13_handles[L] < 0 && lw[L].moe.sh_w1 && lw[L].moe.sh_s1 &&\n"
+                "        lw[L].moe.sh_w3 && lw[L].moe.sh_s3) {\n"
+                "      int h = pearl_rt->register_infer_layer_l1_fp8_cat2(\n"
+                "          L, lw[L].moe.sh_w1, lw[L].moe.sh_s1, kInterPart,\n"
+                "          lw[L].moe.sh_w3, lw[L].moe.sh_s3, kInterPart, kDim, st);\n"
+                "      if (h >= 0) { pearl_sh13_handles[L] = h; ++reg_sh13; }\n"
+                "    }\n"
+                "  }\n"
+                '  if (rank == 0 && (reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob + reg_sh13) > 0)\n'
+                '    std::printf("pearl[rank 0]: registered VRAM-slim FP8 layers: wq_a=%d wkv=%d wq_b=%d toa_wqb=%d wo_b=%d sh13=%d (total=%d)\\n",\n'
+                "                reg_wqa, reg_wkv, reg_wqb, reg_toa_wqb, reg_wob, reg_sh13,\n"
+                "                reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob + reg_sh13);\n"
+                "}\n\n"
+                "void Model::Impl::pearl_shared_slice(int L, int M, int M_slice, int row_off, cudaStream_t s_sh) {\n"
+                "  Prefill& p = *pf;\n"
+                "  const LayerW& w = lw[L];\n"
+                "  const int m4 = M_slice & ~3;\n"
+                "  if (pearl_rt && pearl_sh13_handles[L] >= 0 && m4 > 0) {\n"
+                "    uint8_t *shq = nullptr, *shs = nullptr;\n"
+                "    bf16* shout = nullptr;\n"
+                "    dsk::moe_shared_ptrs(p.moe_ws, M, kExperts, &shq, &shs, &shout);\n"
+                "    const uint8_t* const xq_s = p.yq + (size_t)row_off * kDim;\n"
+                "    const uint8_t* const xs_s = p.ys + (size_t)row_off * (kDim / 32);\n"
+                "    bf16* const shout_s = shout + (size_t)row_off * kDim;\n"
+                "    // Reuse shout_s [M_slice][5120] as temporary [chunk][1152] bf16 buffer (zero extra VRAM!)\n"
+                "    if (pearl_rt->try_infer_gemm_fp8_swiglu(pearl_sh13_handles[L], xq_s, xs_s,\n"
+                "                                            shout_s, shq, shs, m4, s_sh)) {\n"
+                "      if (M_slice > m4) {\n"
+                "        dsk::gemm_fp8_swiglu_p(xq_s + (size_t)m4 * kDim, xs_s + (size_t)m4 * (kDim / 32),\n"
+                "                               M_slice - m4, w.moe.sh_w1, w.moe.sh_s1, w.moe.sh_w3, w.moe.sh_s3,\n"
+                "                               kInterPart, kDim, shq + (size_t)m4 * kInterPart,\n"
+                "                               shs + (size_t)m4 * (kInterPart / 32), s_sh);\n"
+                "      }\n"
+                "      const dsk::Fp8Seg sh2{w.moe.sh_w2, w.moe.sh_s2, shout_s, kDim};\n"
+                "      dsk::gemm_fp8_p(shq, shs, M_slice, &sh2, 1, kInterPart, s_sh);\n"
+                "      return;\n"
+                "    }\n"
+                "  }\n"
+                "  dsk::moe_shared_slice(p.yq, p.ys, M, M_slice, row_off, kExperts, w.moe, p.moe_ws, s_sh);\n"
+                "}",
+            ),
+            (
+                "    dsk::moe_shared_slice(p.yq, p.ys, M, Mh, 0, kExperts, w.moe, p.moe_ws, st);\n"
+                "    rs_join(p, st);  // ag(B) done; p.cs now free for sh(B) overlapped with FULL-M bkt+up!\n"
+                "    if (prof) pev_rec(7, st);\n"
+                "    // 3. Launch sh(B) on p.cs overlapped with FULL-M bkt+up on st (zero up split!)\n"
+                "    cs_after(p, st, 2);\n"
+                "    dsk::moe_shared_slice(p.yq, p.ys, M, Mh, Mh, kExperts, w.moe, p.moe_ws, p.cs);",
+                "    pearl_shared_slice(L, M, Mh, 0, st);\n"
+                "    rs_join(p, st);  // ag(B) done; p.cs now free for sh(B) overlapped with FULL-M bkt+up!\n"
+                "    if (prof) pev_rec(7, st);\n"
+                "    // 3. Launch sh(B) on p.cs overlapped with FULL-M bkt+up on st (zero up split!)\n"
+                "    cs_after(p, st, 2);\n"
+                "    pearl_shared_slice(L, M, Mh, Mh, p.cs);",
+            ),
+            (
+                "  if (pf_sh_ov) {\n"
+                "    // Launch shared expert on p.cs right after ag_y finishes (needs only p.yq/p.ys), overlapping ag_r + bucketing + routed up!\n"
+                "    mc.phases = 2;\n"
+                "    dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, p.cs, mc);\n"
+                "  }",
+                "  if (pf_sh_ov) {\n"
+                "    // Launch shared expert on p.cs right after ag_y finishes (needs only p.yq/p.ys), overlapping ag_r + bucketing + routed up!\n"
+                "    pearl_shared_slice(L, M, M, 0, p.cs);\n"
+                "  }",
+            ),
+            (
+                "  } else {\n"
+                "    mc.phases = 1 | 2 | 4;\n"
+                "    mc.side = p.cs;\n"
+                "    mc.hq_perm = hq_perm;\n"
+                "    dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);\n"
+                "    mc.side = nullptr;\n"
+                "  }",
+                "  } else if (pearl_rt && pearl_sh13_handles[L] >= 0) {\n"
+                "    cs_after(p, st, 2);\n"
+                "    pearl_shared_slice(L, M, M, 0, p.cs);\n"
+                "    mc.phases = 1 | 4;\n"
+                "    mc.side = nullptr;\n"
+                "    mc.hq_perm = hq_perm;\n"
+                "    dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);\n"
+                "    rs_join(p, st);\n"
+                "  } else {\n"
+                "    mc.phases = 1 | 2 | 4;\n"
+                "    mc.side = p.cs;\n"
+                "    mc.hq_perm = hq_perm;\n"
+                "    dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);\n"
+                "    mc.side = nullptr;\n"
+                "  }",
+            ),
+        ],
+        "PEARL_V4_SHARED_FP8",
+    )
+
     print("All ds41f patches applied cleanly!")
 
 

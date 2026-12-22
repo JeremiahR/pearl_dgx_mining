@@ -435,6 +435,149 @@ __global__ void k_prequant_mia_l1_fp8(const uint8_t* __restrict__ l1_fp8, const 
   }
 }
 
+// Pre-quantize two vertically-concatenated Mia L1 tiled FP8 weight matrices ([n_split, k] and [n - n_split, k])
+// into a single logical [n, k] Pearl int8 + BF16 scales buffer with ZERO extra weight copy!
+__global__ void k_prequant_mia_l1_fp8_cat2(
+    const uint8_t* __restrict__ l1_fp8_0, const uint8_t* __restrict__ ue8m0_0,
+    const uint8_t* __restrict__ l1_fp8_1, const uint8_t* __restrict__ ue8m0_1,
+    int n_split,
+    int8_t* __restrict__ codes, uint16_t* __restrict__ scales,
+    float* __restrict__ sumsq_out, float* __restrict__ amax_out, int n, int k) {
+  int row = blockIdx.x;
+  if (row >= n) return;
+  const bool second = (l1_fp8_1 != nullptr && row >= n_split);
+  const uint8_t* l1_fp8 = second ? l1_fp8_1 : l1_fp8_0;
+  const uint8_t* ue8m0 = second ? ue8m0_1 : ue8m0_0;
+  const int src_row = second ? (row - n_split) : row;
+
+  int tid = threadIdx.x;
+  int nblocks = k >> 3;
+  int k64 = k >> 6;
+  int k32 = k >> 5;
+  int8_t* c_row = codes + (size_t)row * k;
+  uint16_t* s_row = scales + (size_t)row * nblocks;
+  const uint8_t* sc_row = ue8m0 + (size_t)(src_row >> 5) * k32;
+
+  const float inv_127 = __frcp_rn(127.0f);
+  const float min_amax = 7.888609052210118e-31f;
+
+  float ssq = 0.0f;
+  float rmax = 0.0f;
+  for (int b = tid; b < nblocks; b += blockDim.x) {
+    int col0 = b << 3;
+    uint8_t s_byte = sc_row[col0 >> 5];
+    float w_scale = __uint_as_float(uint32_t(s_byte) << 23);
+    size_t tile_off = (((size_t)(src_row >> 3) * k64 + (col0 >> 6)) << 9) + ((src_row & 7) << 6) + (col0 & 63);
+    float v[8];
+    float bmax = min_amax;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      v[j] = e4m3_to_f32(l1_fp8[tile_off + j]) * w_scale;
+      bmax = fmaxf(bmax, fabsf(v[j]));
+    }
+    uint16_t sc_h = f32_to_bf16_rn(__fmul_rn(bmax, inv_127));
+    s_row[b] = sc_h;
+    float sc = bf16_to_f32(sc_h);
+    float inv_sc = __frcp_rn(sc);
+
+    int b_ssq = 0;
+    int b_amax = 0;
+    uint64_t packed = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float qf = rintf(__fmul_rn(v[j], inv_sc));
+      int qi = max(-127, min(127, __float2int_rn(qf)));
+      packed |= uint64_t(uint8_t(int8_t(qi))) << (8 * j);
+      b_ssq += qi * qi;
+      b_amax = max(b_amax, qi < 0 ? -qi : qi);
+    }
+    reinterpret_cast<uint64_t*>(c_row)[b] = packed;
+    ssq += float(b_ssq) * (sc * sc);
+    rmax = fmaxf(rmax, float(b_amax) * fabsf(sc));
+  }
+
+  for (int off = 16; off > 0; off >>= 1) {
+    ssq += __shfl_down_sync(0xFFFFFFFFu, ssq, off);
+    rmax = fmaxf(rmax, __shfl_down_sync(0xFFFFFFFFu, rmax, off));
+  }
+  __shared__ float sh_ssq[8];
+  __shared__ float sh_mx[8];
+  int wid = tid >> 5, lane = tid & 31;
+  if (lane == 0) {
+    sh_ssq[wid] = ssq;
+    sh_mx[wid] = rmax;
+  }
+  __syncthreads();
+  if (wid == 0) {
+    int nw = blockDim.x >> 5;
+    float t_ssq = (lane < nw) ? sh_ssq[lane] : 0.0f;
+    float t_mx = (lane < nw) ? sh_mx[lane] : 0.0f;
+    for (int off = 16; off > 0; off >>= 1) {
+      t_ssq += __shfl_down_sync(0xFFFFFFFFu, t_ssq, off);
+      t_mx = fmaxf(t_mx, __shfl_down_sync(0xFFFFFFFFu, t_mx, off));
+    }
+    if (lane == 0) {
+      sumsq_out[row] = t_ssq;
+      amax_out[row] = t_mx;
+    }
+  }
+}
+
+// Fused SwiGLU + BF16 rounding + per-32 act_quant (bit-exact with ds41f kernels/prefill.cu kEpiSwiglu):
+// Each 4-lane quad handles one 32-element group of one row (8 elements/lane, 32 quads per 128-thread CTA).
+__global__ void k_swiglu_act_quant_bf16_to_fp8(
+    const __nv_bfloat16* __restrict__ w13_bf16,
+    uint8_t* __restrict__ hq, uint8_t* __restrict__ hs,
+    int m, int n_inter) {
+  const int nb_per_row = n_inter >> 5;
+  const size_t total_blocks = (size_t)m * (size_t)nb_per_row;
+  const size_t g_blk = (size_t)blockIdx.x * 32ull + (size_t)(threadIdx.x >> 2);
+  const int q = threadIdx.x & 3;
+  const bool active = (g_blk < total_blocks);
+
+  int row = 0, jb = 0, col = 0;
+  float h[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float amax = 0.0f;
+  if (active) {
+    row = (int)(g_blk / (size_t)nb_per_row);
+    jb = (int)(g_blk - (size_t)row * (size_t)nb_per_row);
+    col = (jb << 5) + (q << 3);
+    const size_t base = (size_t)row * (size_t)(2 * n_inter) + (size_t)col;
+    const uint4 raw_gt = *reinterpret_cast<const uint4*>(w13_bf16 + base);
+    const uint4 raw_up = *reinterpret_cast<const uint4*>(w13_bf16 + base + (size_t)n_inter);
+    const uint16_t* gt_h = reinterpret_cast<const uint16_t*>(&raw_gt);
+    const uint16_t* up_h = reinterpret_cast<const uint16_t*>(&raw_up);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float gt = fminf(bf16_to_f32(gt_h[i]), 10.0f);
+      float up = fminf(fmaxf(bf16_to_f32(up_h[i]), -10.0f), 10.0f);
+      float sg = gt / (1.0f + expf(-gt)) * up;
+      float hv = rndb(sg);
+      h[i] = hv;
+      amax = fmaxf(amax, fabsf(hv));
+    }
+  }
+  // Unconditional quad reduction across all 32 lanes of the warp (inactive lanes hold 0.0f)
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+  if (active) {
+    float v = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
+    uint32_t bits = __float_as_uint(v);
+    uint32_t e = ((bits >> 23) & 0xFFu) + ((bits & 0x7FFFFFu) != 0u);
+    float inv = __uint_as_float((254u - e) << 23);
+    uint16_t p0 = f32x2_to_e4m3x2_rn(h[0] * inv, h[1] * inv);
+    uint16_t p1 = f32x2_to_e4m3x2_rn(h[2] * inv, h[3] * inv);
+    uint16_t p2 = f32x2_to_e4m3x2_rn(h[4] * inv, h[5] * inv);
+    uint16_t p3 = f32x2_to_e4m3x2_rn(h[6] * inv, h[7] * inv);
+    uint2 qv = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
+    *reinterpret_cast<uint2*>(hq + (size_t)row * (size_t)n_inter + (size_t)col) = qv;
+    if (q == 0) {
+      hs[(size_t)row * (size_t)nb_per_row + (size_t)jb] = (uint8_t)e;
+    }
+  }
+}
+
 // Pre-quantize row-major FP8 E4M3 activations [rows][k] + row-major ue8m0 [rows][k/32] scales into Pearl int8 + BF16 scales.
 // 1 warp (32 threads) per row, 4 rows per 128-thread block: ZERO SMEM, ZERO __syncthreads(), 100% active lanes for k=1280!
 __global__ void k_prequant_row_fp8(const uint8_t* __restrict__ row_fp8, const uint8_t* __restrict__ ue8m0_row,
@@ -1708,6 +1851,24 @@ void launch_prequant_mia_l1_fp8(const uint8_t* d_l1_fp8, const uint8_t* d_ue8m0_
                                 int8_t* d_codes, uint16_t* d_scales,
                                 float* d_sumsq, float* d_amax, int n, int k, cudaStream_t st) {
   k_prequant_mia_l1_fp8<<<n, 256, 0, st>>>(d_l1_fp8, d_ue8m0_scales, d_codes, d_scales, d_sumsq, d_amax, n, k);
+}
+
+void launch_prequant_mia_l1_fp8_cat2(const uint8_t* d_l1_fp8_0, const uint8_t* d_ue8m0_0,
+                                     const uint8_t* d_l1_fp8_1, const uint8_t* d_ue8m0_1,
+                                     int n_split,
+                                     int8_t* d_codes, uint16_t* d_scales,
+                                     float* d_sumsq, float* d_amax, int n, int k, cudaStream_t st) {
+  k_prequant_mia_l1_fp8_cat2<<<n, 256, 0, st>>>(
+      d_l1_fp8_0, d_ue8m0_0, d_l1_fp8_1, d_ue8m0_1, n_split, d_codes, d_scales, d_sumsq, d_amax, n, k);
+}
+
+void launch_swiglu_act_quant_bf16_to_fp8(const __nv_bfloat16* d_w13_bf16,
+                                         uint8_t* d_hq, uint8_t* d_hs,
+                                         int m, int n_inter, cudaStream_t st) {
+  if (m <= 0 || n_inter <= 0 || (n_inter % 32) != 0) return;
+  const size_t total_blocks = (size_t)m * (size_t)(n_inter >> 5);
+  const int blocks = (int)((total_blocks + 31ull) / 32ull);
+  k_swiglu_act_quant_bf16_to_fp8<<<blocks, 128, 0, st>>>(d_w13_bf16, d_hq, d_hs, m, n_inter);
 }
 
 void launch_prequant_row_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_row,
