@@ -1,0 +1,266 @@
+{
+  "mode": "B_standalone_idle_v3",
+  "label": "pearl_ctrl_tma0",
+  "timestamp": "2026-12-23T02:17:24+0700",
+  "git_commit": "unknown",
+  "binary_path": "/home/jeremiah/code/fp8dgx4/ds41f-engine/engine/build/server/dsgb10_rank",
+  "binary_sha256": "fe7e73589e681628",
+  "power_cap_w": 75,
+  "idle_pct": 75,
+  "quiet_base_w": 39.5,
+  "reps": 10,
+  "window_s": 15,
+  "hw_start": {
+    "enabled": true,
+    "timestamp": "2026-12-23T02:14:06+0700",
+    "cluster_power_w": 40.81,
+    "max_temp_c": 62.1,
+    "clocks_max_mhz": {
+      "spark-1": 3003.0,
+      "spark-2": 3003.0,
+      "spark-3": 3003.0,
+      "spark-4": 3003.0
+    },
+    "clocks_cur_mhz": {
+      "spark-1": 2190.0,
+      "spark-2": 2190.0,
+      "spark-3": 2190.0,
+      "spark-4": 2190.0
+    },
+    "temps_c": {
+      "spark-1": 62.07,
+      "spark-2": 57.62,
+      "spark-3": 56.86,
+      "spark-4": 56.21
+    },
+    "powers_w": {
+      "spark-1": 10.69,
+      "spark-2": 9.85,
+      "spark-3": 10.01,
+      "spark-4": 10.26
+    }
+  },
+  "tmac_s": {
+    "n": 10,
+    "median": 230.62,
+    "mean": 227.636,
+    "min": 217.08,
+    "max": 235.33,
+    "stddev": 6.9406,
+    "values": [
+      232.21,
+      232.39,
+      235.33,
+      232.71,
+      228.08,
+      229.03,
+      218.67,
+      218.31,
+      217.08,
+      232.55
+    ]
+  },
+  "tops_s": {
+    "n": 10,
+    "median": 461.235,
+    "mean": 455.269,
+    "min": 434.15,
+    "max": 470.66,
+    "stddev": 13.8834,
+    "values": [
+      464.42,
+      464.78,
+      470.66,
+      465.42,
+      456.17,
+      458.05,
+      437.34,
+      436.61,
+      434.15,
+      465.09
+    ]
+  },
+  "cluster_w": {
+    "n": 10,
+    "median": 281.64,
+    "mean": 284.133,
+    "min": 273.09,
+    "max": 299.86,
+    "stddev": 10.5868,
+    "values": [
+      294.92,
+      297.96,
+      299.86,
+      289.36,
+      282.26,
+      281.02,
+      274.72,
+      273.09,
+      273.73,
+      274.41
+    ]
+  },
+  "max_temp_c": {
+    "n": 10,
+    "median": 82.05,
+    "mean": 81.82,
+    "min": 79.0,
+    "max": 82.9,
+    "stddev": 1.1351,
+    "values": [
+      79.0,
+      81.0,
+      82.1,
+      81.7,
+      81.8,
+      82.0,
+      82.6,
+      82.6,
+      82.9,
+      82.5
+    ]
+  },
+  "tops_per_w": {
+    "n": 10,
+    "median": 1.5954,
+    "mean": 1.603,
+    "min": 1.5599,
+    "max": 1.6949,
+    "stddev": 0.0388,
+    "values": [
+      1.5747,
+      1.5599,
+      1.5696,
+      1.6085,
+      1.6161,
+      1.63,
+      1.5919,
+      1.5988,
+      1.586,
+      1.6949
+    ]
+  },
+  "tops_per_dw": {
+    "n": 10,
+    "median": 1.861,
+    "mean": 1.8624,
+    "min": 1.7983,
+    "max": 1.9799,
+    "stddev": 0.0521,
+    "values": [
+      1.8183,
+      1.7983,
+      1.8077,
+      1.8627,
+      1.8791,
+      1.8965,
+      1.8593,
+      1.8692,
+      1.8535,
+      1.9799
+    ]
+  },
+  "trials": [
+    {
+      "rep": 1,
+      "samples": 15,
+      "tmac_s": 232.21,
+      "tops_s": 464.42,
+      "cluster_w": 294.92,
+      "max_temp_c": 79.0,
+      "tops_per_w": 1.5747,
+      "tops_per_dw": 1.8183
+    },
+    {
+      "rep": 2,
+      "samples": 15,
+      "tmac_s": 232.39,
+      "tops_s": 464.78,
+      "cluster_w": 297.96,
+      "max_temp_c": 81.0,
+      "tops_per_w": 1.5599,
+      "tops_per_dw": 1.7983
+    },
+    {
+      "rep": 3,
+      "samples": 15,
+      "tmac_s": 235.33,
+      "tops_s": 470.66,
+      "cluster_w": 299.86,
+      "max_temp_c": 82.1,
+      "tops_per_w": 1.5696,
+      "tops_per_dw": 1.8077
+    },
+    {
+      "rep": 4,
+      "samples": 15,
+      "tmac_s": 232.71,
+      "tops_s": 465.42,
+      "cluster_w": 289.36,
+      "max_temp_c": 81.7,
+      "tops_per_w": 1.6085,
+      "tops_per_dw": 1.8627
+    },
+    {
+      "rep": 5,
+      "samples": 15,
+      "tmac_s": 228.08,
+      "tops_s": 456.17,
+      "cluster_w": 282.26,
+      "max_temp_c": 81.8,
+      "tops_per_w": 1.6161,
+      "tops_per_dw": 1.8791
+    },
+    {
+      "rep": 6,
+      "samples": 15,
+      "tmac_s": 229.03,
+      "tops_s": 458.05,
+      "cluster_w": 281.02,
+      "max_temp_c": 82.0,
+      "tops_per_w": 1.63,
+      "tops_per_dw": 1.8965
+    },
+    {
+      "rep": 7,
+      "samples": 15,
+      "tmac_s": 218.67,
+      "tops_s": 437.34,
+      "cluster_w": 274.72,
+      "max_temp_c": 82.6,
+      "tops_per_w": 1.5919,
+      "tops_per_dw": 1.8593
+    },
+    {
+      "rep": 8,
+      "samples": 15,
+      "tmac_s": 218.31,
+      "tops_s": 436.61,
+      "cluster_w": 273.09,
+      "max_temp_c": 82.6,
+      "tops_per_w": 1.5988,
+      "tops_per_dw": 1.8692
+    },
+    {
+      "rep": 9,
+      "samples": 15,
+      "tmac_s": 217.08,
+      "tops_s": 434.15,
+      "cluster_w": 273.73,
+      "max_temp_c": 82.9,
+      "tops_per_w": 1.586,
+      "tops_per_dw": 1.8535
+    },
+    {
+      "rep": 10,
+      "samples": 15,
+      "tmac_s": 232.55,
+      "tops_s": 465.09,
+      "cluster_w": 274.41,
+      "max_temp_c": 82.5,
+      "tops_per_w": 1.6949,
+      "tops_per_dw": 1.9799
+    }
+  ],
+  "category": "Pearl Baseline"
+}
