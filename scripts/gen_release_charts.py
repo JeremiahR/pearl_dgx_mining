@@ -42,7 +42,6 @@ def main() -> None:
     t_v02 = load_tier("e2e_1024_v02_fp8_mining.json", "64k_code")
     t_v03 = load_tier("e2e_1024_v03_fp8_mining.json", "64k_code")
     t_v033 = load_tier("v032_iso_e2e_1024_lossless.json", "64k_code")
-    t_oea = load_tier("v032_iso_e2e_1024_oea.json", "64k_code")
 
     decode_series = [
         ("Stock Mia", "No mining", float(t_stk["resp_tps"]), "#64748b", "#cbd5e1"),
@@ -51,7 +50,6 @@ def main() -> None:
         ("v0.2.0", "+312 TF", float(t_v02["resp_tps"]), "#a855f7", "#d8b4fe"),
         ("v0.3.0", "+312 TF", float(t_v03["resp_tps"]), "#10b981", "#6ee7b7"),
         ("v0.3.2/3", "+307 TF ★", float(t_v033["resp_tps"]), "url(#emGrad)", "#34d399"),
-        ("OEA test", "Lossy", float(t_oea["resp_tps"]), "#ef4444", "#fca5a5"),
     ]
 
     # KPI 2 & 4 & 5: Concurrent Saturation & Power
@@ -125,12 +123,12 @@ def main() -> None:
         parts.append(f'  <line x1="{tx:.1f}" y1="152" x2="{tx:.1f}" y2="352" stroke="#1e293b" stroke-dasharray="2,4"/>')
         parts.append(f'  <text x="{tx:.1f}" y="367" class="mono" font-size="10" fill="#64748b" text-anchor="middle">{tick}</text>')
     for i, (name, sub, val, fill, txt_c) in enumerate(decode_series):
-        y = 156 + i * 28
+        y = 158 + i * 32
         w = max(8.0, (val - min_v) * scale)
-        parts.append(f'  <text x="155" y="{y + 10}" class="sans" font-size="11" font-weight="700" fill="#f8fafc" text-anchor="end">{name}</text>')
-        parts.append(f'  <text x="155" y="{y + 20}" class="mono" font-size="8.5" fill="#94a3b8" text-anchor="end">{sub}</text>')
-        parts.append(f'  <rect x="{x0:.1f}" y="{y + 2}" width="{w:.1f}" height="15" rx="3" fill="{fill}"/>')
-        parts.append(f'  <text x="{x0 + w + 6:.1f}" y="{y + 13.5}" class="mono" font-size="10.5" font-weight="700" fill="{txt_c}">{val:.1f}</text>')
+        parts.append(f'  <text x="155" y="{y + 11}" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">{name}</text>')
+        parts.append(f'  <text x="155" y="{y + 22}" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">{sub}</text>')
+        parts.append(f'  <rect x="{x0:.1f}" y="{y + 2}" width="{w:.1f}" height="17" rx="3" fill="{fill}"/>')
+        parts.append(f'  <text x="{x0 + w + 6:.1f}" y="{y + 14.5}" class="mono" font-size="11" font-weight="700" fill="{txt_c}">{val:.1f}</text>')
 
     # =========================================================================
     # PANEL 2 (Top-Right): KPI 2 — C=8 Multi-User Throughput (ctok/s & ptok/s)
@@ -196,21 +194,23 @@ def main() -> None:
         parts.append(f'  <rect x="{x3:.1f}" y="{y + 2}" width="{w:.1f}" height="14" rx="3" fill="{fill}"/>')
         parts.append(f'  <text x="{x3 + w + 6:.1f}" y="{y + 12.5}" class="mono" font-size="10" font-weight="700" fill="#e2e8f0">{txt}</text>')
 
-    # Sub-chart 3B: Useless Standalone Idle (4x Cluster)
-    parts.append('  <text x="62" y="582" class="sans" font-size="11" font-weight="700" fill="#fbbf24">B. Useless Standalone Idle Hashrate (4× Cluster)</text>')
+    # Sub-chart 3B: Useless Standalone Idle (4x Cluster, ONE unified 0..900 TOP/s = TF/s scale!)
+    parts.append('  <text x="62" y="576" class="sans" font-size="11" font-weight="700" fill="#fbbf24">B. Useless Standalone Idle (4× Cluster · Unified TOP/s = TF/s Scale)</text>')
     useless_bars = [
-        ("v0.2 V3 Idle", 267.9, 310.0, "#64748b", "267.9 T-MAC/s (82.4°C)"),
-        ("v0.3.0 V3 Idle", 296.4, 310.0, "#a855f7", "296.4 T-MAC/s (+10.6%)"),
-        ("v0.3.2 V3 @74W", 242.7, 310.0, "url(#amberGrad)", "242.7 T-MAC/s (74W · +5.7% E2E)"),
-        ("v0.3.3 V4 TMA ★", 834.4, 900.0, "url(#emGrad)", "834 TF/s (4× · +27% vs v0.1!)"),
+        ("v0.2 V3 (100%)", 535.8, "#64748b", "536 TOP/s (267.9 T-MAC/s)"),
+        ("v0.3.0 V3 (100%)", 592.8, "#a855f7", "593 TOP/s (296.4 T-MAC/s · +10.6%)"),
+        ("v0.1/2 V4 cp.async", 655.4, "#38bdf8", "655 TF/s (163.8 × 4)"),
+        ("v0.3.3 V4 TMA ★", 834.4, "url(#emGrad)", "834 TF/s (208.6 × 4 · +27.3%!)"),
     ]
-    for i, (lbl, val, vmax, fill, txt) in enumerate(useless_bars):
-        y = 590 + i * 21
-        w = (val / vmax) * 215.0
+    sc3b = 225.0 / 900.0
+    for i, (lbl, val, fill, txt) in enumerate(useless_bars):
+        y = 584 + i * 21
+        w = val * sc3b
         parts.append(f'  <text x="162" y="{y + 11}" class="sans" font-size="10.5" font-weight="700" fill="#f8fafc" text-anchor="end">{lbl}</text>')
         parts.append(f'  <rect x="{x3:.1f}" y="{y + 2}" width="{w:.1f}" height="12" rx="3" fill="{fill}"/>')
         tc = "#34d399" if "TMA" in lbl else "#e2e8f0"
         parts.append(f'  <text x="{x3 + w + 6:.1f}" y="{y + 11.5}" class="mono" font-size="9.5" font-weight="700" fill="{tc}">{txt}</text>')
+    parts.append('  <text x="62" y="672" class="sans" font-size="9.5" fill="#94a3b8">1 T-MAC/s = 2 TOP/s · v0.3.2 fused V3 runs 485 TOP/s (242.7 T-MAC/s) at only 74 W cap.</text>')
 
     # =========================================================================
     # PANEL 4 (Middle-Right): KPI 4 — Cluster Power Draw (Watts, Lower is Better)
@@ -285,24 +285,37 @@ def main() -> None:
         parts.append(f'  <text x="{x5l + w + 7:.1f}" y="{y + 15}" class="mono" font-size="10.5" font-weight="700" fill="{tc}">{txt}</text>')
     parts.append('  <text x="62" y="942" class="sans" font-size="10.5" fill="#94a3b8">Why Useful wins: GPUs are already awake serving AI, so PoUW pays only incremental ΔW.</text>')
 
-    # Right half: Total-Watt Efficiency Progression (Useful TF/s/W + Useless T-MAC/s/W)
-    parts.append('  <text x="622" y="766" class="sans" font-size="11.5" font-weight="700" fill="#c084fc">B. Total-Watt Efficiency Across Releases (Useful &amp; Useless)</text>')
-    tot_bars = [
-        ("Useful c=8 pf (v0.2)", v02_pref_tf_w, 0.22, "#a855f7", f"{v02_pref_tf_w:.3f} TF/s per total W"),
-        ("Useful c=8 pf (v0.3.3)", v33_pref_tf_w, 0.22, "url(#emGrad)", f"{v33_pref_tf_w:.3f} TF/s/W (+{(v33_pref_tf_w/v02_pref_tf_w-1)*100:.1f}%!)"),
-        ("Useful c=1 (v0.2→3.3)", v33_c1_tf_w, 0.22, "url(#skyGrad)", f"{v02_c1_tf_w:.3f} → {v33_c1_tf_w:.3f} TF/s/W (+{(v33_c1_tf_w/v02_c1_tf_w-1)*100:.1f}%)"),
-        ("Useless V3 (v0.2→3.0)", 0.851, 0.96, "url(#purpGrad)", "0.790 → 0.851 T-MAC/s/W (+7.7%)"),
-        ("Useless V3 (v0.3.2 74W)", 0.941, 0.96, "url(#amberGrad)", "0.820 tot · 0.941 T-MAC/s/ΔW!"),
+    # Right half: Total-Watt Efficiency — explicitly separated into two clearly labeled unit groups!
+    parts.append('  <text x="622" y="766" class="sans" font-size="11.5" font-weight="700" fill="#c084fc">B1. Useful Duplex per Total Cluster Watt (TF/s / Total W)</text>')
+    tot_useful = [
+        ("c=8 pf (v0.2)", v02_pref_tf_w, "#a855f7", f"{v02_pref_tf_w:.3f} TF/s/W"),
+        ("c=8 pf (v0.3.3)", v33_pref_tf_w, "url(#emGrad)", f"{v33_pref_tf_w:.3f} TF/s/W (+{(v33_pref_tf_w/v02_pref_tf_w-1)*100:.1f}%!)"),
+        ("c=1 (v0.2→3.3)", v33_c1_tf_w, "url(#skyGrad)", f"{v02_c1_tf_w:.3f} → {v33_c1_tf_w:.3f} (+{(v33_c1_tf_w/v02_c1_tf_w-1)*100:.1f}%)"),
     ]
-    x5r = 785.0
-    for i, (lbl, val, vmax, fill, txt) in enumerate(tot_bars):
-        y = 777 + i * 30
-        w = (val / vmax) * 165.0
-        parts.append(f'  <text x="775" y="{y + 13}" class="sans" font-size="10.5" font-weight="700" fill="#f8fafc" text-anchor="end">{lbl}</text>')
-        parts.append(f'  <rect x="{x5r:.1f}" y="{y + 2}" width="{w:.1f}" height="15" rx="3" fill="{fill}"/>')
-        tc = "#34d399" if "v0.3.3" in lbl else ("#fbbf24" if "0.941" in txt else "#e2e8f0")
-        parts.append(f'  <text x="{x5r + w + 6:.1f}" y="{y + 13}" class="mono" font-size="10" font-weight="700" fill="{tc}">{txt}</text>')
-    parts.append('  <text x="622" y="942" class="sans" font-size="10.5" fill="#94a3b8">Note: 1 T-MAC/s = 2 TOP/s; Useless V3 @ 74W runs 242.7 T-MAC/s at 296W total (258W ΔW).</text>')
+    x5r = 760.0
+    for i, (lbl, val, fill, txt) in enumerate(tot_useful):
+        y = 774 + i * 24
+        w = (val / 0.22) * 185.0
+        parts.append(f'  <text x="750" y="{y + 12}" class="sans" font-size="10.5" font-weight="700" fill="#f8fafc" text-anchor="end">{lbl}</text>')
+        parts.append(f'  <rect x="{x5r:.1f}" y="{y + 2}" width="{w:.1f}" height="13" rx="3" fill="{fill}"/>')
+        tc = "#34d399" if "v0.3.3" in lbl else "#e2e8f0"
+        parts.append(f'  <text x="{x5r + w + 6:.1f}" y="{y + 12}" class="mono" font-size="10" font-weight="700" fill="{tc}">{txt}</text>')
+
+    parts.append('  <line x1="622" y1="850" x2="1140" y2="850" stroke="#1e293b" stroke-dasharray="3,4"/>')
+    parts.append('  <text x="622" y="867" class="sans" font-size="11.5" font-weight="700" fill="#fbbf24">B2. Useless Idle V3 per Watt (TOP/s / W · 1 T-MAC = 2 TOP)</text>')
+    tot_useless = [
+        ("v0.2 (100% tot)", 1.580, "#64748b", "1.58 TOP/s/W (0.790 T-MAC/W)"),
+        ("v0.3.0 (100% tot)", 1.702, "url(#purpGrad)", "1.70 TOP/s/W (0.851 · +7.7%)"),
+        ("v0.3.2 (74W ΔW)", 1.883, "url(#amberGrad)", "1.64 tot · 1.88 TOP/s/ΔW!"),
+    ]
+    for i, (lbl, val, fill, txt) in enumerate(tot_useless):
+        y = 875 + i * 22
+        w = (val / 2.0) * 185.0
+        parts.append(f'  <text x="750" y="{y + 11.5}" class="sans" font-size="10.5" font-weight="700" fill="#f8fafc" text-anchor="end">{lbl}</text>')
+        parts.append(f'  <rect x="{x5r:.1f}" y="{y + 2}" width="{w:.1f}" height="12" rx="3" fill="{fill}"/>')
+        tc = "#fbbf24" if "1.88" in txt else "#e2e8f0"
+        parts.append(f'  <text x="{x5r + w + 6:.1f}" y="{y + 11.5}" class="mono" font-size="9.5" font-weight="700" fill="{tc}">{txt}</text>')
+    parts.append('  <text x="622" y="950" class="sans" font-size="10" fill="#94a3b8">Every sub-chart now shares a single linear unit scale (no mixed axes).</text>')
 
     # Footer
     parts.append('  <text x="40" y="984" class="mono" font-size="10.5" fill="#64748b">Regenerate after every release: python3 scripts/gen_release_charts.py</text>')
