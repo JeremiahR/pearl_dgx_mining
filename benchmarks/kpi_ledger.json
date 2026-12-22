@@ -1,0 +1,358 @@
+{
+  "schema_version": 1,
+  "hardware": "4x NVIDIA DGX Spark (GB10, sm_121a, TP=4 switchless 200GbE RoCE ring)",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "stock_mia_ref": {
+    "64k_ttft_ms": 7010.0,
+    "64k_ttlt_ms": 15682.5
+  },
+  "runs": [
+    {
+      "id": "stock_mia",
+      "timestamp": "2026-12-21T00:00:00Z",
+      "git_commit": "stock-mia",
+      "is_baseline": true,
+      "env_knobs": {
+        "PEARL_ENABLE": 0,
+        "CLOCK_MHZ": "uncapped"
+      },
+      "sources": {
+        "e2e": "benchmarks/e2e_1024_stock_mia.json"
+      },
+      "tier_hashes": {
+        "minimal": {
+          "sha256": "2b3069a0751ad70e",
+          "prompt_tokens": 74,
+          "completion_tokens": 1024
+        },
+        "12k_code": {
+          "sha256": "ee0e53b2983f08ed",
+          "prompt_tokens": 17653,
+          "completion_tokens": 1024
+        },
+        "25k_code": {
+          "sha256": "66b4c4faa1ee45e9",
+          "prompt_tokens": 32802,
+          "completion_tokens": 1024
+        },
+        "64k_code": {
+          "sha256": "799f17a001f3ad67",
+          "prompt_tokens": 82229,
+          "completion_tokens": 1024
+        }
+      },
+      "kpis": {
+        "e2e_ttft_ov_pct": 0.0,
+        "e2e_ttlt_ov_pct": 0.0,
+        "c1_64k_tps": 118.0,
+        "c1_12k_tps": 114.6,
+        "c1_25k_tps": 129.4,
+        "c1_min_tps": 157.8,
+        "c1_mean_code_tps": 120.67,
+        "c8_mixed_ctps": null,
+        "c8_mixed_wall_s": null,
+        "c8_prefill_ptps": null,
+        "c8_prefill_wall_s": null,
+        "useful_64k_tf": 0.0,
+        "useful_c8_pf_tfs": null,
+        "useless_v3_tmac_s": null,
+        "useless_v4_tfs": null,
+        "pwr_idle_w": null,
+        "pwr_c1_w": null,
+        "pwr_c8_mix_w": null,
+        "pwr_c8_pf_w": null,
+        "useful_tfs_per_total_w": null,
+        "useful_tfs_per_dw": null,
+        "useless_tops_per_w": null,
+        "useless_tops_per_dw": null,
+        "lossless_parity_ok": true,
+        "zk_proof_ok": true,
+        "gate_verdict": "KEEP"
+      },
+      "notes": "Stock Mia DeepSeek-V4.1-Flash-1214 TP=4 reference (zero Pearl patches)."
+    },
+    {
+      "id": "v0.2_off",
+      "timestamp": "2026-12-22T02:00:00Z",
+      "git_commit": "v0.2.0",
+      "is_baseline": true,
+      "env_knobs": {
+        "PEARL_ENABLE": 1,
+        "PEARL_INFER_MINE": 0,
+        "PEARL_IDLE_POWER_PCT": 0,
+        "CLOCK_MHZ": "uncapped"
+      },
+      "sources": {
+        "e2e": "benchmarks/e2e_1024_opt_no_mining.json",
+        "concurrent": "benchmarks/e2e_concurrent_v02_mining_off.json"
+      },
+      "tier_hashes": {
+        "minimal": {
+          "sha256": "c0e7ea52bfa04385",
+          "prompt_tokens": 74,
+          "completion_tokens": 1024
+        },
+        "12k_code": {
+          "sha256": "ee0e53b2983f08ed",
+          "prompt_tokens": 17653,
+          "completion_tokens": 1024
+        },
+        "25k_code": {
+          "sha256": "66b4c4faa1ee45e9",
+          "prompt_tokens": 32802,
+          "completion_tokens": 1024
+        },
+        "64k_code": {
+          "sha256": "799f17a001f3ad67",
+          "prompt_tokens": 82229,
+          "completion_tokens": 1024
+        }
+      },
+      "kpis": {
+        "e2e_ttft_ov_pct": -1.49,
+        "e2e_ttlt_ov_pct": -0.3,
+        "c1_64k_tps": 117.2,
+        "c1_12k_tps": 114.5,
+        "c1_25k_tps": 129.3,
+        "c1_min_tps": 126.8,
+        "c1_mean_code_tps": 120.33,
+        "c8_mixed_ctps": 57.8,
+        "c8_mixed_wall_s": 141.81,
+        "c8_prefill_ptps": 9291.3,
+        "c8_prefill_wall_s": 62.05,
+        "useful_64k_tf": 0.0,
+        "useful_c8_pf_tfs": 0.0,
+        "useless_v3_tmac_s": null,
+        "useless_v4_tfs": null,
+        "pwr_idle_w": 49.85,
+        "pwr_c1_w": 162.15,
+        "pwr_c8_mix_w": 160.13,
+        "pwr_c8_pf_w": 218.08,
+        "useful_tfs_per_total_w": 0.0,
+        "useful_tfs_per_dw": null,
+        "useless_tops_per_w": null,
+        "useless_tops_per_dw": null,
+        "lossless_parity_ok": true,
+        "zk_proof_ok": true,
+        "gate_verdict": "KEEP"
+      },
+      "notes": "Optimized engine with Pearl mining disabled (pure inference baseline)."
+    },
+    {
+      "id": "v0.2_on",
+      "timestamp": "2026-12-22T04:00:00Z",
+      "git_commit": "v0.2.0",
+      "is_baseline": true,
+      "env_knobs": {
+        "PEARL_ENABLE": 1,
+        "PEARL_INFER_MINE": 1,
+        "PEARL_DECODE_MINE": 1,
+        "PEARL_REGISTER_LATE_LAYERS": 1,
+        "CLOCK_MHZ": "uncapped"
+      },
+      "sources": {
+        "e2e": "benchmarks/e2e_1024_v02_fp8_mining.json",
+        "concurrent": "benchmarks/e2e_concurrent_v02_mining_on.json",
+        "micro_idle": [
+          "benchmarks/e2e_economic_crossover_v02.json"
+        ]
+      },
+      "tier_hashes": {
+        "minimal": {
+          "sha256": "66f3b79aa799e58a",
+          "prompt_tokens": 74,
+          "completion_tokens": 1024
+        },
+        "12k_code": {
+          "sha256": "e6025440a77b9ba0",
+          "prompt_tokens": 18111,
+          "completion_tokens": 1024
+        },
+        "25k_code": {
+          "sha256": "ba1ddb335a03c369",
+          "prompt_tokens": 36055,
+          "completion_tokens": 1024
+        },
+        "64k_code": {
+          "sha256": "5a11ac09ba92d7b4",
+          "prompt_tokens": 83469,
+          "completion_tokens": 1024
+        }
+      },
+      "kpis": {
+        "e2e_ttft_ov_pct": 9.18,
+        "e2e_ttlt_ov_pct": 4.93,
+        "c1_64k_tps": 116.2,
+        "c1_12k_tps": 105.3,
+        "c1_25k_tps": 127.8,
+        "c1_min_tps": 123.1,
+        "c1_mean_code_tps": 116.43,
+        "c8_mixed_ctps": 54.4,
+        "c8_mixed_wall_s": 150.65,
+        "c8_prefill_ptps": 10403.1,
+        "c8_prefill_wall_s": 55.41,
+        "useful_64k_tf": 312.04,
+        "useful_c8_pf_tfs": 38.83,
+        "useless_v3_tmac_s": null,
+        "useless_v4_tfs": 343.46,
+        "pwr_idle_w": 52.66,
+        "pwr_c1_w": 164.81,
+        "pwr_c8_mix_w": 155.61,
+        "pwr_c8_pf_w": 235.77,
+        "useful_tfs_per_total_w": 0.1647,
+        "useful_tfs_per_dw": 2.195,
+        "useless_tops_per_w": 1.329,
+        "useless_tops_per_dw": 2.006,
+        "lossless_parity_ok": true,
+        "zk_proof_ok": true,
+        "gate_verdict": "KEEP"
+      },
+      "notes": "v0.2.0: 100% dense attention FP8 PoUW (312 TF) + CUDA-graph decode mining."
+    },
+    {
+      "id": "v0.3.0",
+      "timestamp": "2026-12-22T08:00:00Z",
+      "git_commit": "v0.3.0",
+      "is_baseline": true,
+      "env_knobs": {
+        "PEARL_ENABLE": 1,
+        "PEARL_INFER_MINE": 1,
+        "PEARL_DECODE_MINE": 1,
+        "PEARL_DECODE_MAX_M": 12,
+        "PEARL_REGISTER_LATE_LAYERS": 0,
+        "PEARL_IDLE_M": 4096,
+        "CLOCK_MHZ": "uncapped"
+      },
+      "sources": {
+        "e2e": "benchmarks/e2e_1024_v03_fp8_mining.json",
+        "micro_idle": [
+          "benchmarks/v03_idle_profile_sweep.json"
+        ]
+      },
+      "tier_hashes": {
+        "minimal": {
+          "sha256": "c3f43d2526d6d1ad",
+          "prompt_tokens": 74,
+          "completion_tokens": 1024
+        },
+        "12k_code": {
+          "sha256": "971c6d4a0fd273a1",
+          "prompt_tokens": 18110,
+          "completion_tokens": 1024
+        },
+        "25k_code": {
+          "sha256": "aa2545036348f77e",
+          "prompt_tokens": 36055,
+          "completion_tokens": 1024
+        },
+        "64k_code": {
+          "sha256": "516e7cc55130afa7",
+          "prompt_tokens": 83616,
+          "completion_tokens": 1024
+        }
+      },
+      "kpis": {
+        "e2e_ttft_ov_pct": 8.52,
+        "e2e_ttlt_ov_pct": 2.37,
+        "c1_64k_tps": 121.1,
+        "c1_12k_tps": 101.8,
+        "c1_25k_tps": 125.8,
+        "c1_min_tps": 126.8,
+        "c1_mean_code_tps": 116.23,
+        "c8_mixed_ctps": null,
+        "c8_mixed_wall_s": null,
+        "c8_prefill_ptps": null,
+        "c8_prefill_wall_s": null,
+        "useful_64k_tf": 311.88,
+        "useful_c8_pf_tfs": null,
+        "useless_v3_tmac_s": 296.4,
+        "useless_v4_tfs": null,
+        "pwr_idle_w": 49.7,
+        "pwr_c1_w": null,
+        "pwr_c8_mix_w": null,
+        "pwr_c8_pf_w": null,
+        "useful_tfs_per_total_w": null,
+        "useful_tfs_per_dw": null,
+        "useless_tops_per_w": 1.703,
+        "useless_tops_per_dw": 1.987,
+        "lossless_parity_ok": true,
+        "zk_proof_ok": true,
+        "gate_verdict": "KEEP"
+      },
+      "notes": "v0.3.0: 2-stream ping-pong idle (296.4 T-MAC/s), late-layer trim, PEARL_DECODE_MAX_M=12."
+    },
+    {
+      "id": "v0.3.3",
+      "timestamp": "2026-12-22T11:30:00Z",
+      "git_commit": "v0.3.3",
+      "is_baseline": true,
+      "env_knobs": {
+        "PEARL_ENABLE": 1,
+        "PEARL_INFER_MINE": 1,
+        "PEARL_DECODE_MINE": 1,
+        "PEARL_DECODE_MAX_M": 12,
+        "PEARL_REGISTER_LATE_LAYERS": 0,
+        "OEA": "off",
+        "CLOCK_MHZ": 2190
+      },
+      "sources": {
+        "e2e": "benchmarks/v032_iso_e2e_1024_lossless.json",
+        "concurrent": "benchmarks/v032_iso_concurrent_lossless.json",
+        "micro_idle": [
+          "benchmarks/v033_experiments_gb10_quiet.json"
+        ]
+      },
+      "tier_hashes": {
+        "minimal": {
+          "sha256": "500249e61c197b3a",
+          "prompt_tokens": 74,
+          "completion_tokens": 1024
+        },
+        "12k_code": {
+          "sha256": "fa0d434462365530",
+          "prompt_tokens": 17930,
+          "completion_tokens": 1024
+        },
+        "25k_code": {
+          "sha256": "d7a87a1097ce20ba",
+          "prompt_tokens": 34658,
+          "completion_tokens": 1024
+        },
+        "64k_code": {
+          "sha256": "8155537f5284fac8",
+          "prompt_tokens": 82408,
+          "completion_tokens": 1024
+        }
+      },
+      "kpis": {
+        "e2e_ttft_ov_pct": 7.33,
+        "e2e_ttlt_ov_pct": 1.24,
+        "c1_64k_tps": 122.5,
+        "c1_12k_tps": 107.0,
+        "c1_25k_tps": 114.5,
+        "c1_min_tps": 127.1,
+        "c1_mean_code_tps": 114.67,
+        "c8_mixed_ctps": 54.8,
+        "c8_mixed_wall_s": 149.41,
+        "c8_prefill_ptps": 9530.4,
+        "c8_prefill_wall_s": 58.14,
+        "useful_64k_tf": 307.38,
+        "useful_c8_pf_tfs": 35.51,
+        "useless_v3_tmac_s": null,
+        "useless_v4_tfs": 832.4,
+        "pwr_idle_w": 38.19,
+        "pwr_c1_w": 124.82,
+        "pwr_c8_mix_w": 118.11,
+        "pwr_c8_pf_w": 179.13,
+        "useful_tfs_per_total_w": 0.1982,
+        "useful_tfs_per_dw": null,
+        "useless_tops_per_w": null,
+        "useless_tops_per_dw": null,
+        "lossless_parity_ok": true,
+        "zk_proof_ok": true,
+        "gate_verdict": "KEEP"
+      },
+      "notes": "v0.3.3: Isolated :8899 lossless @ uniform 2190 MHz (-24% W), 122.5 tok/s 64K record, 3-stage TMA 2D."
+    }
+  ]
+}
