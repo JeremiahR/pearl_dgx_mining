@@ -407,14 +407,283 @@ void benchmark_realistic_coding_replay() {
               ref_tok_cov);
 }
 
+void test_sam_v2_stream_isolation_and_dedup() {
+  std::printf("[TEST 5] SAM v2 stream isolation, overlap bridge, prompt dedup & freq-qualified short match...\n");
+  constexpr int kRanks = 4;
+  std::vector<CrossSessionSAM> ranks;
+  ranks.reserve(kRanks);
+  for (int r = 0; r < kRanks; ++r) ranks.emplace_back(65536);
+
+  // 1) Interleaved streams (slot 0 and slot 1) must NEVER bleed across session boundaries,
+  //    yet a suffix straddling slot 0's 64-token chunk boundary MUST still match via overlap bridge!
+  std::vector<int32_t> s0(128), s1(128);
+  for (int i = 0; i < 128; ++i) {
+    s0[i] = 1000 + i;
+    s1[i] = 2000 + i;
+  }
+  for (int r = 0; r < kRanks; ++r) {
+    ranks[r].append_stream_tokens(0, s0.data(), 64);
+    ranks[r].append_stream_tokens(1, s1.data(), 64);
+    // Slot 0 resumes at token 64 with 16-token overlap bridge [48..64):
+    ranks[r].append_stream_tokens(0, s0.data() + 64, 64, s0.data() + 48, 16);
+    ranks[r].append_stream_tokens(1, s1.data() + 64, 64, s1.data() + 48, 16);
+  }
+  // Verify NO bleed across [s0[60..63], s1[0..3]]:
+  std::vector<int32_t> bleed = {1060, 1061, 1062, 1063, 2000, 2001, 2002, 2003};
+  auto mb = ranks[0].match(bleed.data(), 8, 6);
+  CHECK(mb.bank < 0, "interleaved streams bled across separator! mlen=%d", mb.match_len);
+
+  // Verify boundary-spanning match [s0[58..67]] -> predicts s0[68..]:
+  std::vector<int32_t> span_q(s0.begin() + 58, s0.begin() + 68);
+  int32_t out[32] = {};
+  int mlen = 0;
+  int got = ranks[0].draft(span_q.data(), (int)span_q.size(), out, 16, 8, 64, &mlen);
+  CHECK(mlen == 10 && got == 16 && out[0] == 1068 && out[15] == 1083,
+        "overlap bridge failed: mlen=%d got=%d out[0]=%d", mlen, got, out[0]);
+
+  // 2) Frequency-qualified short match (min_match=4, freq>=2):
+  //    - Pattern A occurs ONCE -> match_qualified(min=8, short=4, freq=2) MUST miss!
+  //    - Pattern B occurs TWICE -> match_qualified(min=8, short=4, freq=2) MUST hit!
+  std::vector<int32_t> once_pat = {7101, 7102, 7103, 7104, 7105, 7106, 7107, 7108, 7109, 7110};
+  std::vector<int32_t> twice_pat = {7201, 7202, 7203, 7204, 7205, 7206, 7207, 7208, 7209, 7210};
+  for (int r = 0; r < kRanks; ++r) {
+    ranks[r].append_stream_tokens(2, once_pat.data(), once_pat.size());
+    ranks[r].append_stream_tokens(3, twice_pat.data(), twice_pat.size());
+    ranks[r].append_stream_tokens(4, twice_pat.data(), twice_pat.size());
+  }
+  auto mq_once = ranks[0].match_qualified(once_pat.data(), 4, /*min_match=*/8, /*short_match=*/4, /*freq=*/2);
+  CHECK(mq_once.bank < 0, "freq=1 short pattern should not trigger qualified short match (freq=%u)", mq_once.freq);
+  auto mq_twice = ranks[0].match_qualified(twice_pat.data(), 4, /*min_match=*/8, /*short_match=*/4, /*freq=*/2);
+  CHECK(mq_twice.bank >= 0 && mq_twice.match_len == 4 && mq_twice.freq >= 2,
+        "freq>=2 short pattern failed qualified short match (bank=%d mlen=%d freq=%u)", mq_twice.bank,
+        mq_twice.match_len, mq_twice.freq);
+  verify_match_exact(ranks[0], twice_pat.data(), 4, mq_twice);
+
+  // 3) Prompt chunk dedup across C=8 concurrent sessions sharing a 12K repo snapshot with unique salt headers!
+  std::vector<int32_t> repo_base(12288);
+  for (int i = 0; i < (int)repo_base.size(); ++i) repo_base[i] = 30000 + (i % 17000) + (i / 17000) * 19;
+
+  g_hot_alloc_count.store(0, std::memory_order_relaxed);
+  g_count_allocs.store(true, std::memory_order_seq_cst);
+  size_t first_indexed = 0, dup_indexed_total = 0;
+  for (int sess = 0; sess < 8; ++sess) {
+    // Unique 32-token salt header + shared 12K repo + unique 64-token user question at the tail.
+    // Note: construct outside alloc counter window or reuse pre-allocated buffer!
+    g_count_allocs.store(false, std::memory_order_seq_cst);
+    std::vector<int32_t> prompt;
+    prompt.reserve(repo_base.size() + 96);
+    for (int i = 0; i < 32; ++i) prompt.push_back(90000 + sess * 100 + i);
+    prompt.insert(prompt.end(), repo_base.begin(), repo_base.end());
+    for (int i = 0; i < 64; ++i) prompt.push_back(95000 + sess * 100 + i);
+    g_count_allocs.store(true, std::memory_order_seq_cst);
+
+    size_t idx_r0 = 0;
+    for (int r = 0; r < kRanks; ++r) {
+      size_t idx = ranks[r].append_prompt_dedup(sess, prompt.data(), prompt.size(), 256, 32, 16);
+      if (r == 0) idx_r0 = idx;
+    }
+    if (sess == 0) first_indexed = idx_r0;
+    else dup_indexed_total += idx_r0;
+
+    // Verify bit-identical state hash across all 4 ranks after every deduped prompt!
+    const uint64_t h0 = ranks[0].state_hash();
+    for (int r = 1; r < kRanks; ++r) {
+      CHECK(ranks[r].state_hash() == h0, "rank %d state_hash diverged after dedup sess %d", r, sess);
+    }
+  }
+  g_count_allocs.store(false, std::memory_order_seq_cst);
+  const uint64_t allocs = g_hot_alloc_count.load(std::memory_order_relaxed);
+  const auto st = ranks[0].stats();
+  CHECK(allocs == 0, "expected 0 hot-path allocs in SAM v2 dedup, got %llu", (unsigned long long)allocs);
+  CHECK(first_indexed == repo_base.size() + 96, "first session should index full prompt");
+  CHECK(st.dedup_skipped_tokens > 75000, "expected >75K deduped tokens across 7 peers, got %llu",
+        (unsigned long long)st.dedup_skipped_tokens);
+  CHECK(st.rotations == 0, "expected 0 rotations with dedup (vs 2+ without dedup!), got %llu",
+        (unsigned long long)st.rotations);
+  std::printf("  PASS (0 bleed, overlap bridge ok, freq-short ok, dedup skipped %llu tok, 0 rotations, 0 allocs, "
+              "4-rank hash=%016llx, dup_idx=%zu)\n",
+              (unsigned long long)st.dedup_skipped_tokens, (unsigned long long)ranks[0].state_hash(),
+              dup_indexed_total);
+}
+
+void benchmark_c8_live_sam_v2_ab() {
+  std::printf("[TEST 6] C=8 Concurrent Agentic Coding A/B: SAM v1 (post-req) vs SAM v2 (live 64-tok + short + burst + draft-skip)...\n");
+  CodingWorkload wl;
+
+  // Build 8 concurrent agent sessions working on overlapping repo modules (4 shared modules + local edits).
+  // Suppose sessions 0..7 start simultaneously on a fresh server (cold SAM at t=0, only prompts + live outputs!).
+  constexpr int kConc = 8;
+  std::vector<std::vector<int32_t>> prompts(kConc);
+  std::vector<std::vector<int32_t>> replies(kConc);
+  for (int c = 0; c < kConc; ++c) {
+    // Each session's prompt has 2 different repo modules; its reply edits/references modules from BOTH its own
+    // prompt and peer sessions' prompts + shared generated helper code!
+    prompts[c].reserve(600);
+    for (int b = 0; b < 3; ++b) {
+      const auto& tpl = wl.templates[(c * 2 + b) % 12];
+      prompts[c].insert(prompts[c].end(), tpl.begin(), tpl.end());
+    }
+    // Reply: 200 tokens of shared new helper code (generated first by faster sessions 0..3, then reused by 4..7!)
+    // + 6 repo module refactors + novel reasoning tokens.
+    replies[c] = wl.gen_session(6, /*introduce_minor_edits=*/true);
+    // Inject a shared cross-session generated utility block (160 tokens) at slightly staggered offsets
+    // so live mid-stream SAM v2 captures it as sessions decode concurrently!
+    std::vector<int32_t> shared_gen(160);
+    for (int i = 0; i < 160; ++i) shared_gen[i] = 60000 + i;
+    const size_t ins = std::min<size_t>(replies[c].size(), 64 + static_cast<size_t>(c) * 48);
+    replies[c].insert(replies[c].begin() + static_cast<std::ptrdiff_t>(ins), shared_gen.begin(), shared_gen.end());
+  }
+
+  auto run_sim = [&](bool v2) {
+    CrossSessionSAM sam(262144);
+    // Ingest all 8 prompts at prefill time (with dedup in v2).
+    for (int c = 0; c < kConc; ++c) {
+      if (v2) sam.append_prompt_dedup(c, prompts[c].data(), prompts[c].size());
+      else sam.append_tokens(prompts[c].data(), prompts[c].size(), true);
+    }
+
+    struct SessState {
+      int pos = 0;
+      int flushed = 0;
+      int width = 15;
+      int streak = 0;
+      int fails = 0;
+      bool done = false;
+    };
+    std::array<SessState, kConc> st{};
+    if (v2) {
+      for (auto& s : st) s.width = 8;
+    }
+
+    uint64_t total_steps = 0, total_toks = 0, sam_hits = 0, sam_acc = 0, skip_draft_steps = 0;
+    int32_t out[64] = {};
+
+    // Simulate lockstep batch steps until all 8 sessions finish.
+    bool any = true;
+    while (any) {
+      any = false;
+      ++total_steps;
+      int skipped_this_step = 0, active_this_step = 0;
+
+      for (int c = 0; c < kConc; ++c) {
+        if (st[c].done) continue;
+        any = true;
+        ++active_this_step;
+        const auto& seq = replies[c];
+        const int n = static_cast<int>(seq.size());
+        const int pos = st[c].pos;
+        if (pos >= n) {
+          st[c].done = true;
+          continue;
+        }
+
+        // Build trailing 64-token context
+        const int ctx_start = std::max(0, pos - 64);
+        const int ctx_len = pos - ctx_start;
+        CrossSessionSAM::MatchResult mr;
+        if (ctx_len >= 4) {
+          if (v2) mr = sam.match_qualified(seq.data() + ctx_start, ctx_len, 8, 4, 2, 4, 64);
+          else mr = sam.match(seq.data() + ctx_start, ctx_len, 8, 64);
+        }
+
+        int emit = 0;
+        if (mr.bank >= 0) {
+          const int cap = std::min(st[c].width, 63);
+          const int drafted = sam.read_window(mr.bank, mr.epoch, mr.next_pos, out, cap);
+          if (drafted > 0) {
+            ++sam_hits;
+            int acc = 0;
+            while (acc < drafted && pos + acc < n && out[acc] == seq[pos + acc]) ++acc;
+            sam_acc += static_cast<uint64_t>(acc);
+            emit = std::min(1 + acc, n - pos);
+
+            // Check DSpark Draft-Skip condition in v2: bonus token matches continuation with >= 16 tokens left!
+            if (v2 && acc == drafted && mr.avail >= drafted + 16 &&
+                pos + drafted < n && sam.token_at(mr.bank, mr.epoch, mr.next_pos + drafted) == seq[pos + drafted]) {
+              ++skipped_this_step;
+            }
+
+            // Adaptive burst escalation (v2: 8 -> 24 -> 48 -> 63) vs v1 (15 -> 31 -> 63)
+            if (v2) {
+              if (acc >= drafted) {
+                ++st[c].streak;
+                st[c].fails = 0;
+                st[c].width = (st[c].width < 24) ? 24 : (st[c].width < 48) ? 48 : 63;
+              } else if (acc >= 8 && acc * 2 >= drafted) {
+                st[c].width = std::max(8, acc);
+              } else {
+                st[c].streak = 0;
+                ++st[c].fails;
+                st[c].width = 8;
+              }
+            } else {
+              if (acc >= drafted) st[c].width = std::min(2 * st[c].width + 1, 63);
+              else st[c].width = 15;
+            }
+          }
+        }
+        if (emit == 0) {
+          // Fall back to baseline DSpark ~3.2 accepted drafts + 1 bonus = 4 tokens/step on coding
+          emit = std::min(4, n - pos);
+        }
+        st[c].pos += emit;
+        total_toks += static_cast<uint64_t>(emit);
+
+        // SAM v2 mid-stream live chunk flush every 64 accepted tokens!
+        if (v2 && st[c].pos - st[c].flushed >= 64) {
+          const int fl0 = st[c].flushed;
+          const int fl1 = st[c].pos;
+          const int ov = std::min(fl0, 16);
+          sam.append_stream_tokens(c, seq.data() + fl0, static_cast<size_t>(fl1 - fl0),
+                                   ov > 0 ? seq.data() + fl0 - ov : nullptr, static_cast<size_t>(ov));
+          st[c].flushed = fl1;
+        }
+        if (st[c].pos >= n) st[c].done = true;
+      }
+      if (v2 && active_this_step > 0 && skipped_this_step > 0) {
+        skip_draft_steps += static_cast<uint64_t>(skipped_this_step);
+      }
+    }
+
+    struct SimRes {
+      uint64_t steps, toks, hits, acc, skips;
+      double tok_per_step;
+      double sam_cov_pct;
+    };
+    return SimRes{total_steps, total_toks, sam_hits, sam_acc, skip_draft_steps,
+                  static_cast<double>(total_toks) / static_cast<double>(total_steps),
+                  100.0 * static_cast<double>(sam_acc) / static_cast<double>(total_toks)};
+  };
+
+  const auto r1 = run_sim(false);
+  const auto r2 = run_sim(true);
+  const double step_red_pct = 100.0 * (1.0 - static_cast<double>(r2.steps) / static_cast<double>(r1.steps));
+  const double tps_gain_pct = 100.0 * (r2.tok_per_step / r1.tok_per_step - 1.0);
+  std::printf("  SAM v1 (post-req, M=8): steps=%llu, tok/batch_step=%.2f, sam_acc=%llu (%.1f%% cov)\n",
+              (unsigned long long)r1.steps, r1.tok_per_step, (unsigned long long)r1.acc, r1.sam_cov_pct);
+  std::printf("  SAM v2 (live64+short4+burst+skip): steps=%llu, tok/batch_step=%.2f, sam_acc=%llu (%.1f%% cov), "
+              "draft_skip_entries=%llu\n",
+              (unsigned long long)r2.steps, r2.tok_per_step, (unsigned long long)r2.acc, r2.sam_cov_pct,
+              (unsigned long long)r2.skips);
+  std::printf("  A/B Gain (v2 vs v1): %.1f%% fewer batch steps, +%.1f%% tok/step (before ~2.5ms/step draft-skip savings!)\n",
+              step_red_pct, tps_gain_pct);
+  CHECK(r2.acc > r1.acc, "expected SAM v2 live ingest to accept strictly more tokens than v1 (%llu vs %llu)",
+        (unsigned long long)r2.acc, (unsigned long long)r1.acc);
+  CHECK(r2.skips > 0, "expected DSpark Draft-Skip to trigger on hot SAM v2 bursts");
+  std::printf("  PASS (C=8 live SAM v2 beat v1 by +%.1f%% tok/step, %llu draft-skip opportunities)\n",
+              tps_gain_pct, (unsigned long long)r2.skips);
+}
+
 }  // namespace
 
 int main() {
-  std::printf("=== CrossSessionSAM Unit Test & Realism Benchmark ===\n\n");
+  std::printf("=== CrossSessionSAM v2 Unit Test & Realism Benchmark ===\n\n");
   test_exactness_and_edge_cases();
   test_zero_hot_path_allocations();
   test_tp4_multi_rank_determinism();
   benchmark_realistic_coding_replay();
-  std::printf("\n=== ALL CrossSessionSAM TESTS PASSED 100%% ===\n");
+  test_sam_v2_stream_isolation_and_dedup();
+  benchmark_c8_live_sam_v2_ab();
+  std::printf("\n=== ALL CrossSessionSAM v2 TESTS PASSED 100%% ===\n");
   return 0;
 }
