@@ -2,6 +2,10 @@
 
 Shareable, standalone release pages for every milestone of **`pearl_dgx_mining`** on **4× NVIDIA DGX Spark (`GB10`, `sm_121a`)** serving **`DeepSeek-V4.1-Flash-1214`** (TP=4 switchless 200GbE RoCE ring) fused with **Pearl V3 INT7 & V4 FP8 Proof-of-Useful-Work (PoUW)**.
 
+Every release page includes a **Plain-English Guide**, committed benchmark JSONs, and visual comparisons against Stock Mia and Mining-OFF baselines (see [`docs/RELEASE_CHECKLIST.md`](../RELEASE_CHECKLIST.md)).
+
+![Multi-Release Progression: Stock Mia vs Optimized OFF vs v0.1.0 through v0.3.3](../../assets/release-progression.svg)
+
 ---
 
 ## Release Progression (`v0.1.0` → `v0.3.3`)

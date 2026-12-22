@@ -17,6 +17,10 @@
 
 ![v0.3.3 GB10 sm_121a Experimental Tracks & Uniform 2190 MHz -24% Power](assets/v033-gb10-experiments-and-2190mhz.svg)
 
+### Multi-Release Progression (`Stock Mia` vs `Mining OFF` vs `v0.1.0 → v0.3.3`)
+
+![Multi-Release Progression: Stock Mia vs Optimized OFF vs v0.1.0 through v0.3.3](assets/release-progression.svg)
+
 ---
 
 ## Plain-English Glossary: Operating Modes

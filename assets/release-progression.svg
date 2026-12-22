@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" width="1200" height="800" role="img" aria-label="pearl_dgx_mining Multi-Release Progression: Stock Mia vs Optimized OFF vs v0.1.0 through v0.3.3">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0a0f1a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="emGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+  <rect width="1200" height="800" rx="18" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1198" height="798" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <text x="40" y="44" class="sans" font-size="22" font-weight="700" fill="#f8fafc">Release Progression (v0.1.0 → v0.3.3) vs Stock Mia &amp; Mining-OFF Baselines</text>
+  <text x="40" y="67" class="sans" font-size="13" fill="#94a3b8">4× NVIDIA DGX Spark (GB10 sm_121a) · DeepSeek-V4.1-Flash-1214 TP=4 · Auto-generated from benchmarks/*.json</text>
+  <rect x="40" y="88" width="550" height="330" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="62" y="116" class="sans" font-size="15" font-weight="700" fill="#f8fafc">1. 64K+ Code Decode Speed (tok/s · Higher is Better)</text>
+  <text x="62" y="134" class="sans" font-size="11.5" fill="#94a3b8">82K–84K cold prompt → 1,024 gen · Dashed line = Stock Mia (118.0 tok/s)</text>
+  <line x1="375.5" y1="146" x2="375.5" y2="386" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="4,4"/>
+  <text x="379.5" y="156" class="mono" font-size="9.5" fill="#fbbf24">Stock 118.0</text>
+  <line x1="165.0" y1="160" x2="165.0" y2="386" stroke="#1e293b" stroke-dasharray="2,4"/>
+  <text x="165.0" y="402" class="mono" font-size="10" fill="#64748b" text-anchor="middle">105</text>
+  <line x1="246.0" y1="160" x2="246.0" y2="386" stroke="#1e293b" stroke-dasharray="2,4"/>
+  <text x="246.0" y="402" class="mono" font-size="10" fill="#64748b" text-anchor="middle">110</text>
+  <line x1="326.9" y1="160" x2="326.9" y2="386" stroke="#1e293b" stroke-dasharray="2,4"/>
+  <text x="326.9" y="402" class="mono" font-size="10" fill="#64748b" text-anchor="middle">115</text>
+  <line x1="407.9" y1="160" x2="407.9" y2="386" stroke="#1e293b" stroke-dasharray="2,4"/>
+  <text x="407.9" y="402" class="mono" font-size="10" fill="#64748b" text-anchor="middle">120</text>
+  <line x1="488.8" y1="160" x2="488.8" y2="386" stroke="#1e293b" stroke-dasharray="2,4"/>
+  <text x="488.8" y="402" class="mono" font-size="10" fill="#64748b" text-anchor="middle">125</text>
+  <text x="155" y="179" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">Stock Mia</text>
+  <text x="155" y="190" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">No mining</text>
+  <rect x="165.0" y="170" width="210.5" height="17" rx="3" fill="#64748b"/>
+  <text x="381.5" y="182.5" class="mono" font-size="11" font-weight="700" fill="#cbd5e1">118.0</text>
+  <text x="155" y="210" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">Opt (OFF)</text>
+  <text x="155" y="221" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">No mining</text>
+  <rect x="165.0" y="201" width="197.5" height="17" rx="3" fill="#94a3b8"/>
+  <text x="368.5" y="213.5" class="mono" font-size="11" font-weight="700" fill="#cbd5e1">117.2</text>
+  <text x="155" y="241" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">v0.1.0</text>
+  <text x="155" y="252" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">+30 TF</text>
+  <rect x="165.0" y="232" width="260.7" height="17" rx="3" fill="#38bdf8"/>
+  <text x="431.7" y="244.5" class="mono" font-size="11" font-weight="700" fill="#7dd3fc">121.1</text>
+  <text x="155" y="272" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">v0.2.0</text>
+  <text x="155" y="283" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">+312 TF</text>
+  <rect x="165.0" y="263" width="181.3" height="17" rx="3" fill="#a855f7"/>
+  <text x="352.3" y="275.5" class="mono" font-size="11" font-weight="700" fill="#d8b4fe">116.2</text>
+  <text x="155" y="303" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">v0.3.0</text>
+  <text x="155" y="314" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">+312 TF</text>
+  <rect x="165.0" y="294" width="260.7" height="17" rx="3" fill="#10b981"/>
+  <text x="431.7" y="306.5" class="mono" font-size="11" font-weight="700" fill="#6ee7b7">121.1</text>
+  <text x="155" y="334" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">v0.3.2/3</text>
+  <text x="155" y="345" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">+307 TF ★</text>
+  <rect x="165.0" y="325" width="283.3" height="17" rx="3" fill="url(#emGrad)"/>
+  <text x="454.3" y="337.5" class="mono" font-size="11" font-weight="700" fill="#34d399">122.5</text>
+  <text x="155" y="365" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">OEA test</text>
+  <text x="155" y="376" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">Lossy</text>
+  <rect x="165.0" y="356" width="184.6" height="17" rx="3" fill="#ef4444"/>
+  <text x="355.6" y="368.5" class="mono" font-size="11" font-weight="700" fill="#fca5a5">116.4</text>
+  <rect x="610" y="88" width="550" height="330" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="632" y="116" class="sans" font-size="15" font-weight="700" fill="#f8fafc">2. Useful FP8 PoUW per 64K Prompt (TFLOPs · Higher is Better)</text>
+  <text x="632" y="134" class="sans" font-size="11.5" fill="#94a3b8">Verified Pearl V4 FP8 work fused inside live inference (0% → 100% dense attn)</text>
+  <line x1="720.0" y1="154" x2="720.0" y2="380" stroke="#1e293b" stroke-dasharray="2,4"/>
+  <text x="720.0" y="398" class="mono" font-size="10" fill="#64748b" text-anchor="middle">0 TF</text>
+  <line x1="810.6" y1="154" x2="810.6" y2="380" stroke="#1e293b" stroke-dasharray="2,4"/>
+  <text x="810.6" y="398" class="mono" font-size="10" fill="#64748b" text-anchor="middle">100 TF</text>
+  <line x1="901.2" y1="154" x2="901.2" y2="380" stroke="#1e293b" stroke-dasharray="2,4"/>
+  <text x="901.2" y="398" class="mono" font-size="10" fill="#64748b" text-anchor="middle">200 TF</text>
+  <line x1="991.9" y1="154" x2="991.9" y2="380" stroke="#1e293b" stroke-dasharray="2,4"/>
+  <text x="991.9" y="398" class="mono" font-size="10" fill="#64748b" text-anchor="middle">300 TF</text>
+  <text x="710" y="180" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">Stock Mia</text>
+  <rect x="720.0" y="168" width="4.0" height="18" rx="3" fill="#475569"/>
+  <text x="731.0" y="181" class="mono" font-size="10.5" font-weight="700" fill="#e2e8f0">0 TF</text>
+  <text x="710" y="215" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">Opt (OFF)</text>
+  <rect x="720.0" y="203" width="4.0" height="18" rx="3" fill="#475569"/>
+  <text x="731.0" y="216" class="mono" font-size="10.5" font-weight="700" fill="#e2e8f0">0 TF</text>
+  <text x="710" y="250" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">v0.1.0</text>
+  <rect x="720.0" y="238" width="27.6" height="18" rx="3" fill="#38bdf8"/>
+  <text x="754.6" y="251" class="mono" font-size="10.5" font-weight="700" fill="#e2e8f0">30.4 TF (10%)</text>
+  <text x="710" y="285" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">v0.2.0</text>
+  <rect x="720.0" y="273" width="282.8" height="18" rx="3" fill="#a855f7"/>
+  <text x="1009.8" y="286" class="mono" font-size="10.5" font-weight="700" fill="#e2e8f0">312.0 TF (10.25×)</text>
+  <text x="710" y="320" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">v0.3.0</text>
+  <rect x="720.0" y="308" width="282.6" height="18" rx="3" fill="#10b981"/>
+  <text x="1009.6" y="321" class="mono" font-size="10.5" font-weight="700" fill="#e2e8f0">311.9 TF (-0.8G RAM)</text>
+  <text x="710" y="355" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">v0.3.2/3</text>
+  <rect x="720.0" y="343" width="278.6" height="18" rx="3" fill="url(#emGrad)"/>
+  <text x="1005.6" y="356" class="mono" font-size="10.5" font-weight="700" fill="#e2e8f0">307.4 TF (-24% W!)</text>
+  <rect x="40" y="436" width="550" height="324" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="62" y="464" class="sans" font-size="15" font-weight="700" fill="#f8fafc">3. 4-Spark Cluster Power Draw (Watts · Lower is Better)</text>
+  <text x="62" y="482" class="sans" font-size="11.5" fill="#94a3b8">Uniform 2190 MHz in v0.3.2/3 cut cluster power -24% across every regime</text>
+  <rect x="62" y="494" width="11" height="9" rx="2" fill="#64748b"/>
+  <text x="78" y="502" class="sans" font-size="10.5" fill="#cbd5e1">v0.2 Mining OFF</text>
+  <rect x="182" y="494" width="11" height="9" rx="2" fill="#a855f7"/>
+  <text x="198" y="502" class="sans" font-size="10.5" fill="#d8b4fe">v0.2 Mining ON (uncapped)</text>
+  <rect x="358" y="494" width="11" height="9" rx="2" fill="url(#emGrad)"/>
+  <text x="374" y="502" class="sans" font-size="10.5" fill="#34d399" font-weight="600">v0.3.2/3 ON (2190 MHz)</text>
+  <text x="150" y="544" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">Quiet Idle</text>
+  <rect x="160.0" y="524" width="65.4" height="14" rx="3" fill="#64748b"/>
+  <text x="231.4" y="535" class="mono" font-size="10.5" font-weight="700" fill="#cbd5e1">50.3 W</text>
+  <rect x="160.0" y="543" width="49.7" height="14" rx="3" fill="url(#emGrad)"/>
+  <text x="215.7" y="554" class="mono" font-size="10.5" font-weight="700" fill="#34d399">38.2 W (-24%!)</text>
+  <text x="150" y="596" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">c=8 Mixed</text>
+  <rect x="160.0" y="576" width="208.2" height="14" rx="3" fill="#64748b"/>
+  <text x="374.2" y="587" class="mono" font-size="10.5" font-weight="700" fill="#cbd5e1">160.1 W</text>
+  <rect x="160.0" y="595" width="202.3" height="14" rx="3" fill="#a855f7"/>
+  <text x="368.3" y="606" class="mono" font-size="10.5" font-weight="700" fill="#cbd5e1">155.6 W</text>
+  <rect x="160.0" y="614" width="153.5" height="14" rx="3" fill="url(#emGrad)"/>
+  <text x="319.5" y="625" class="mono" font-size="10.5" font-weight="700" fill="#34d399">118.1 W (-24%!)</text>
+  <text x="150" y="667" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">c=8 Prefill</text>
+  <rect x="160.0" y="647" width="283.5" height="14" rx="3" fill="#64748b"/>
+  <text x="449.5" y="658" class="mono" font-size="10.5" font-weight="700" fill="#cbd5e1">218.1 W</text>
+  <rect x="160.0" y="666" width="306.5" height="14" rx="3" fill="#a855f7"/>
+  <text x="472.5" y="677" class="mono" font-size="10.5" font-weight="700" fill="#cbd5e1">235.8 W</text>
+  <rect x="160.0" y="685" width="232.9" height="14" rx="3" fill="url(#emGrad)"/>
+  <text x="398.9" y="696" class="mono" font-size="10.5" font-weight="700" fill="#34d399">179.1 W (-24%!)</text>
+  <rect x="610" y="436" width="550" height="324" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="632" y="464" class="sans" font-size="15" font-weight="700" fill="#f8fafc">4. Blackwell sm_121a Kernel Ceiling &amp; Live V3 Idle Mining</text>
+  <text x="632" y="482" class="sans" font-size="11.5" fill="#94a3b8">Top: 1× Spark FP8 GEMM (TF/s) · Bottom: 4× Cluster Live V3 Idle (T-MAC/s)</text>
+  <text x="632" y="507" class="sans" font-size="11" font-weight="700" fill="#34d399">A. Peak FP8 GEMM (4096×16384×4096, 1× Spark)</text>
+  <text x="755" y="527" class="sans" font-size="11" font-weight="700" fill="#f8fafc" text-anchor="end">v0.1.0/v0.2.0</text>
+  <text x="755" y="538" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">V4 GEMM (cp.async)</text>
+  <rect x="765.0" y="519" width="163.8" height="16" rx="3" fill="#64748b"/>
+  <text x="934.8" y="531" class="mono" font-size="10" font-weight="700" fill="#e2e8f0">163.8 TF/s (655 4×)</text>
+  <text x="755" y="559" class="sans" font-size="11" font-weight="700" fill="#f8fafc" text-anchor="end">v0.3.2</text>
+  <text x="755" y="570" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">V4 GEMM (cp.async)</text>
+  <rect x="765.0" y="551" width="187.0" height="16" rx="3" fill="#38bdf8"/>
+  <text x="958.0" y="563" class="mono" font-size="10" font-weight="700" fill="#e2e8f0">187.0 TF/s (+14.2%)</text>
+  <text x="755" y="591" class="sans" font-size="11" font-weight="700" fill="#f8fafc" text-anchor="end">v0.3.3 Track 2</text>
+  <text x="755" y="602" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">TMA 2D (3-stage) ★</text>
+  <rect x="765.0" y="583" width="208.6" height="16" rx="3" fill="url(#emGrad)"/>
+  <text x="979.6" y="595" class="mono" font-size="10" font-weight="700" fill="#e2e8f0">208.6 TF/s (+27.3% · 834 4×!)</text>
+  <text x="632" y="633" class="sans" font-size="11" font-weight="700" fill="#fbbf24">B. Live 4-Spark Mainnet V3 Idle Hashrate (T-MAC/s)</text>
+  <text x="755" y="653" class="sans" font-size="11" font-weight="700" fill="#f8fafc" text-anchor="end">v0.2.0</text>
+  <text x="755" y="664" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">1-stream 100%</text>
+  <rect x="765.0" y="645" width="181.5" height="16" rx="3" fill="#64748b"/>
+  <text x="952.5" y="657" class="mono" font-size="10" font-weight="700" fill="#e2e8f0">267.9 T-MAC/s (82.4°C)</text>
+  <text x="755" y="685" class="sans" font-size="11" font-weight="700" fill="#f8fafc" text-anchor="end">v0.3.0</text>
+  <text x="755" y="696" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">2-stream 100%</text>
+  <rect x="765.0" y="677" width="200.8" height="16" rx="3" fill="#a855f7"/>
+  <text x="971.8" y="689" class="mono" font-size="10" font-weight="700" fill="#e2e8f0">296.4 T-MAC/s (+10.6%)</text>
+  <text x="755" y="717" class="sans" font-size="11" font-weight="700" fill="#f8fafc" text-anchor="end">v0.3.2</text>
+  <text x="755" y="728" class="mono" font-size="9" fill="#94a3b8" text-anchor="end">Fused @ 74W cap</text>
+  <rect x="765.0" y="709" width="164.4" height="16" rx="3" fill="url(#amberGrad)"/>
+  <text x="935.4" y="721" class="mono" font-size="10" font-weight="700" fill="#e2e8f0">242.7 T-MAC/s (74W · +5.7% E2E)</text>
+  <text x="40" y="784" class="mono" font-size="10.5" fill="#64748b">Regenerate after every release: python3 scripts/gen_release_charts.py</text>
+  <text x="1160" y="784" class="mono" font-size="10.5" fill="#64748b" text-anchor="end">github.com/JeremiahR/pearl_dgx_mining</text>
+</svg>
