@@ -1,6 +1,7 @@
 #include "pearl_v3.h"
 #include "pearl_v4.h"
 #include "pearl_blake3.cuh"
+#include "pearl_tma.cuh"
 
 #include <algorithm>
 #include <cstdio>
@@ -597,6 +598,251 @@ __global__ __launch_bounds__(128, 2) void k_pearl_v3_mine_128x128x64_2x2(
   }
 }
 
+// ============================================================================
+// Blackwell sm_121a 3-Stage TMA 2D (CU_TENSOR_MAP_SWIZZLE_64B) INT8 V3 Mining Kernel:
+//   128x128x64, STAGES=3 (48 KB + 64 B mbarrier = 49,216 B -> 2 CTAs/SM!), 2x2 warps.
+//   - Dynamic SMEM starts at offset 0 (512B-aligned); mbarriers placed AFTER sB!
+//   - Preserves exact thread-owned 8x16 jackpot & lottery bits (bit-exact with cp.async!).
+// ============================================================================
+template <int STAGES = 3, int GROUP_N = 16>
+__global__ __launch_bounds__(128, 2) void k_v3_mine_128x128x64_tma(
+    const __grid_constant__ CUtensorMap tmap_a,
+    const __grid_constant__ CUtensorMap tmap_b,
+    const uint32_t* __restrict__ d_a_noise_seed,
+    const uint32_t* __restrict__ d_bound_le,
+    V3HitRecord* __restrict__ d_hit, int m, int n, int k) {
+  const int grid_m = m >> 7;
+  const int grid_n = n >> 7;
+  const int linear_cta = blockIdx.x;
+
+  const int ctas_per_strip = grid_m * GROUP_N;
+  const int strip_idx = linear_cta / ctas_per_strip;
+  const int strip_n0 = strip_idx * GROUP_N;
+  const int strip_w = min(GROUP_N, grid_n - strip_n0);
+  const int rem = linear_cta - strip_idx * ctas_per_strip;
+  const int tm_raw = rem / strip_w;
+  const int tm = (strip_idx & 1) ? (grid_m - 1 - tm_raw) : tm_raw;
+  const int tn = strip_n0 + (rem - tm_raw * strip_w);
+
+  const int bm = tm << 7;
+  const int bn = tn << 7;
+  const int tid = threadIdx.x;     // 0..127 (4 warps)
+  const int wid = tid >> 5;        // 0..3
+  const int lane = tid & 31;
+  const int wm = (wid >> 1) * 64;  // 0, 64
+  const int wn = (wid & 1) * 64;   // 0, 64
+
+  // Dynamic SMEM starts at exact SMEM offset 0 (512B/1024B-aligned for SWIZZLE_64B).
+  // Place mbarrier array AFTER sB so no static __shared__ var ever shifts smem base!
+  extern __shared__ __align__(128) uint8_t smem[];
+  uint8_t* sA = smem;                                               // STAGES * 8192 B
+  uint8_t* sB = smem + STAGES * 8192;                               // STAGES * 8192 B
+  uint64_t* bars = reinterpret_cast<uint64_t*>(smem + STAGES * 16384);  // STAGES * 8 B
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < STAGES; ++s) {
+      tma::mbarrier_init(&bars[s], 1u);
+    }
+    tma::fence_mbarrier_init_release();
+  }
+  __syncthreads();
+
+  // 4 M-tiles (64 rows) x 8 N-tiles (64 cols) x 4 elems = 128 int32 accumulators/thread
+  int32_t acc[4][8][4];
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < 8; ++ni)
+      acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0;
+
+  uint32_t jp[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) jp[i] = 0u;
+
+  const int n_k64 = k >> 6;
+
+  auto issue_tma = [&](int kt, int st) {
+    if (tid == 0) {
+      tma::mbarrier_arrive_expect_tx(&bars[st], 16384u);  // 8192 B (A) + 8192 B (B)
+      tma::load_2d(sA + st * 8192, &tmap_a, kt << 6, bm, &bars[st]);
+      tma::load_2d(sB + st * 8192, &tmap_b, kt << 6, bn, &bars[st]);
+    }
+  };
+
+#pragma unroll
+  for (int st = 0; st < STAGES - 1; ++st) {
+    if (st < n_k64) issue_tma(st, st);
+  }
+
+  const int la_r = lane & 15;
+  const int la_k = (lane >> 4) & 1;
+  const int lb_r = lane & 7;
+  const int lb_sub = lane >> 3;
+  const int lb_n = (lb_sub >> 1) * 8;
+  const int lb_k = lb_sub & 1;
+
+  int sa0[4], sa1[4], sb0[4], sb1[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    sa0[i] = tma::sw64_tma(wm + i * 16 + la_r, la_k);
+    sa1[i] = tma::sw64_tma(wm + i * 16 + la_r, 2 + la_k);
+    int rb = wn + i * 16 + lb_n + lb_r;
+    sb0[i] = tma::sw64_tma(rb, lb_k);
+    sb1[i] = tma::sw64_tma(rb, 2 + lb_k);
+  }
+
+  uint32_t parity_mask = 0u;
+
+  auto run_k64 = [&](int kt) {
+    const int st = kt % STAGES;
+    tma::mbarrier_wait_parity(&bars[st], (parity_mask >> st) & 1u);
+    parity_mask ^= (1u << st);
+
+    const uint8_t* sa = sA + st * 8192;
+    const uint8_t* sb = sB + st * 8192;
+
+    uint32_t a0[4][4], b0[4][4], a1[4][4], b1[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) ldmatrix_x4(a0[i][0], a0[i][1], a0[i][2], a0[i][3], sa + sa0[i]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) ldmatrix_x4(b0[i][0], b0[i][1], b0[i][2], b0[i][3], sb + sb0[i]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) ldmatrix_x4(a1[i][0], a1[i][1], a1[i][2], a1[i][3], sa + sa1[i]);
+#pragma unroll
+    for (int np = 0; np < 4; ++np) {
+      ldmatrix_x4(b1[np][0], b1[np][1], b1[np][2], b1[np][3], sb + sb1[np]);
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        mma_m16n8k32_s8(acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                        acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3],
+                        a0[mi][0], a0[mi][1], a0[mi][2], a0[mi][3], b0[np][0], b0[np][1]);
+        mma_m16n8k32_s8(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                        acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
+                        a0[mi][0], a0[mi][1], a0[mi][2], a0[mi][3], b0[np][2], b0[np][3]);
+      }
+    }
+
+    __syncthreads();
+    const int next_kt = kt + STAGES - 1;
+    if (next_kt < n_k64) issue_tma(next_kt, next_kt % STAGES);
+
+#pragma unroll
+    for (int np = 0; np < 4; ++np) {
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        mma_m16n8k32_s8(acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                        acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3],
+                        a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3], b1[np][0], b1[np][1]);
+        mma_m16n8k32_s8(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                        acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
+                        a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3], b1[np][2], b1[np][3]);
+      }
+    }
+  };
+
+  auto reduce_acc_xor = [&]() -> uint32_t {
+    uint32_t x = 0u;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni) {
+        uint32_t p = xor3_lop3(uint32_t(acc[mi][ni][0]), uint32_t(acc[mi][ni][1]), uint32_t(acc[mi][ni][2]));
+        x = xor3_lop3(x, p, uint32_t(acc[mi][ni][3]));
+      }
+    }
+    return x;
+  };
+
+  const int n_chunks = n_k64 >> 1;
+  if ((n_chunks & 15) == 0) {
+    for (int base = 0; base < n_chunks; base += 16) {
+#pragma unroll 1
+      for (int half = 0; half < 4; ++half) {
+        int c0 = base + half * 4;
+        run_k64(c0 * 2 + 0); run_k64(c0 * 2 + 1);
+        uint32_t x0 = reduce_acc_xor();
+        run_k64(c0 * 2 + 2); run_k64(c0 * 2 + 3);
+        uint32_t x1 = reduce_acc_xor();
+        run_k64(c0 * 2 + 4); run_k64(c0 * 2 + 5);
+        uint32_t x2 = reduce_acc_xor();
+        run_k64(c0 * 2 + 6); run_k64(c0 * 2 + 7);
+        uint32_t x3 = reduce_acc_xor();
+        if (half == 0) {
+          jp[0] = rotl13_xor(jp[0], x0); jp[1] = rotl13_xor(jp[1], x1);
+          jp[2] = rotl13_xor(jp[2], x2); jp[3] = rotl13_xor(jp[3], x3);
+        } else if (half == 1) {
+          jp[4] = rotl13_xor(jp[4], x0); jp[5] = rotl13_xor(jp[5], x1);
+          jp[6] = rotl13_xor(jp[6], x2); jp[7] = rotl13_xor(jp[7], x3);
+        } else if (half == 2) {
+          jp[8]  = rotl13_xor(jp[8],  x0); jp[9]  = rotl13_xor(jp[9],  x1);
+          jp[10] = rotl13_xor(jp[10], x2); jp[11] = rotl13_xor(jp[11], x3);
+        } else {
+          jp[12] = rotl13_xor(jp[12], x0); jp[13] = rotl13_xor(jp[13], x1);
+          jp[14] = rotl13_xor(jp[14], x2); jp[15] = rotl13_xor(jp[15], x3);
+        }
+      }
+    }
+  } else {
+    for (int chunk = 0; chunk < n_chunks; ++chunk) {
+      run_k64(chunk * 2);
+      run_k64(chunk * 2 + 1);
+      uint32_t x = reduce_acc_xor();
+      int slot = chunk & 15;
+      switch (slot) {
+        case 0:  jp[0]  = rotl13_xor(jp[0],  x); break;
+        case 1:  jp[1]  = rotl13_xor(jp[1],  x); break;
+        case 2:  jp[2]  = rotl13_xor(jp[2],  x); break;
+        case 3:  jp[3]  = rotl13_xor(jp[3],  x); break;
+        case 4:  jp[4]  = rotl13_xor(jp[4],  x); break;
+        case 5:  jp[5]  = rotl13_xor(jp[5],  x); break;
+        case 6:  jp[6]  = rotl13_xor(jp[6],  x); break;
+        case 7:  jp[7]  = rotl13_xor(jp[7],  x); break;
+        case 8:  jp[8]  = rotl13_xor(jp[8],  x); break;
+        case 9:  jp[9]  = rotl13_xor(jp[9],  x); break;
+        case 10: jp[10] = rotl13_xor(jp[10], x); break;
+        case 11: jp[11] = rotl13_xor(jp[11], x); break;
+        case 12: jp[12] = rotl13_xor(jp[12], x); break;
+        case 13: jp[13] = rotl13_xor(jp[13], x); break;
+        case 14: jp[14] = rotl13_xor(jp[14], x); break;
+        case 15: jp[15] = rotl13_xor(jp[15], x); break;
+      }
+    }
+  }
+
+  uint32_t key[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) key[i] = d_a_noise_seed[i];
+
+  uint32_t h[8];
+  blake3_compress(key, jp, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, h);
+
+  bool hit = true;
+#pragma unroll
+  for (int i = 7; i >= 0; --i) {
+    uint32_t bw = d_bound_le[i];
+    if (h[i] < bw) {
+      hit = true;
+      break;
+    }
+    if (h[i] > bw) {
+      hit = false;
+      break;
+    }
+  }
+
+  if (hit) {
+    if (atomicCAS(&d_hit->found, 0u, 1u) == 0u) {
+      const int g = lane >> 2;
+      const int t = lane & 3;
+      d_hit->row_base = uint32_t(bm + wm + g);
+      d_hit->col_base = uint32_t(bn + wn + 2 * t);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) d_hit->hash[i] = h[i];
+    }
+  }
+}
+
 }  // namespace
 
 void launch_v3_fill_i8(int8_t* dst, int rows, int k, uint64_t seed, cudaStream_t stream) {
@@ -645,6 +891,24 @@ void launch_v3_mine_sm121(const int8_t* a_noised, const int8_t* b_noised,
                           const uint32_t* d_a_noise_seed, const uint32_t* d_bound_le,
                           V3HitRecord* d_hit, int m, int n, int k, cudaStream_t stream) {
   constexpr int STAGES = 3;
+  int total_ctas = (m / 128) * (n / 128);
+  if (tma::enabled() && m >= 128 && (m & 127) == 0 && n >= 128 && (n & 127) == 0 &&
+      k >= 128 && (k & 127) == 0) {
+    CUtensorMap tmap_a, tmap_b;
+    if (tma::get_tmap_2d_u8_sw64(a_noised, m, k, 64u, 128u, tmap_a) &&
+        tma::get_tmap_2d_u8_sw64(b_noised, n, k, 64u, 128u, tmap_b)) {
+      constexpr size_t smem_tma = STAGES * 16384 + 64;  // 49,216 B (2 CTAs/SM!)
+      static bool attr_tma_set = false;
+      if (!attr_tma_set) {
+        cudaFuncSetAttribute(k_v3_mine_128x128x64_tma<STAGES, 16>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_tma));
+        attr_tma_set = true;
+      }
+      k_v3_mine_128x128x64_tma<STAGES, 16><<<total_ctas, 128, smem_tma, stream>>>(
+          tmap_a, tmap_b, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
+      return;
+    }
+  }
   constexpr size_t smem_bytes = STAGES * 16384;
   static bool attr_set = false;
   if (!attr_set) {
@@ -652,7 +916,6 @@ void launch_v3_mine_sm121(const int8_t* a_noised, const int8_t* b_noised,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes));
     attr_set = true;
   }
-  int total_ctas = (m / 128) * (n / 128);
   k_pearl_v3_mine_128x128x64_2x2<STAGES, 16><<<total_ctas, 128, smem_bytes, stream>>>(
       a_noised, b_noised, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
 }

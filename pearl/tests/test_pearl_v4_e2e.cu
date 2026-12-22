@@ -757,7 +757,7 @@ static void bench_idle_throughput() {
       {2048, 8192, 4096},
       {4096, 8192, 4096},
   };
-  const char* vnames[4] = {"128x128x64(8x1)", "128x256x64(8x2)", "128x128x128(s2)", "128x128x64(4x2)"};
+  const char* vnames[5] = {"128x128x64(8x1)", "128x256x64(8x2)", "128x128x128(s2)", "128x128x64(4x2)", "128x128x64(2x2)"};
   for (const auto& s : shapes) {
     int M = s.M, N = s.N, K = s.K;
     int8_t *d_ac, *d_bc;
@@ -808,7 +808,7 @@ static void bench_idle_throughput() {
 
     int best_v = 0;
     double best_gemm = 0;
-    for (int v = 0; v < 4; ++v) {
+    for (int v = 0; v < 5; ++v) {
       // warmup
       pearl::launch_mine_gemm_sm121_variant(v, d_ap, d_bp, M, N, K, d_ak, d_hb, d_bnd, 0, 0xFFFFFFFFu, d_hit, nullptr, nullptr, 0);
       CUDA_CHECK(cudaDeviceSynchronize());
