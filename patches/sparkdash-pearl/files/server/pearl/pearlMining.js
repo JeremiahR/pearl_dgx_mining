@@ -174,8 +174,14 @@ function writeIdlePct(pct) {
 function loadPersisted5m() {
   const raw = readJsonSafe(HISTORY_PATH);
   if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((b) => b && Number.isFinite(b.ts) && Number.isFinite(b.tmacS))
+  const byTs = new Map();
+  for (const b of raw) {
+    if (b && Number.isFinite(b.ts) && Number.isFinite(b.tmacS)) {
+      byTs.set(b.ts, b);
+    }
+  }
+  return Array.from(byTs.values())
+    .sort((a, b) => a.ts - b.ts)
     .slice(-HISTORY_5M_MAX);
 }
 
@@ -190,7 +196,10 @@ export function createPearlMiningService({ monitors, getSettings }) {
   const history5m = loadPersisted5m(); // persistent 5m buckets (up to 30d)
   let prevLiveTs = 0;
   let prevLiveInferTflops = null;
+  let prevLiveInferCalls = null;
+  let prevLiveIdleIters = null;
   let lastInferActivityTs = 0;
+  let lastIdleActivityTs = 0;
 
   // Current in-progress 5-minute accumulator
   let bucket = {
@@ -571,7 +580,7 @@ export function createPearlMiningService({ monitors, getSettings }) {
       inferProofsDelta,
       sparkCount
     );
-    if (replaceLast && history5m.length > 0 && history5m[history5m.length - 1].ts === rec.ts) {
+    if (history5m.length > 0 && history5m[history5m.length - 1].ts === rec.ts) {
       history5m[history5m.length - 1] = rec;
     } else {
       history5m.push(rec);
@@ -599,14 +608,27 @@ export function createPearlMiningService({ monitors, getSettings }) {
 
   function recordSample(st) {
     let liveInferTflopsS = 0;
+    const rawIdleIters = Number(st.hashrate?.idleIters ?? 0);
     if (prevLiveTs > 0 && prevLiveInferTflops !== null && st.ts > prevLiveTs) {
       const dtS = (st.ts - prevLiveTs) / 1000.0;
       const dTf = safeDelta(prevLiveInferTflops, st.inference.tflopsDone);
+      const dCalls = prevLiveInferCalls !== null ? safeDelta(prevLiveInferCalls, st.inference.calls) : 0;
+      const dIdle = prevLiveIdleIters !== null ? safeDelta(prevLiveIdleIters, rawIdleIters) : 0;
       liveInferTflopsS = Math.round((dTf / dtS) * 10000) / 10000;
-      if (dTf > 0) lastInferActivityTs = st.ts;
+      if (dTf > 0 || dCalls > 0) lastInferActivityTs = st.ts;
+      if (dIdle > 0) lastIdleActivityTs = st.ts;
+    } else if (rawIdleIters > 0 && st.hashrate.clusterTmacS > 0.5) {
+      lastIdleActivityTs = st.ts;
     }
     prevLiveTs = st.ts;
     prevLiveInferTflops = st.inference.tflopsDone;
+    prevLiveInferCalls = st.inference.calls;
+    prevLiveIdleIters = rawIdleIters;
+
+    const sparkCount = st.config.sparkCount || 4;
+    const idleFloorW = sparkCount * IDLE_BASE_W_PER_SPARK;
+    // When inference preempts idle mining, attribute only idle floor W (not LLM prefill W) to idle bucket
+    const bucketPowerW = st.inferringNow ? Math.min(st.power.clusterGpuW, idleFloorW) : st.power.clusterGpuW;
 
     history.push({
       ts: st.ts,
@@ -620,7 +642,7 @@ export function createPearlMiningService({ monitors, getSettings }) {
 
     const slotTs = Math.floor(st.ts / BUCKET_MS) * BUCKET_MS;
     if (slotTs > bucket.startTs && bucket.count > 0) {
-      flushCurrentBucket(st.config.sparkCount, slotTs, false);
+      flushCurrentBucket(sparkCount, slotTs, false);
     } else if (slotTs > bucket.startTs) {
       bucket.startTs = slotTs;
     }
@@ -631,7 +653,7 @@ export function createPearlMiningService({ monitors, getSettings }) {
     if (bucket.startInferProofs === null) bucket.startInferProofs = st.inference.proofsAccepted;
     bucket.count += 1;
     bucket.sumTmac += st.hashrate.clusterTmacS;
-    bucket.sumPowerW += st.power.clusterGpuW;
+    bucket.sumPowerW += bucketPowerW;
     bucket.sumPct += st.config.idlePowerPct;
     bucket.endShares = st.shares.accepted;
     bucket.endInferCalls = st.inference.calls;
@@ -676,8 +698,28 @@ export function createPearlMiningService({ monitors, getSettings }) {
     const profDef = IDLE_PROFILES[activeProfile] || IDLE_PROFILES.med;
 
     const sparkCount = fleet.count || 4;
-    const rank0Tmac = rank0Fresh ? Number(rank0.tmac_s || 0) : 0;
-    const rank0Tflops = rank0Fresh ? Number(rank0.tflops_s || 0) : 0;
+    const nowMs = Date.now();
+    const rawIdleIters = Number(rank0?.idle_iters || 0);
+    const rawInferCalls = Number(rank0?.infer_calls || 0) * sparkCount;
+    const rawInferTflops = Math.round(Number(rank0?.infer_tflops || 0) * sparkCount * 1000) / 1000;
+    // Detect real inference vs idle activity via monotonic counters (guards against stale rank0.tmac_s during long prefill)
+    const inferAdvancedNow =
+      (prevLiveInferCalls !== null && rawInferCalls > prevLiveInferCalls) ||
+      (prevLiveInferTflops !== null && rawInferTflops > prevLiveInferTflops);
+    const idleAdvancedNow = prevLiveIdleIters !== null && rawIdleIters > prevLiveIdleIters;
+    const inferRecentlyActive =
+      inferAdvancedNow || (lastInferActivityTs > 0 && nowMs - lastInferActivityTs < 15_000);
+    const idleRecentlyActive =
+      idleAdvancedNow || (lastIdleActivityTs > 0 && nowMs - lastIdleActivityTs < 15_000);
+    const wdInferActive = Boolean(wdFresh && wd?.infer_active);
+    const idleStaleDuringInfer = Boolean(
+      rank0Fresh &&
+        (wdInferActive ||
+          (inferAdvancedNow && prevLiveIdleIters !== null && !idleAdvancedNow) ||
+          (inferRecentlyActive && prevLiveIdleIters !== null && !idleRecentlyActive))
+    );
+    const rank0Tmac = rank0Fresh && !idleStaleDuringInfer ? Number(rank0.tmac_s || 0) : 0;
+    const rank0Tflops = rank0Fresh && !idleStaleDuringInfer ? Number(rank0.tflops_s || 0) : 0;
     const clusterTmacS = Math.round(rank0Tmac * sparkCount * 100) / 100;
     const clusterTflopsS = Math.round(rank0Tflops * sparkCount * 100) / 100;
     const maxPowerW = Number(rank0?.max_power_w || 100);
@@ -745,21 +787,34 @@ export function createPearlMiningService({ monitors, getSettings }) {
     const totalEarnedUsd =
       totalEarnedPrl != null && market.prlPriceUsd != null ? totalEarnedPrl * market.prlPriceUsd : null;
 
-    // Smooth headline projections when DeepSeek-V4.1-Flash inference temporarily preempts idle mining
-    const nowMs = Date.now();
+    // Calm, non-jittering headline projections:
+    // Always anchor Projected Daily / 30-Day Net to the 60m rolling average when running
+    // (instead of jumping wildly every 4s on live GPU watt spikes or post-inference resume dips).
     const inferringNow = Boolean(
       rank0Fresh &&
-      idlePowerPct > 0 &&
-      clusterTmacS < 1.0 &&
-      (nowMs - lastInferActivityTs < 20_000 || inferCallsTotal > 0)
+        (idleStaleDuringInfer ||
+          (idlePowerPct > 0 && clusterTmacS < 1.0 && (inferRecentlyActive || wdInferActive)))
     );
+    const explicitlyOff = activeProfile === "off" || (activeMode === "manual" && idlePowerPct <= 0);
     const win60m = windows[1];
-    const headlineBasis =
-      inferringNow && win60m && win60m.samples > 0 && win60m.idle.avgTmacS > 1.0 ? "60m-avg" : "live";
-    const headlineEarnings =
-      headlineBasis === "60m-avg"
-        ? computeEarnings(win60m.idle.avgTmacS, win60m.idle.avgPowerW, sparkCount)
-        : earnings;
+    const win24h = windows[2];
+    let headlineBasis = "live";
+    let headlineEarnings = earnings;
+    let avg60mTmacS = clusterTmacS;
+    if (explicitlyOff) {
+      headlineBasis = "off";
+      headlineEarnings = computeEarnings(0, sparkCount * IDLE_BASE_W_PER_SPARK, sparkCount);
+      avg60mTmacS = 0;
+    } else if (win60m && win60m.samples >= 1 && win60m.idle.avgTmacS > 0.5) {
+      headlineBasis = "60m-avg";
+      avg60mTmacS = win60m.idle.avgTmacS;
+      headlineEarnings = computeEarnings(win60m.idle.avgTmacS, win60m.idle.avgPowerW, sparkCount);
+    } else if (account.hashrate1hTmac != null && account.hashrate1hTmac > 0.5) {
+      headlineBasis = "60m-avg";
+      avg60mTmacS = Math.round(account.hashrate1hTmac * 100) / 100;
+      const refW = win24h && win24h.samples > 0 ? win24h.idle.avgPowerW : totalGpuPowerW;
+      headlineEarnings = computeEarnings(avg60mTmacS, refW, sparkCount);
+    }
 
     const onlineSparks = fleet.nodes.filter((n) => n.online).length;
     const totalSparks = fleet.nodes.length || sparkCount;
@@ -866,6 +921,7 @@ export function createPearlMiningService({ monitors, getSettings }) {
         maxPct: Number(profJustClicked ? profDef.maxPct : (wd?.max_pct ?? profDef.maxPct ?? 100)),
         warnTempC: activeMode === "manual" ? 0 : Number(profJustClicked ? profDef.targetTempC : (wd?.warn_temp_c ?? profDef.targetTempC ?? 0)),
         critTempC: Number(profJustClicked ? profDef.critTempC : (wd?.crit_temp_c ?? profDef.critTempC)),
+        inferActive: wdInferActive,
         thermalState: profJustClicked
           ? (activeProfile === "off" ? "idle_off" : "tracking")
           : manualJustDragged
@@ -883,6 +939,8 @@ export function createPearlMiningService({ monitors, getSettings }) {
         rank0TflopsS: Math.round(rank0Tflops * 100) / 100,
         clusterTmacS,
         clusterTflopsS,
+        avg60mTmacS,
+        idleIters: rawIdleIters,
         totalTflopsDone: Number(rank0?.total_tflops || 0) * sparkCount,
         idleTflopsDone: Number(rank0?.idle_tflops || 0) * sparkCount,
         inferTflopsDone: inferTflopsTotal,

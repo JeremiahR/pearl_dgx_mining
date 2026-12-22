@@ -166,6 +166,110 @@ __global__ void k_fill_idle_a(int8_t* __restrict__ codes, float* __restrict__ su
   }
 }
 
+// Fused V4 idle A fill (centered triangular int8 in [-127, 127]) + exact per-row (sumsq, amax)
+// + 1024-byte keyed BLAKE3 Merkle leaves (zero DRAM read-back, 100%-coalesced 128B GMEM stores!).
+// Requires (k % 1024 == 0) and leaves_per_row = k / 1024 in {1, 2, 4, 8, 16, 32}.
+template <int LEAVES_PER_ROW>
+__global__ void k_fill_idle_a_merkle_leaves(uint4* __restrict__ dst_u4, float* __restrict__ sumsq_out,
+                                            float* __restrict__ amax_out, int m, uint64_t seed,
+                                            const uint32_t* __restrict__ d_key8,
+                                            uint32_t* __restrict__ out_cvs) {
+  __shared__ uint4 sBuf[128 * 8];  // 16 KB (128 leaves x 128 B/chunk)
+  __shared__ uint32_t sKey[8];
+  const int tid = threadIdx.x;
+  if (tid < 8) sKey[tid] = d_key8[tid];
+  __syncthreads();
+
+  const size_t num_leaves = (size_t)m * (size_t)LEAVES_PER_ROW;
+  const size_t base_leaf = (size_t)blockIdx.x * 128ull;
+  const size_t leaf = base_leaf + (size_t)tid;
+  const bool active = (leaf < num_leaves);
+  const bool single_leaf = (num_leaves == 1ull);
+
+  uint32_t cv[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) cv[i] = sKey[i];
+
+  uint64_t ssq = 0;
+  int mx = 0;
+
+  auto gen_u32 = [&](uint64_t base) -> uint32_t {
+    uint32_t packed = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      uint32_t r = hash_u64_to_u32(base + uint64_t(j) * 0x9e3779b97f4a7c15ull);
+      int val = int(r & 127u) + int((r >> 16) & 127u) - 127;
+      packed |= (uint32_t(uint8_t(int8_t(val))) << (8 * j));
+      ssq += uint64_t(val * val);
+      int av = val < 0 ? -val : val;
+      if (av > mx) mx = av;
+    }
+    return packed;
+  };
+
+  const int row = int(leaf / (size_t)LEAVES_PER_ROW);
+  const int leaf_in_row = int(leaf % (size_t)LEAVES_PER_ROW);
+  const int grp = tid >> 3;
+  const int lane8 = tid & 7;
+
+#pragma unroll 1
+  for (int ch = 0; ch < 8; ++ch) {
+    if (active) {
+      const int u32_base = leaf_in_row * 256 + ch * 32;
+      uint4 v[8];
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        int i0 = u32_base + q * 4;
+        uint64_t rseed = seed ^ ((uint64_t)row * 0x9e3779b97f4a7c15ull);
+        v[q].x = gen_u32(rseed ^ ((uint64_t)(i0 + 0) * 0x517cc1b727220a95ull));
+        v[q].y = gen_u32(rseed ^ ((uint64_t)(i0 + 1) * 0x517cc1b727220a95ull));
+        v[q].z = gen_u32(rseed ^ ((uint64_t)(i0 + 2) * 0x517cc1b727220a95ull));
+        v[q].w = gen_u32(rseed ^ ((uint64_t)(i0 + 3) * 0x517cc1b727220a95ull));
+        sBuf[tid * 8 + q] = v[q];
+      }
+      uint32_t m0[16] = {
+          v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w,
+          v[2].x, v[2].y, v[2].z, v[2].w, v[3].x, v[3].y, v[3].z, v[3].w};
+      uint32_t f0 = B3F_KEYED_HASH | ((ch == 0) ? B3F_CHUNK_START : 0u);
+      blake3_compress(cv, m0, (uint64_t)leaf, 64u, f0, cv);
+
+      uint32_t m1[16] = {
+          v[4].x, v[4].y, v[4].z, v[4].w, v[5].x, v[5].y, v[5].z, v[5].w,
+          v[6].x, v[6].y, v[6].z, v[6].w, v[7].x, v[7].y, v[7].z, v[7].w};
+      uint32_t f1 = B3F_KEYED_HASH | ((ch == 7) ? (B3F_CHUNK_END | (single_leaf ? B3F_ROOT : 0u)) : 0u);
+      blake3_compress(cv, m1, (uint64_t)leaf, 64u, f1, cv);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      int local_leaf = w * 16 + grp;
+      size_t g_leaf = base_leaf + (size_t)local_leaf;
+      if (g_leaf < num_leaves) {
+        dst_u4[g_leaf * 64ull + (size_t)ch * 8ull + (size_t)lane8] = sBuf[local_leaf * 8 + lane8];
+      }
+    }
+    __syncthreads();
+  }
+
+  if (active) {
+    uint32_t* dst = out_cvs + leaf * 8ull;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) dst[i] = cv[i];
+  }
+
+  // Exact intra-warp reduction across LEAVES_PER_ROW consecutive lanes for row (sumsq, amax)
+#pragma unroll
+  for (int off = LEAVES_PER_ROW >> 1; off > 0; off >>= 1) {
+    ssq += __shfl_down_sync(0xFFFFFFFFu, ssq, off);
+    mx = max(mx, __shfl_down_sync(0xFFFFFFFFu, mx, off));
+  }
+  if (active && leaf_in_row == 0) {
+    sumsq_out[row] = float(ssq);
+    amax_out[row] = float(mx);
+  }
+}
+
 __global__ void k_fill_unit_scales(uint16_t* __restrict__ scales, size_t count) {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t stride = (size_t)gridDim.x * blockDim.x;
@@ -1553,6 +1657,42 @@ void launch_fill_idle_a(int8_t* d_a_codes, float* d_sumsq, float* d_amax,
   k_fill_idle_a<<<m, 256, 0, st>>>(d_a_codes, d_sumsq, d_amax, m, k, seed);
 }
 
+void launch_fill_idle_a_merkle(int8_t* d_a_codes, float* d_sumsq, float* d_amax,
+                               int m, int k, uint64_t seed,
+                               const uint32_t* d_key8, uint32_t* d_scratch_u32,
+                               uint32_t* d_root8, cudaStream_t st) {
+  if (m > 0 && (k % 1024) == 0) {
+    int lpr = k / 1024;
+    size_t num_leaves = (size_t)m * (size_t)lpr;
+    int blocks = (int)((num_leaves + 127ull) / 128ull);
+    uint32_t* out_cvs = (num_leaves == 1ull) ? d_root8 : d_scratch_u32;
+    bool fused = true;
+    if (lpr == 4) {
+      k_fill_idle_a_merkle_leaves<4><<<blocks, 128, 0, st>>>(
+          reinterpret_cast<uint4*>(d_a_codes), d_sumsq, d_amax, m, seed, d_key8, out_cvs);
+    } else if (lpr == 2) {
+      k_fill_idle_a_merkle_leaves<2><<<blocks, 128, 0, st>>>(
+          reinterpret_cast<uint4*>(d_a_codes), d_sumsq, d_amax, m, seed, d_key8, out_cvs);
+    } else if (lpr == 8) {
+      k_fill_idle_a_merkle_leaves<8><<<blocks, 128, 0, st>>>(
+          reinterpret_cast<uint4*>(d_a_codes), d_sumsq, d_amax, m, seed, d_key8, out_cvs);
+    } else if (lpr == 1) {
+      k_fill_idle_a_merkle_leaves<1><<<blocks, 128, 0, st>>>(
+          reinterpret_cast<uint4*>(d_a_codes), d_sumsq, d_amax, m, seed, d_key8, out_cvs);
+    } else {
+      fused = false;
+    }
+    if (fused) {
+      if (num_leaves > 1ull) {
+        launch_merkle_reduce_leaves(d_scratch_u32, num_leaves, d_key8, d_root8, st);
+      }
+      return;
+    }
+  }
+  launch_fill_idle_a(d_a_codes, d_sumsq, d_amax, m, k, seed, st);
+  launch_merkle_root_1024(d_a_codes, (size_t)m * (size_t)k, d_key8, d_scratch_u32, d_root8, st);
+}
+
 void launch_fill_unit_scales(uint16_t* d_scales, size_t count, cudaStream_t st) {
   int blocks = (int)std::min<size_t>((count + 255ull) / 256ull, 4096ull);
   k_fill_unit_scales<<<blocks, 256, 0, st>>>(d_scales, count);
@@ -1582,22 +1722,12 @@ void launch_exact_stats(const int8_t* d_codes, const uint16_t* d_scales,
   k_exact_stats<<<rows, 256, 0, st>>>(d_codes, d_scales, d_sumsq, d_amax, rows, k);
 }
 
-void launch_merkle_root_1024(const void* d_data, size_t num_bytes, const uint32_t* d_key8,
-                             uint32_t* d_scratch_u32, uint32_t* d_root8, cudaStream_t st) {
-  size_t num_leaves = (num_bytes + 1023ull) / 1024ull;
-  if (num_leaves == 0) num_leaves = 1;
-  uint32_t* buf0 = d_scratch_u32;
-  uint32_t* buf1 = d_scratch_u32 + num_leaves * 8ull;
-
-  int blocks = (int)((num_leaves + 127ull) / 128ull);
-  k_merkle_leaves_1024<<<blocks, 128, 0, st>>>(
-      reinterpret_cast<const uint8_t*>(d_data), num_bytes, d_key8,
-      (num_leaves == 1) ? d_root8 : buf0, num_leaves);
-  if (num_leaves == 1) return;
-
+void launch_merkle_reduce_leaves(uint32_t* d_scratch_u32, size_t num_leaves, const uint32_t* d_key8,
+                                 uint32_t* d_root8, cudaStream_t st) {
+  if (num_leaves <= 1ull) return;
   size_t cur = num_leaves;
-  uint32_t* src = buf0;
-  uint32_t* dst = buf1;
+  uint32_t* src = d_scratch_u32;
+  uint32_t* dst = d_scratch_u32 + num_leaves * 8ull;
   while (cur > 256ull) {
     size_t next = (cur + 1ull) >> 1;
     int b = (int)((next + 127ull) / 128ull);
@@ -1608,6 +1738,20 @@ void launch_merkle_root_1024(const void* d_data, size_t num_bytes, const uint32_
     dst = tmp;
   }
   k_merkle_finish<<<1, 256, 0, st>>>(src, d_root8, d_key8, (int)cur);
+}
+
+void launch_merkle_root_1024(const void* d_data, size_t num_bytes, const uint32_t* d_key8,
+                             uint32_t* d_scratch_u32, uint32_t* d_root8, cudaStream_t st) {
+  size_t num_leaves = (num_bytes + 1023ull) / 1024ull;
+  if (num_leaves == 0) num_leaves = 1;
+  uint32_t* buf0 = d_scratch_u32;
+
+  int blocks = (int)((num_leaves + 127ull) / 128ull);
+  k_merkle_leaves_1024<<<blocks, 128, 0, st>>>(
+      reinterpret_cast<const uint8_t*>(d_data), num_bytes, d_key8,
+      (num_leaves == 1) ? d_root8 : buf0, num_leaves);
+  if (num_leaves == 1) return;
+  launch_merkle_reduce_leaves(d_scratch_u32, num_leaves, d_key8, d_root8, st);
 }
 
 void launch_merkle_roots_pair_1024(const void* d_data_a, size_t bytes_a,

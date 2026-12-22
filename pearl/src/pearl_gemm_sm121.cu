@@ -828,21 +828,22 @@ __global__ void __launch_bounds__(256, 2) k_pearl_mine_128x128x64_4x2(
   __syncthreads();
 
   // Warp 0 hashes all 32 lottery tiles (1 lane per lottery tile = 100% full warp efficiency!)
-  if (wid == 0) {
-    uint32_t jp_key[8], bound[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      jp_key[i] = d_a_keys->jackpot_key[i];
-      bound[i] = d_bound8[i];
-    }
-    uint32_t msg[16];
-#pragma unroll
-    for (int w = 0; w < 16; ++w) msg[w] = sMsg[lane * 16 + w];
-    int lt_row_base = row_cta + lane * 4;
-    bool in_bounds = (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
+  // Distribute all 32 lottery tiles across all 4 warps (8 tiles/warp in parallel across all SM warp schedulers!)
+  {
+    const int lt_id = wid * 8 + lane;
     bool local_hit = false;
     uint32_t digest[8] = {};
+    int lt_row_base = row_cta + lt_id * 4;
+    bool in_bounds = (lane < 8) && (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
     if (in_bounds) {
+      uint32_t jp_key[8], bound[8], msg[16];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        jp_key[i] = d_a_keys->jackpot_key[i];
+        bound[i] = d_bound8[i];
+      }
+#pragma unroll
+      for (int w = 0; w < 16; ++w) msg[w] = sMsg[lt_id * 16 + w];
       blake3_compress(jp_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, digest);
       local_hit = digest_le_bound(digest, bound);
     }
@@ -1088,21 +1089,22 @@ __global__ __launch_bounds__(128, 2) void k_pearl_mine_128x128x64_2x2(
   }
   __syncthreads();
 
-  if (wid == 0) {
-    uint32_t jp_key[8], bound[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      jp_key[i] = d_a_keys->jackpot_key[i];
-      bound[i] = d_bound8[i];
-    }
-    uint32_t msg[16];
-#pragma unroll
-    for (int w = 0; w < 16; ++w) msg[w] = sMsg[lane * 16 + w];
-    int lt_row_base = row_cta + lane * 4;
-    bool in_bounds = (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
+  // Distribute all 32 lottery tiles across all 4 warps (8 tiles/warp in parallel across all SM warp schedulers!)
+  {
+    const int lt_id = wid * 8 + lane;
     bool local_hit = false;
     uint32_t digest[8] = {};
+    int lt_row_base = row_cta + lt_id * 4;
+    bool in_bounds = (lane < 8) && (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
     if (in_bounds) {
+      uint32_t jp_key[8], bound[8], msg[16];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        jp_key[i] = d_a_keys->jackpot_key[i];
+        bound[i] = d_bound8[i];
+      }
+#pragma unroll
+      for (int w = 0; w < 16; ++w) msg[w] = sMsg[lt_id * 16 + w];
       blake3_compress(jp_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, digest);
       local_hit = digest_le_bound(digest, bound);
     }
@@ -1364,21 +1366,23 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
   }
   __syncthreads();
 
-  if (wid == 0) {
-    uint32_t jp_key[8], bound[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      jp_key[i] = d_a_keys->jackpot_key[i];
-      bound[i] = d_bound8[i];
-    }
+  // Distribute all NUM_LT (16 or 32) lottery tiles across all 4 warps in parallel
+  {
+    constexpr int LT_PER_WARP = NUM_LT / 4;
+    const int lt_id = wid * LT_PER_WARP + lane;
     bool local_hit = false;
     uint32_t digest[8] = {};
-    int lt_row_base = row_cta + lane * 4;
-    bool in_bounds = (lane < NUM_LT) && (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
+    int lt_row_base = row_cta + lt_id * 4;
+    bool in_bounds = (lane < LT_PER_WARP) && (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
     if (in_bounds) {
-      uint32_t msg[16];
+      uint32_t jp_key[8], bound[8], msg[16];
 #pragma unroll
-      for (int w = 0; w < 16; ++w) msg[w] = sMsg[lane * 16 + w];
+      for (int i = 0; i < 8; ++i) {
+        jp_key[i] = d_a_keys->jackpot_key[i];
+        bound[i] = d_bound8[i];
+      }
+#pragma unroll
+      for (int w = 0; w < 16; ++w) msg[w] = sMsg[lt_id * 16 + w];
       blake3_compress(jp_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, digest);
       local_hit = digest_le_bound(digest, bound);
     }
@@ -1956,7 +1960,9 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                              size_t sum3_slot,
                              DecodeStats* d_dec_stats) {
   constexpr int kStages = 3;
-  if (m <= 64) {
+  // Use BM=64 for small-M AND narrow-N 512-row interleaved prefill chunks (wq_a N=1280, wkv N=512)
+  // so GB10 SMs stay saturated with 2x CTA wave occupancy instead of 40-CTA tail waves!
+  if (m <= 64 || (m <= 512 && n <= 2048)) {
     constexpr size_t kSmem64 = kStages * (64 * 64 + 128 * 64);  // 36 KB (2-3 CTAs/SM, zero wasted warps!)
     int grid = ((m + 63) / 64) * ((n + 127) / 128);
     if (d_sum3_part) {

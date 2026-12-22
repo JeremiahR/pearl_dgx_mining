@@ -155,6 +155,7 @@ export interface PearlWatchdogStatus {
   maxPct?: number;
   warnTempC: number;
   critTempC: number;
+  inferActive?: boolean;
   thermalState: string;
   hottestSpark: string;
   hottestTempC: number;
@@ -202,6 +203,8 @@ export interface PearlMiningStatus {
     rank0TflopsS: number;
     clusterTmacS: number;
     clusterTflopsS: number;
+    avg60mTmacS?: number;
+    idleIters?: number;
     totalTflopsDone: number;
     idleTflopsDone: number;
     inferTflopsDone: number;
@@ -262,7 +265,7 @@ export interface PearlMiningStatus {
     netTotalPowerUsdPerDay: number | null;
   };
   headlineEarnings?: PearlMiningStatus["earnings"] & {
-    basis: "live" | "60m-avg";
+    basis: "live" | "60m-avg" | "off";
   };
   windows: PearlHorizonRow[];
   history: PearlHistoryPoint[];

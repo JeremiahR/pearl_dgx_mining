@@ -29,8 +29,8 @@ const PROFILE_CARDS: Array<{
 }> = [
   { key: "off", label: "Off", targetTemp: "Idle Off", sub: "Inference only", typicalTmac: 0, typicalW: 50 },
   { key: "low", label: "Low", targetTemp: "≤ 62°C", sub: "Whisper quiet", typicalTmac: 40, typicalW: 99 },
-  { key: "med", label: "Med", targetTemp: "≤ 70°C", sub: "Sweet spot", typicalTmac: 145, typicalW: 211, recommended: true },
-  { key: "high", label: "High", targetTemp: "≤ 78°C", sub: "Max safe hash", typicalTmac: 296, typicalW: 348 },
+  { key: "med", label: "Med", targetTemp: "≤ 70°C", sub: "Sweet spot", typicalTmac: 115, typicalW: 175, recommended: true },
+  { key: "high", label: "High", targetTemp: "≤ 78°C", sub: "Max safe hash", typicalTmac: 270, typicalW: 325 },
 ];
 
 function fmtPrl(v: number | null | undefined, digits = 2): string {
@@ -258,10 +258,10 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
     const baseClusterW = (status?.config.idleBaseWPerSpark || 12.5) * (status?.config.sparkCount || 4);
     const prlPerTmac = status?.market.prlPerDayPerTmac ?? null;
     const prlPrice = status?.market.prlPriceUsd ?? null;
-    const out: Record<string, { prlDay: number | null; netDay: number | null; netMonth: number | null }> = {};
+    const out: Record<string, { prlDay: number | null; elecDay: number; netDay: number | null; netMonth: number | null }> = {};
     for (const p of PROFILE_CARDS) {
       if (p.key === "off") {
-        out[p.key] = { prlDay: 0, netDay: 0, netMonth: 0 };
+        out[p.key] = { prlDay: 0, elecDay: 0, netDay: 0, netMonth: 0 };
         continue;
       }
       const incW = Math.max(0, p.typicalW - baseClusterW);
@@ -269,7 +269,7 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
       const prlDay = prlPerTmac != null ? p.typicalTmac * prlPerTmac : null;
       const usdDay = prlDay != null && prlPrice != null ? prlDay * prlPrice : null;
       const netDay = usdDay != null ? usdDay - elecDay : null;
-      out[p.key] = { prlDay, netDay, netMonth: netDay != null ? netDay * 30 : null };
+      out[p.key] = { prlDay, elecDay, netDay, netMonth: netDay != null ? netDay * 30 : null };
     }
     return out;
   }, [status, kwhRate]);
@@ -422,7 +422,9 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
         </div>
 
         <div className="pm-kpi pm-kpi--hero">
-          <div className="pm-kpi__label">Projected 30-Day Net</div>
+          <div className="pm-kpi__label">
+            Projected 30-Day Net{status?.headlineEarnings?.basis === "60m-avg" ? " · 60m avg" : ""}
+          </div>
           <div className="pm-kpi__value" style={{ color: anonymize ? "var(--color-muted)" : (hero?.netUsdPerMonth ?? 0) >= 0 ? "#4ade80" : "#f87171" }}>
             {anonymize ? "••• / 30d" : `${fmtUsd(hero?.netUsdPerMonth, true)} / 30d`}
           </div>
@@ -454,13 +456,17 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
         </div>
 
         <div className="pm-kpi">
-          <div className="pm-kpi__label">Live Hashrate ({idleLabel} / {inferLabel})</div>
+          <div className="pm-kpi__label">
+            Hashrate ({idleLabel}){status?.headlineEarnings?.basis === "60m-avg" ? " · 60m avg" : ""}
+          </div>
           <div className="pm-kpi__value">
-            {status ? `${status.hashrate.clusterTmacS.toFixed(1)} T-MAC/s` : "—"}
+            {status
+              ? `${(status.hashrate.avg60mTmacS ?? status.hashrate.clusterTmacS).toFixed(1)} T-MAC/s`
+              : "—"}
           </div>
           <div className="pm-kpi__sub">
             {status
-              ? `${liveClusterW.toFixed(0)}W · ${inferLabel}: ${status.inference.calls} calls (${status.inference.tflopsDone.toFixed(2)} TF)`
+              ? `${status.inferringNow ? "Idle paused (inferring)" : `Live ${status.hashrate.clusterTmacS.toFixed(1)} T-MAC/s`} · ${liveClusterW.toFixed(0)}W · ${inferLabel}: ${status.inference.tflopsDone.toFixed(1)} TF`
               : "—"}
           </div>
         </div>
@@ -472,7 +478,7 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
           <div className="pm-card__head">
             <h2 className="pm-card__title">Idle Mining Thermal Target (Auto-Tuned)</h2>
             <span style={{ fontSize: 11.5, color: "var(--color-muted)" }}>
-              Preempts &lt;2 ms for {inferLabel} inference
+              Net of {(kwhRate * 100).toFixed(1)}¢/kWh electric · Preempts &lt;2 ms for {inferLabel}
             </span>
           </div>
 
@@ -507,15 +513,17 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
                   </span>
                   <span className="pm-profile-btn__earn" style={{ color: netColor, fontWeight: 700, fontSize: 11.5, fontVariantNumeric: "tabular-nums" }}>
                     {p.key === "off"
-                      ? "Inference PoUW only"
+                      ? "$0.00 net/d (infer only)"
                       : anonymize
-                        ? "•••/d · •••/mo"
+                        ? "••• net/d · •••/mo"
                         : proj?.netDay != null
-                          ? `${fmtUsd(proj.netDay, true)}/d (${fmtUsd(proj.netMonth, true)}/mo)`
+                          ? `${fmtUsd(proj.netDay, true)} net/d (${fmtUsd(proj.netMonth, true)}/mo)`
                           : "—"}
                   </span>
                   <span className="pm-profile-btn__meta">
-                    {p.key === "off" ? "~50 W floor" : `~${p.typicalTmac} T-MAC/s · ~${p.typicalW} W`}
+                    {p.key === "off"
+                      ? "~50 W floor · $0 elec"
+                      : `~${p.typicalTmac} T-MAC/s · ${p.typicalW}W (−${fmtUsd(proj?.elecDay)} elec)`}
                   </span>
                 </button>
               );
@@ -532,10 +540,14 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
                     ? `Idle mining off · hottest ${status.watchdog.hottestSpark} ${status.watchdog.hottestTempC.toFixed(1)}°C`
                     : status.watchdog.thermalState === "critical_cutoff"
                       ? `Critical cutoff on ${status.watchdog.hottestSpark} (${status.watchdog.hottestTempC.toFixed(1)}°C) → 0%`
-                      : status.watchdog.thermalState === "cooling"
-                        ? `Cooling ${status.watchdog.hottestSpark} (${status.watchdog.hottestTempC.toFixed(1)}°C > ${status.watchdog.targetTempC ?? status.watchdog.warnTempC}°C) → auto ${status.watchdog.effectiveIdlePct}%`
-                        : status.watchdog.thermalState === "ramping"
-                          ? `Headroom on ${status.watchdog.hottestSpark} (${status.watchdog.hottestTempC.toFixed(1)}°C < ${status.watchdog.targetTempC ?? status.watchdog.warnTempC}°C) → ramping to ${status.watchdog.effectiveIdlePct}%`
+                      : status.watchdog.thermalState === "infer_yield"
+                        ? `Yielded to LLM inference (holding ${status.watchdog.effectiveIdlePct}% ready) · hottest ${status.watchdog.hottestSpark} ${status.watchdog.hottestTempC.toFixed(1)}°C`
+                        : status.watchdog.thermalState === "post_infer_cool" || status.watchdog.thermalState === "cooling_hold"
+                          ? `Settling ${status.watchdog.hottestSpark} (${status.watchdog.hottestTempC.toFixed(1)}°C → ≤ ${status.watchdog.targetTempC ?? status.watchdog.warnTempC}°C) · holding ${status.watchdog.effectiveIdlePct}%`
+                          : status.watchdog.thermalState === "cooling"
+                            ? `Cooling ${status.watchdog.hottestSpark} (${status.watchdog.hottestTempC.toFixed(1)}°C > ${status.watchdog.targetTempC ?? status.watchdog.warnTempC}°C) → auto ${status.watchdog.effectiveIdlePct}%`
+                            : status.watchdog.thermalState === "ramping" || status.watchdog.thermalState === "ramping_hold"
+                              ? `Headroom on ${status.watchdog.hottestSpark} (${status.watchdog.hottestTempC.toFixed(1)}°C < ${status.watchdog.targetTempC ?? status.watchdog.warnTempC}°C) → auto ${status.watchdog.effectiveIdlePct}%`
                           : status.watchdog.thermalState === "tracking"
                             ? `Adjusting to ≤ ${status.watchdog.targetTempC ?? status.watchdog.warnTempC}°C · hottest ${status.watchdog.hottestSpark} ${status.watchdog.hottestTempC.toFixed(1)}°C · starting ${status.watchdog.effectiveIdlePct}%`
                             : `Locked ${status.watchdog.hottestSpark} @ ${status.watchdog.hottestTempC.toFixed(1)}°C (target ≤ ${status.watchdog.targetTempC ?? status.watchdog.warnTempC}°C) · auto ${status.watchdog.effectiveIdlePct}%`}

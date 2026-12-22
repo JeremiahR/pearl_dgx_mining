@@ -2,7 +2,7 @@
 
 **Blackwell GB10 (`sm_121a`) Pearl V3/V4 Proof-of-Useful-Work (PoUW) mining fused directly into [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) TP=4 inference on 4× NVIDIA DGX Sparks — covering 100% of dense FP8 attention during prefill plus CUDA-graph-native decode-time PoUW.**
 
-[![Version](https://img.shields.io/badge/Release-v0.3.1-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.3.1)
+[![Version](https://img.shields.io/badge/Release-v0.3.2-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.3.2)
 [![Changelog](https://img.shields.io/badge/Changelog-CHANGELOG.md-38bdf8?style=flat-square)](CHANGELOG.md)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash--1214-ffd21e?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 [![Hardware](https://img.shields.io/badge/GPU-4x%20NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76b900?style=flat-square&logo=nvidia&logoColor=white)](#benchmarks)

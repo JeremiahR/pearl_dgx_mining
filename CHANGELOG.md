@@ -4,6 +4,23 @@ All notable changes to **`pearl_dgx_mining`** are documented in this file.
 
 ---
 
+## [0.3.2] — 2026-12-22
+
+### Added — Fused Zero-DRAM Idle Kernels, Expanded Self-Healing & Telemetry Polish
+- **Fused Zero-DRAM-Readback Idle Kernels & SM121 Micro-Optimizations ([`pearl/src/pearl_v3_sm121.cu`](pearl/src/pearl_v3_sm121.cu), [`pearl/src/pearl_ops.cu`](pearl/src/pearl_ops.cu), [`pearl/src/pearl_gemm_sm121.cu`](pearl/src/pearl_gemm_sm121.cu), [`pearl/src/pearl_runtime.cpp`](pearl/src/pearl_runtime.cpp)):**
+  - **Fused `launch_v3_fill_i8_merkle` & `launch_fill_idle_a_merkle`:** Computes SWAR/triangular PRNG matrix fill + 1024-byte keyed BLAKE3 Merkle leaves (plus exact intra-warp row `(sumsq, amax)` for V4) in a single 16 KB-SMEM kernel with 100%-coalesced 128-byte aligned cache-line stores and **zero DRAM read-back** (cutting `idle_prep_st` DRAM traffic by 50%). Measured on GB10 (`4096×4096×4096`, `test_pearl_v3_e2e`): **`1.145 → 1.083 ms/iter` (`+5.75%` faster single-stream V3 E2E, `60.03 → 63.48 T-MAC/s`/Spark)**, verified 10/10 hits + Plonky2 ZK-STARK bit-exact.
+  - **16-Row `k_v3_noise_add_16rows`:** Amortizes the 8 KB `s_perm` DRAM→SMEM load `4×` vs `k_v3_noise_add_4rows` and executes 64 BLAKE3 row-noise hashes in parallel (2 full warps).
+  - **Unrolled V3 Jackpot Loop (`K % 2048 == 0`):** Eliminates the per-chunk runtime 16-way `switch (slot)` mux chain over `jp[0..15]`.
+  - **4-Warp Parallel V4 BLAKE3 Epilogue & `512`-Row Interleaved Prefill Occupancy Fix:** Distributes lottery-tile hashing across all 4 warps in `k_pearl_mine_128x128x64_2x2` and `k_pearl_infer_2x2`, and routes narrow `512`-row interleaved prefill chunks (`m <= 512 && n <= 2048`, i.e., `wq_a`/`wkv`) to `BM=64` for `2×` higher CTA wave occupancy on GB10 SMs.
+  - **Accurate Idle Rate Telemetry (`pearl_runtime.cpp`):** Tracks `last_idle_work_s` cleanly so displayed `tmac_s` decays to `0` during LLM inference pauses and resets the rate window after `>10 s` pauses without diluting resumed throughput.
+- **Hardened Self-Healing Watchdog & Zero-Drop Stratum Gateway ([`scripts/pearl-watchdog.py`](scripts/pearl-watchdog.py), [`scripts/peryn-gateway.py`](scripts/peryn-gateway.py)):**
+  - **Derivative-Damped, Inference-Aware & Memory-Guarded Watchdog:** Adds `±0.4°C` slope damping, `20 s` adjustment cooldown, `25 s` post-inference thermal grace, a **`2.0 GiB` unified-memory OOM safety guard** (pauses idle mining if any Spark's `MemAvailable < 2.0 GiB`), **SSH ControlMaster multiplexing** (eliminates ~25K fresh SSH handshakes/day), **testnet2 V4 inference gateway + bridge self-healing**, and live `dsfront` + `vision_encoder` health reporting in `pearl_watchdog_status.json`.
+  - **Reconnect Share Buffering (`peryn-gateway.py`):** Buffers valid shares for up to `4 s` across transient pool EOF failovers/reconnects (with block-height staleness check) instead of immediately dropping them as `pool disconnected`, plus `420 s` read timeout aligned to Pearl's `194 s` block time.
+- **`sparkDash` History & Live Activity Polish ([`patches/sparkdash-pearl/`](patches/sparkdash-pearl/)):**
+  - Deduplicates persisted 5-minute history buckets by timestamp, tracks live `idleIters` & `inferCalls` activity accurately, and adds unit test coverage across `test_pearl_watchdog.py` (7/7), `test_peryn_gateway.py` (4/4), and `pearlMining.test.js`.
+
+---
+
 ## [0.3.1] — 2026-12-22
 
 ### Changed — Closed-Loop Temperature-Target Profiles & `sparkDash` UI Polish

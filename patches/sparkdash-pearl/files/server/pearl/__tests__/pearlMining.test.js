@@ -220,3 +220,82 @@ test("graceful degradation on missing or corrupt stats files + HTTP config route
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("headlineEarnings stays calm on 60m-avg across live dips and never duplicates 5m buckets on rollover", async () => {
+  const { tmpDir, confPath, histPath, monitors } = setupFixture({ tmac: 50.0, inferTflops: 10.0, inferCalls: 50 });
+  const nowBucket = Math.floor(Date.now() / (5 * 60 * 1000)) * (5 * 60 * 1000);
+  // Pre-seed persisted history with a duplicate timestamp to verify deduplication on load
+  fs.writeFileSync(
+    histPath,
+    JSON.stringify([
+      { ts: nowBucket - 600000, tmacS: 110.0, powerW: 170.0, pct: 35, inferTflopsDelta: 5, inferCallsDelta: 10, sharesDelta: 2 },
+      { ts: nowBucket - 600000, tmacS: 112.0, powerW: 172.0, pct: 36, inferTflopsDelta: 6, inferCallsDelta: 12, sharesDelta: 3 },
+      { ts: nowBucket - 300000, tmacS: 108.0, powerW: 168.0, pct: 34, inferTflopsDelta: 4, inferCallsDelta: 8, sharesDelta: 2 },
+    ]),
+    "utf8"
+  );
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+  const { createPearlMiningService } = await import(`../pearlMining.js?t=5-${Date.now()}`);
+  const svc = createPearlMiningService({ monitors, getSettings: () => ({ energyPricePerKwh: 0.145, energyCurrency: "$" }) });
+  try {
+    // Simulate a live post-inference dip (tmac_s = 0.42 -> cluster 0.84) while 60m avg is ~110 T-MAC/s
+    const statsPath = path.join(tmpDir, "pearl_stats.json");
+    const raw = JSON.parse(fs.readFileSync(statsPath, "utf8"));
+    raw.tmac_s = 0.42;
+    raw.tflops_s = 0.84;
+    fs.writeFileSync(statsPath, JSON.stringify(raw), "utf8");
+
+    const st = svc.buildStatus();
+    assert.equal(st.headlineEarnings.basis, "60m-avg");
+    assert.ok(st.hashrate.avg60mTmacS > 100, `expected calm 60m avg > 100, got ${st.hashrate.avg60mTmacS}`);
+    // Duplicate timestamp collapsed from 3 -> 2 buckets
+    assert.equal(st.history5m.length, 2);
+    assert.equal(st.history5m[0].tmacS, 112.0);
+
+    // Flush twice on same bucket -> must never create duplicate ts
+    svc.recordSample(st);
+    svc.flushNow();
+    svc.flushNow();
+    const saved = JSON.parse(fs.readFileSync(histPath, "utf8"));
+    const tsSet = new Set(saved.map((b) => b.ts));
+    assert.equal(tsSet.size, saved.length, "5m history must never contain duplicate timestamps");
+  } finally {
+    svc.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("stale pre-inference tmac_s is zeroed when infer_calls grows and idle_iters is frozen", async () => {
+  const { tmpDir, confPath, histPath, monitors } = setupFixture({ tmac: 22.17, inferTflops: 100.0, inferCalls: 500 });
+  const statsPath = path.join(tmpDir, "pearl_stats.json");
+  const raw0 = JSON.parse(fs.readFileSync(statsPath, "utf8"));
+  raw0.idle_iters = 50000;
+  fs.writeFileSync(statsPath, JSON.stringify(raw0), "utf8");
+
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+  const { createPearlMiningService } = await import(`../pearlMining.js?t=6-${Date.now()}`);
+  const svc = createPearlMiningService({ monitors, getSettings: () => ({}) });
+  try {
+    svc.recordSample(svc.buildStatus());
+    // Inference runs: infer_calls + infer_tflops jump while idle_iters stays frozen and tmac_s stays stale at 22.17
+    const raw1 = JSON.parse(fs.readFileSync(statsPath, "utf8"));
+    raw1.infer_calls = 550;
+    raw1.infer_tflops = 125.0;
+    fs.writeFileSync(statsPath, JSON.stringify(raw1), "utf8");
+
+    const st1 = svc.buildStatus();
+    assert.equal(st1.inferringNow, true);
+    assert.equal(st1.hashrate.clusterTmacS, 0);
+  } finally {
+    svc.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

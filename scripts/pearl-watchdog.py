@@ -16,15 +16,18 @@ import concurrent.futures
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 RUN_DIR = Path.home() / "dsgb10/service/run"
 PCT_FILE = RUN_DIR / "pearl_idle_pct"
 PROFILE_FILE = RUN_DIR / "pearl_profile"
 GW_STATS_FILE = RUN_DIR / "pearl_gateway_stats.json"
+STATS_FILE = RUN_DIR / "pearl_stats.json"
 STATUS_FILE = RUN_DIR / "pearl_watchdog_status.json"
 
 PROFILES = {
@@ -69,17 +72,23 @@ class WatchdogController:
     def __init__(
         self,
         profile: str = "med",
-        deadband_low_c: float = 2.0,
-        deadband_high_c: float = 1.0,
-        stale_job_s: float = 150.0,
+        deadband_low_c: float = 2.5,
+        deadband_high_c: float = 1.5,
+        adjust_cooldown_s: float = 20.0,
+        post_infer_grace_s: float = 25.0,
+        stale_job_s: float = 480.0,
         gw_disconnect_s: float = 60.0,
         gw_restart_cooldown_s: float = 300.0,
+        min_mem_gib: float = 2.0,
     ):
         self.deadband_low_c = deadband_low_c
         self.deadband_high_c = deadband_high_c
+        self.adjust_cooldown_s = adjust_cooldown_s
+        self.post_infer_grace_s = post_infer_grace_s
         self.stale_job_s = stale_job_s
         self.gw_disconnect_s = gw_disconnect_s
         self.gw_restart_cooldown_s = gw_restart_cooldown_s
+        self.min_mem_gib = min_mem_gib
 
         self.mode = "thermal"  # "thermal" (profile-driven) or "manual" (fixed slider %)
         self.profile_name = profile if profile in PROFILES else "med"
@@ -93,9 +102,15 @@ class WatchdogController:
         self.thermal_state = "idle_off" if self.profile_name == "off" else "tracking"
         self.last_action = f"initialized ({self.profile_name})"
         self.last_action_ts = 0.0
+        self.last_adjust_ts = 0.0
+        self.last_infer_ts = 0.0
+        self.prev_max_t: float | None = None
         self.gw_unhealthy_since = 0.0
         self.last_gw_restart_ts = 0.0
         self.gw_restarts = 0
+        self.infer_gw_unhealthy_since = 0.0
+        self.last_infer_gw_restart_ts = 0.0
+        self.infer_gw_restarts = 0
         self.thermal_adjustments = 0
 
     def apply_profile(self, name: str, now_ts: float, keep_current_pct: bool = False) -> int:
@@ -121,6 +136,8 @@ class WatchdogController:
             else f"profile->{name} (target <={self.target_temp_c:.0f}C, start {self.effective_pct}%)"
         )
         self.last_action_ts = now_ts
+        self.last_adjust_ts = now_ts
+        self.prev_max_t = None
         return self.effective_pct
 
     def apply_manual_pct(self, pct: int, now_ts: float) -> None:
@@ -136,8 +153,17 @@ class WatchdogController:
         self.last_action = f"manual_pct->{pct}% (crit guard 84C)"
         self.last_action_ts = now_ts
 
-    def step_thermal(self, spark_temps_c: dict[str, float], now_ts: float) -> tuple[int, bool]:
-        """Closed-loop thermal control: steer effective_pct to keep hottest Spark at <= target_temp_c.
+    def step_thermal(
+        self,
+        spark_temps_c: dict[str, float],
+        now_ts: float,
+        infer_active: bool = False,
+        min_mem_avail_gib: float | None = None,
+        mem_tight_host: str = "",
+    ) -> tuple[int, bool]:
+        """Derivative-damped, inference-aware & memory-guarded closed-loop thermal control.
+        Steers effective_pct smoothly to hold the hottest Spark at <= target_temp_c
+        without sawtooth oscillation or ratcheting idle to 0% during LLM inference bursts.
         Returns (new_effective_pct, changed).
         """
         if not spark_temps_c:
@@ -146,6 +172,8 @@ class WatchdogController:
         hottest_host = max(spark_temps_c, key=lambda k: spark_temps_c[k])
         max_t = spark_temps_c[hottest_host]
         prev = self.effective_pct
+        slope = (max_t - self.prev_max_t) if self.prev_max_t is not None else 0.0
+        self.prev_max_t = max_t
 
         # Off profile
         if self.profile_name == "off" or (self.mode == "manual" and self.target_pct <= 0):
@@ -153,49 +181,96 @@ class WatchdogController:
             self.effective_pct = 0
             return 0, (self.effective_pct != prev)
 
-        # Universal critical safety cutoff
+        # Universal critical safety cutoff (always active, even during inference)
         if max_t >= self.crit_temp_c:
             self.thermal_state = "critical_cutoff"
             self.effective_pct = 0
             if self.effective_pct != prev:
                 self.thermal_adjustments += 1
+                self.last_adjust_ts = now_ts
                 self.last_action = f"crit_cutoff: {hottest_host}={max_t:.1f}C >= {self.crit_temp_c:.0f}C -> 0%"
                 self.last_action_ts = now_ts
             return self.effective_pct, (self.effective_pct != prev)
+
+        # Unified-memory OOM safety guard: pause idle mining if any Spark drops below min_mem_gib
+        if min_mem_avail_gib is not None and min_mem_avail_gib < self.min_mem_gib:
+            self.thermal_state = "mem_guard"
+            self.effective_pct = 0
+            if self.effective_pct != prev:
+                self.thermal_adjustments += 1
+                self.last_adjust_ts = now_ts
+                who = mem_tight_host or "cluster"
+                self.last_action = (
+                    f"mem_guard: {who} MemAvailable={min_mem_avail_gib:.2f}GiB < {self.min_mem_gib:.1f}GiB -> 0%"
+                )
+                self.last_action_ts = now_ts
+            return self.effective_pct, (self.effective_pct != prev)
+        if (
+            self.thermal_state == "mem_guard"
+            and min_mem_avail_gib is not None
+            and min_mem_avail_gib < (self.min_mem_gib + 1.0)
+        ):
+            return self.effective_pct, False
 
         # Manual fixed-% mode: hold user's exact % unless crit_temp_c tripped
         if self.mode == "manual":
             if self.effective_pct < self.target_pct and max_t <= (self.crit_temp_c - 6.0):
                 self.effective_pct = min(self.target_pct, self.effective_pct + 10)
                 self.thermal_state = "recovering"
+                self.last_adjust_ts = now_ts
                 self.last_action = f"manual_recover: {hottest_host}={max_t:.1f}C -> {self.effective_pct}%"
                 self.last_action_ts = now_ts
                 return self.effective_pct, True
             self.thermal_state = "manual"
             return self.effective_pct, False
 
-        # Closed-loop thermal profile control around target_temp_c
+        # During active LLM inference, the engine already pauses idle mining.
+        # Freeze effective_pct instead of letting prefill heat ratchet idle down to 0%.
+        if infer_active:
+            self.last_infer_ts = now_ts
+            self.thermal_state = "infer_yield"
+            return self.effective_pct, False
+
+        # Closed-loop PD thermal profile control around target_temp_c
         err = max_t - self.target_temp_c
         if err > self.deadband_high_c:
-            # Too warm -> proportional step down (3%..15%)
-            step = max(3, min(15, int(round(err * 2.5))))
+            # Brief cooldown grace right after inference so residual prefill heat settles first
+            if self.last_infer_ts > 0.0 and (now_ts - self.last_infer_ts) < self.post_infer_grace_s:
+                self.thermal_state = "post_infer_cool"
+                return self.effective_pct, False
+            # Derivative damping: if already cooling by >=0.4C since last tick, hold steady
+            if slope <= -0.4:
+                self.thermal_state = "cooling_hold"
+                return self.effective_pct, False
+            if self.last_adjust_ts > 0.0 and (now_ts - self.last_adjust_ts) < self.adjust_cooldown_s:
+                self.thermal_state = "cooling"
+                return self.effective_pct, False
+            step = max(2, min(7, int(round(err * 1.5))))
             self.effective_pct = max(0, self.effective_pct - step)
             self.thermal_state = "cooling"
             if self.effective_pct != prev:
                 self.thermal_adjustments += 1
+                self.last_adjust_ts = now_ts
                 self.last_action = (
                     f"thermal_down: {hottest_host}={max_t:.1f}C > {self.target_temp_c:.0f}C "
                     f"-> {prev}%->{self.effective_pct}%"
                 )
                 self.last_action_ts = now_ts
         elif err < -self.deadband_low_c:
-            # Cool headroom -> proportional step up (2%..8%) toward max_pct!
+            # Derivative damping: if already warming by >=0.4C since last tick, hold steady
+            if slope >= 0.4:
+                self.thermal_state = "ramping_hold"
+                return self.effective_pct, False
             if self.effective_pct < self.max_pct:
-                step = max(2, min(8, int(round((-err) * 1.2))))
+                if self.last_adjust_ts > 0.0 and (now_ts - self.last_adjust_ts) < self.adjust_cooldown_s:
+                    self.thermal_state = "ramping"
+                    return self.effective_pct, False
+                step = max(1, min(5, int(round((-err) * 0.9))))
                 self.effective_pct = min(self.max_pct, self.effective_pct + step)
                 self.thermal_state = "ramping"
                 if self.effective_pct != prev:
                     self.thermal_adjustments += 1
+                    self.last_adjust_ts = now_ts
                     self.last_action = (
                         f"thermal_up: {hottest_host}={max_t:.1f}C < {self.target_temp_c:.0f}C "
                         f"-> {prev}%->{self.effective_pct}%"
@@ -204,7 +279,7 @@ class WatchdogController:
             else:
                 self.thermal_state = "at_cap"
         else:
-            # Locked inside [target - 2C, target + 1C]: zero oscillation!
+            # Locked inside [target - 2.5C, target + 1.5C]: zero oscillation!
             self.thermal_state = "locked"
 
         return self.effective_pct, (self.effective_pct != prev)
@@ -241,24 +316,67 @@ class WatchdogController:
             return True, reason
         return False, ""
 
+    def check_infer_gateway_heal(self, pearl_stats: dict | None, now_ts: float) -> tuple[bool, str]:
+        """Return (should_restart_infer_gateway, reason) if the V4 FP8 inference gateway wedges."""
+        if not pearl_stats or not pearl_stats.get("infer_network"):
+            return False, ""
+        connected = bool(pearl_stats.get("infer_gateway_connected", True))
+        if not connected:
+            if self.infer_gw_unhealthy_since == 0.0:
+                self.infer_gw_unhealthy_since = now_ts
+            elif (now_ts - self.infer_gw_unhealthy_since) >= self.gw_disconnect_s:
+                if (now_ts - self.last_infer_gw_restart_ts) >= self.gw_restart_cooldown_s:
+                    dur = int(now_ts - self.infer_gw_unhealthy_since)
+                    self.last_infer_gw_restart_ts = now_ts
+                    self.infer_gw_unhealthy_since = 0.0
+                    self.infer_gw_restarts += 1
+                    reason = f"infer gateway ({pearl_stats.get('infer_network')}) disconnected for {dur}s"
+                    self.last_action = f"self_heal_infer_gateway: {reason}"
+                    self.last_action_ts = now_ts
+                    return True, reason
+        else:
+            self.infer_gw_unhealthy_since = 0.0
+        return False, ""
+
 
 def sample_cluster_telemetry(hosts: list[str]) -> dict[str, dict]:
-    """Read GPU temp & power across all cluster nodes in parallel via nvidia-smi."""
+    """Read GPU temp, power, clock & MemAvailable across all cluster nodes via pooled SSH ControlMaster."""
     def _one(host: str):
-        query = "nvidia-smi --query-gpu=power.draw,temperature.gpu,clocks.gr --format=csv,noheader,nounits"
+        query = (
+            "nvidia-smi --query-gpu=power.draw,temperature.gpu,clocks.gr "
+            "--format=csv,noheader,nounits | head -n1; "
+            "awk '/^MemAvailable:/{printf \"MEM_MIB=%d\\n\", int($2/1024)}' /proc/meminfo"
+        )
         cmd = (
             ["bash", "-lc", query]
             if host in ("localhost", "127.0.0.1", hosts[0])
-            else ["ssh", "-o", "ConnectTimeout=2", "-o", "BatchMode=yes", host, query]
+            else [
+                "ssh",
+                "-o", "ConnectTimeout=2",
+                "-o", "BatchMode=yes",
+                "-o", "ControlMaster=auto",
+                "-o", "ControlPersist=300",
+                "-o", "ControlPath=/tmp/pearl-wd-%r@%h",
+                host,
+                query,
+            ]
         )
         try:
             out = subprocess.check_output(cmd, text=True, timeout=4).strip()
-            parts = [p.strip() for p in out.splitlines()[0].split(",")]
-            return host, {
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            parts = [p.strip() for p in lines[0].split(",")]
+            mem_gib = None
+            for ln in lines[1:]:
+                if ln.startswith("MEM_MIB="):
+                    mem_gib = round(float(ln.split("=", 1)[1]) / 1024.0, 2)
+            entry = {
                 "power_w": round(float(parts[0]), 2),
                 "temp_c": round(float(parts[1]), 1),
                 "clock_mhz": int(float(parts[2])) if len(parts) > 2 else 0,
             }
+            if mem_gib is not None:
+                entry["mem_avail_gib"] = mem_gib
+            return host, entry
         except Exception:
             return host, None
 
@@ -268,6 +386,36 @@ def sample_cluster_telemetry(hosts: list[str]) -> dict[str, dict]:
             if d is not None:
                 res[host] = d
     return res
+
+
+def check_tcp_port(host: str, port: int, timeout: float = 0.4) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def check_inference_health(metrics_url: str = "http://127.0.0.1:8888/metrics") -> tuple[bool, bool]:
+    """Return (dsfront_healthy, infer_active) from local DeepSeek-V4.1-Flash metrics."""
+    try:
+        with urllib.request.urlopen(metrics_url, timeout=0.6) as resp:
+            text = resp.read().decode("utf-8", errors="ignore")
+        active = False
+        for line in text.splitlines():
+            if line.startswith("tensorfold:requests_running ") or line.startswith("tensorfold:requests_waiting "):
+                parts = line.split()
+                if len(parts) >= 2 and float(parts[1]) > 0:
+                    active = True
+                    break
+        return True, active
+    except Exception:
+        return False, False
+
+
+def check_inference_active(metrics_url: str = "http://127.0.0.1:8888/metrics") -> bool:
+    _, active = check_inference_health(metrics_url)
+    return active
 
 
 def read_int_file(path: Path) -> int | None:
@@ -382,17 +530,28 @@ def main():
                     last_written_pct = cur_disk
                     print(f"pearl-watchdog: {ctrl.last_action}", flush=True)
 
-        # 3. Sample all 4 Sparks & run closed-loop thermal control
+        # 3. Sample all 4 Sparks & run derivative-damped, inference-aware & memory-guarded thermal control
         telem = sample_cluster_telemetry(hosts)
         temps = {h: v["temp_c"] for h, v in telem.items()}
-        new_pct, changed = ctrl.step_thermal(temps, now)
+        mems = {h: v["mem_avail_gib"] for h, v in telem.items() if "mem_avail_gib" in v}
+        mem_tight_host = min(mems, key=lambda k: mems[k]) if mems else ""
+        min_mem_gib = mems[mem_tight_host] if mem_tight_host else None
+        dsfront_healthy, infer_active = check_inference_health()
+        vision_healthy = check_tcp_port("10.99.0.2", 18950)
+        new_pct, changed = ctrl.step_thermal(
+            temps,
+            now,
+            infer_active=infer_active,
+            min_mem_avail_gib=min_mem_gib,
+            mem_tight_host=mem_tight_host,
+        )
         if changed:
             write_pct_file(new_pct)
             last_written_pct = new_pct
             last_pct_mtime = PCT_FILE.stat().st_mtime
             print(f"pearl-watchdog: {ctrl.last_action}", flush=True)
 
-        # 4. Check gateway self-healing (never touches the LLM engine!)
+        # 4. Check mainnet & testnet2 gateway self-healing (never touches the 106 GiB LLM engine!)
         gw_stats = None
         if GW_STATS_FILE.exists():
             try:
@@ -403,6 +562,26 @@ def main():
         if should_heal:
             print(f"pearl-watchdog: SELF-HEALING {args.gw_service} ({reason})", flush=True)
             subprocess.run(["systemctl", "--user", "restart", args.gw_service], check=False)
+
+        pearl_stats = None
+        if STATS_FILE.exists():
+            try:
+                pearl_stats = json.loads(STATS_FILE.read_text())
+            except Exception:
+                pearl_stats = None
+        should_heal_inf, inf_reason = ctrl.check_infer_gateway_heal(pearl_stats, now)
+        if should_heal_inf:
+            print(f"pearl-watchdog: SELF-HEALING testnet2 gateway + bridge ({inf_reason})", flush=True)
+            subprocess.run(
+                [
+                    "systemctl",
+                    "--user",
+                    "restart",
+                    "pearl-gateway-testnet.service",
+                    "pearl-gateway-bridge-testnet.service",
+                ],
+                check=False,
+            )
 
         # 5. Write atomic status JSON for pearl-ctl.sh & sparkDash
         hottest_host = max(temps, key=lambda k: temps[k]) if temps else ""
@@ -422,13 +601,19 @@ def main():
             "target_idle_pct": ctrl.target_pct,
             "effective_idle_pct": ctrl.effective_pct,
             "thermal_state": ctrl.thermal_state,
+            "infer_active": infer_active,
+            "dsfront_healthy": dsfront_healthy,
+            "vision_healthy": vision_healthy,
             "hottest_spark": hottest_host,
             "hottest_temp_c": hottest_temp,
+            "min_mem_avail_gib": min_mem_gib,
+            "mem_tight_spark": mem_tight_host,
             "cluster_power_w": cluster_w,
             "sparks": telem,
             "thermal_adjustments": ctrl.thermal_adjustments,
             "thermal_backoffs": ctrl.thermal_adjustments,
             "gateway_restarts": ctrl.gw_restarts,
+            "infer_gateway_restarts": ctrl.infer_gw_restarts,
             "last_action": ctrl.last_action,
             "last_action_ts": int(ctrl.last_action_ts),
         }

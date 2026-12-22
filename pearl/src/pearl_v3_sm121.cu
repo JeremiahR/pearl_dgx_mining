@@ -1,4 +1,5 @@
 #include "pearl_v3.h"
+#include "pearl_v4.h"
 #include "pearl_blake3.cuh"
 
 #include <algorithm>
@@ -90,6 +91,104 @@ __global__ void k_v3_fill_i8(uint4* __restrict__ dst, size_t n_vec16, uint64_t s
   }
 }
 
+// Fused SWAR PRNG fill + 1024-byte keyed BLAKE3 Merkle leaves (zero DRAM read-back!).
+// 128 threads/CTA handle 128 leaves in 8 x 128B chunks using 16 KB SMEM for 100%-coalesced
+// 128-byte cache-line stores while keeping all 128 threads busy hashing their own leaf.
+__global__ void k_v3_fill_i8_merkle_leaves(uint4* __restrict__ dst_u4, size_t num_leaves,
+                                           uint64_t seed, const uint32_t* __restrict__ d_key8,
+                                           uint32_t* __restrict__ out_cvs) {
+  __shared__ uint4 sBuf[128 * 8];  // 16 KB (128 leaves x 128 B/chunk)
+  __shared__ uint32_t sKey[8];
+  const int tid = threadIdx.x;
+  if (tid < 8) sKey[tid] = d_key8[tid];
+  __syncthreads();
+
+  const size_t base_leaf = (size_t)blockIdx.x * 128ull;
+  const size_t leaf = base_leaf + (size_t)tid;
+  const bool active = (leaf < num_leaves);
+  const bool single_leaf = (num_leaves == 1ull);
+
+  uint32_t cv[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) cv[i] = sKey[i];
+
+  auto pack4 = [](uint32_t w) -> uint32_t {
+    return ((w & 0x7F7F7F7Fu) + 0x40404040u) ^ 0x80808080u;
+  };
+  auto gen_u4 = [&](size_t vec_idx) -> uint4 {
+    uint64_t z0 = seed + vec_idx * 0x9E3779B97F4A7C15ull;
+    z0 = (z0 ^ (z0 >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z0 = (z0 ^ (z0 >> 27)) * 0x94D049BB133111EBull;
+    z0 = z0 ^ (z0 >> 31);
+    uint64_t z1 = z0 + 0x9E3779B97F4A7C15ull;
+    z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z1 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EBull;
+    z1 = z1 ^ (z1 >> 31);
+    uint4 out;
+    out.x = pack4(uint32_t(z0));
+    out.y = pack4(uint32_t(z0 >> 32));
+    out.z = pack4(uint32_t(z1));
+    out.w = pack4(uint32_t(z1 >> 32));
+    return out;
+  };
+
+  const int grp = tid >> 3;    // 0..15 (16 groups of 8 threads)
+  const int lane8 = tid & 7;   // 0..7  (8 x 16B = 128B exact cache line!)
+
+#pragma unroll 1
+  for (int ch = 0; ch < 8; ++ch) {
+    if (active) {
+      size_t vbase = leaf * 64ull + (size_t)ch * 8ull;
+      uint4 v0 = gen_u4(vbase + 0);
+      uint4 v1 = gen_u4(vbase + 1);
+      uint4 v2 = gen_u4(vbase + 2);
+      uint4 v3 = gen_u4(vbase + 3);
+      uint4 v4 = gen_u4(vbase + 4);
+      uint4 v5 = gen_u4(vbase + 5);
+      uint4 v6 = gen_u4(vbase + 6);
+      uint4 v7 = gen_u4(vbase + 7);
+      sBuf[tid * 8 + 0] = v0;
+      sBuf[tid * 8 + 1] = v1;
+      sBuf[tid * 8 + 2] = v2;
+      sBuf[tid * 8 + 3] = v3;
+      sBuf[tid * 8 + 4] = v4;
+      sBuf[tid * 8 + 5] = v5;
+      sBuf[tid * 8 + 6] = v6;
+      sBuf[tid * 8 + 7] = v7;
+
+      uint32_t m0[16] = {
+          v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
+          v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w};
+      uint32_t f0 = B3F_KEYED_HASH | ((ch == 0) ? B3F_CHUNK_START : 0u);
+      blake3_compress(cv, m0, (uint64_t)leaf, 64u, f0, cv);
+
+      uint32_t m1[16] = {
+          v4.x, v4.y, v4.z, v4.w, v5.x, v5.y, v5.z, v5.w,
+          v6.x, v6.y, v6.z, v6.w, v7.x, v7.y, v7.z, v7.w};
+      uint32_t f1 = B3F_KEYED_HASH | ((ch == 7) ? (B3F_CHUNK_END | (single_leaf ? B3F_ROOT : 0u)) : 0u);
+      blake3_compress(cv, m1, (uint64_t)leaf, 64u, f1, cv);
+    }
+    __syncthreads();
+
+    // Coalesced 128-byte aligned cache-line flush to global memory
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      int local_leaf = w * 16 + grp;
+      size_t g_leaf = base_leaf + (size_t)local_leaf;
+      if (g_leaf < num_leaves) {
+        dst_u4[g_leaf * 64ull + (size_t)ch * 8ull + (size_t)lane8] = sBuf[local_leaf * 8 + lane8];
+      }
+    }
+    __syncthreads();
+  }
+
+  if (active) {
+    uint32_t* dst = out_cvs + leaf * 8ull;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) dst[i] = cv[i];
+  }
+}
+
 __global__ void k_v3_derive_a_seed(const uint32_t* __restrict__ d_raw_hash_a,
                                    const uint32_t* __restrict__ d_b_noise_seed,
                                    uint32_t m, uint32_t cert_version,
@@ -153,11 +252,13 @@ __global__ void k_v3_gen_perm(const uint32_t* __restrict__ d_noise_seed,
   }
 }
 
-__global__ void k_v3_noise_add_4rows(const int8_t* __restrict__ src, int8_t* __restrict__ dst,
-                                     const uint16_t* __restrict__ perm,
-                                     const uint32_t* __restrict__ d_noise_seed,
-                                     int rows, int k, bool is_a) {
-  int row0 = blockIdx.x * 4;
+// 16 rows/CTA: amortizes the 8 KB s_perm DRAM->SMEM load 4x vs 4-row CTA and keeps
+// 64 threads (2 full warps) active in parallel for row-noise BLAKE3 generation!
+__global__ void k_v3_noise_add_16rows(const int8_t* __restrict__ src, int8_t* __restrict__ dst,
+                                      const uint16_t* __restrict__ perm,
+                                      const uint32_t* __restrict__ d_noise_seed,
+                                      int rows, int k, bool is_a) {
+  int row0 = blockIdx.x * 16;
   if (row0 >= rows) return;
 
   extern __shared__ uint8_t smem_raw[];
@@ -176,7 +277,7 @@ __global__ void k_v3_noise_add_4rows(const int8_t* __restrict__ src, int8_t* __r
   }
   __syncthreads();
 
-  if (tid < 16) {
+  if (tid < 64) {
     int r = tid >> 2;
     int blk = tid & 3;
     int row = row0 + r;
@@ -208,8 +309,8 @@ __global__ void k_v3_noise_add_4rows(const int8_t* __restrict__ src, int8_t* __r
     reinterpret_cast<uint4*>(pp)[0] = sp4[0];
     reinterpret_cast<uint4*>(pp)[1] = sp4[1];
 
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
+#pragma unroll 4
+    for (int r = 0; r < 16; ++r) {
       int row = row0 + r;
       if (row >= rows) break;
       const int8_t* el_r = s_el + r * 128;
@@ -390,11 +491,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_v3_mine_128x128x64_2x2(
     __syncthreads();
   };
 
-  const int n_chunks = n_k64 >> 1;
-  for (int chunk = 0; chunk < n_chunks; ++chunk) {
-    run_k64(chunk * 2);
-    run_k64(chunk * 2 + 1);
-
+  auto reduce_acc_xor = [&]() -> uint32_t {
     uint32_t x = 0u;
 #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
@@ -404,24 +501,64 @@ __global__ __launch_bounds__(128, 2) void k_pearl_v3_mine_128x128x64_2x2(
         x = xor3_lop3(x, p, uint32_t(acc[mi][ni][3]));
       }
     }
-    int slot = chunk & 15;
-    switch (slot) {
-      case 0:  jp[0]  = rotl13_xor(jp[0],  x); break;
-      case 1:  jp[1]  = rotl13_xor(jp[1],  x); break;
-      case 2:  jp[2]  = rotl13_xor(jp[2],  x); break;
-      case 3:  jp[3]  = rotl13_xor(jp[3],  x); break;
-      case 4:  jp[4]  = rotl13_xor(jp[4],  x); break;
-      case 5:  jp[5]  = rotl13_xor(jp[5],  x); break;
-      case 6:  jp[6]  = rotl13_xor(jp[6],  x); break;
-      case 7:  jp[7]  = rotl13_xor(jp[7],  x); break;
-      case 8:  jp[8]  = rotl13_xor(jp[8],  x); break;
-      case 9:  jp[9]  = rotl13_xor(jp[9],  x); break;
-      case 10: jp[10] = rotl13_xor(jp[10], x); break;
-      case 11: jp[11] = rotl13_xor(jp[11], x); break;
-      case 12: jp[12] = rotl13_xor(jp[12], x); break;
-      case 13: jp[13] = rotl13_xor(jp[13], x); break;
-      case 14: jp[14] = rotl13_xor(jp[14], x); break;
-      case 15: jp[15] = rotl13_xor(jp[15], x); break;
+    return x;
+  };
+
+  const int n_chunks = n_k64 >> 1;
+  if ((n_chunks & 15) == 0) {
+    // Fast path for K multiple of 2048 (K=2048/4096/8192): direct static jp[slot] register access,
+    // eliminating the 16-way runtime switch/mux chain on every 128-K chunk!
+    for (int base = 0; base < n_chunks; base += 16) {
+#pragma unroll 1
+      for (int half = 0; half < 4; ++half) {
+        int c0 = base + half * 4;
+        run_k64(c0 * 2 + 0); run_k64(c0 * 2 + 1);
+        uint32_t x0 = reduce_acc_xor();
+        run_k64(c0 * 2 + 2); run_k64(c0 * 2 + 3);
+        uint32_t x1 = reduce_acc_xor();
+        run_k64(c0 * 2 + 4); run_k64(c0 * 2 + 5);
+        uint32_t x2 = reduce_acc_xor();
+        run_k64(c0 * 2 + 6); run_k64(c0 * 2 + 7);
+        uint32_t x3 = reduce_acc_xor();
+        if (half == 0) {
+          jp[0] = rotl13_xor(jp[0], x0); jp[1] = rotl13_xor(jp[1], x1);
+          jp[2] = rotl13_xor(jp[2], x2); jp[3] = rotl13_xor(jp[3], x3);
+        } else if (half == 1) {
+          jp[4] = rotl13_xor(jp[4], x0); jp[5] = rotl13_xor(jp[5], x1);
+          jp[6] = rotl13_xor(jp[6], x2); jp[7] = rotl13_xor(jp[7], x3);
+        } else if (half == 2) {
+          jp[8]  = rotl13_xor(jp[8],  x0); jp[9]  = rotl13_xor(jp[9],  x1);
+          jp[10] = rotl13_xor(jp[10], x2); jp[11] = rotl13_xor(jp[11], x3);
+        } else {
+          jp[12] = rotl13_xor(jp[12], x0); jp[13] = rotl13_xor(jp[13], x1);
+          jp[14] = rotl13_xor(jp[14], x2); jp[15] = rotl13_xor(jp[15], x3);
+        }
+      }
+    }
+  } else {
+    for (int chunk = 0; chunk < n_chunks; ++chunk) {
+      run_k64(chunk * 2);
+      run_k64(chunk * 2 + 1);
+      uint32_t x = reduce_acc_xor();
+      int slot = chunk & 15;
+      switch (slot) {
+        case 0:  jp[0]  = rotl13_xor(jp[0],  x); break;
+        case 1:  jp[1]  = rotl13_xor(jp[1],  x); break;
+        case 2:  jp[2]  = rotl13_xor(jp[2],  x); break;
+        case 3:  jp[3]  = rotl13_xor(jp[3],  x); break;
+        case 4:  jp[4]  = rotl13_xor(jp[4],  x); break;
+        case 5:  jp[5]  = rotl13_xor(jp[5],  x); break;
+        case 6:  jp[6]  = rotl13_xor(jp[6],  x); break;
+        case 7:  jp[7]  = rotl13_xor(jp[7],  x); break;
+        case 8:  jp[8]  = rotl13_xor(jp[8],  x); break;
+        case 9:  jp[9]  = rotl13_xor(jp[9],  x); break;
+        case 10: jp[10] = rotl13_xor(jp[10], x); break;
+        case 11: jp[11] = rotl13_xor(jp[11], x); break;
+        case 12: jp[12] = rotl13_xor(jp[12], x); break;
+        case 13: jp[13] = rotl13_xor(jp[13], x); break;
+        case 14: jp[14] = rotl13_xor(jp[14], x); break;
+        case 15: jp[15] = rotl13_xor(jp[15], x); break;
+      }
     }
   }
 
@@ -468,6 +605,25 @@ void launch_v3_fill_i8(int8_t* dst, int rows, int k, uint64_t seed, cudaStream_t
   k_v3_fill_i8<<<blocks, 256, 0, stream>>>(reinterpret_cast<uint4*>(dst), n_vec, seed);
 }
 
+void launch_v3_fill_i8_merkle(int8_t* dst, int rows, int k, uint64_t seed,
+                              const uint32_t* d_key8, uint32_t* d_scratch_u32,
+                              uint32_t* d_root8, cudaStream_t stream) {
+  size_t num_bytes = (size_t)rows * (size_t)k;
+  if (num_bytes == 0 || (num_bytes & 1023ull) != 0) {
+    launch_v3_fill_i8(dst, rows, k, seed, stream);
+    launch_merkle_root_1024(reinterpret_cast<const uint8_t*>(dst), num_bytes, d_key8, d_scratch_u32, d_root8, stream);
+    return;
+  }
+  size_t num_leaves = num_bytes >> 10;
+  int blocks = int((num_leaves + 127ull) / 128ull);
+  k_v3_fill_i8_merkle_leaves<<<blocks, 128, 0, stream>>>(
+      reinterpret_cast<uint4*>(dst), num_leaves, seed, d_key8,
+      (num_leaves == 1ull) ? d_root8 : d_scratch_u32);
+  if (num_leaves > 1ull) {
+    launch_merkle_reduce_leaves(d_scratch_u32, num_leaves, d_key8, d_root8, stream);
+  }
+}
+
 void launch_v3_derive_a_seed(const uint32_t* d_raw_hash_a, const uint32_t* d_b_noise_seed,
                              uint32_t m, uint32_t cert_version, uint32_t* d_a_noise_seed,
                              cudaStream_t stream) {
@@ -480,8 +636,8 @@ void launch_v3_noise_add(const int8_t* src, int8_t* dst, uint16_t* d_perm_scratc
   int n_hashes = (k + 7) >> 3;
   int pblocks = (n_hashes + 127) / 128;
   k_v3_gen_perm<<<pblocks, 128, 0, stream>>>(d_noise_seed, d_perm_scratch, k, is_a);
-  size_t smem = (size_t)k * sizeof(uint16_t) + 512;
-  k_v3_noise_add_4rows<<<(rows + 3) / 4, 256, smem, stream>>>(
+  size_t smem = (size_t)k * sizeof(uint16_t) + 16 * 128;
+  k_v3_noise_add_16rows<<<(rows + 15) / 16, 256, smem, stream>>>(
       src, dst, d_perm_scratch, d_noise_seed, rows, k, is_a);
 }
 

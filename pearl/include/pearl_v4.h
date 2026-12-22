@@ -81,6 +81,13 @@ struct PreparedB {
 void launch_fill_idle_a(int8_t* d_a_codes, float* d_sumsq, float* d_amax,
                         int m, int k, uint64_t seed, cudaStream_t st);
 
+// 1b. Fused idle A fill + exact per-row (sumsq, amax) + 1024-byte keyed BLAKE3 Merkle root
+//     (zero DRAM read-back for leaf hashing; falls back cleanly if k is not a supported multiple of 1024).
+void launch_fill_idle_a_merkle(int8_t* d_a_codes, float* d_sumsq, float* d_amax,
+                               int m, int k, uint64_t seed,
+                               const uint32_t* d_key8, uint32_t* d_scratch_u32,
+                               uint32_t* d_root8, cudaStream_t st);
+
 // 2. Fill constant BF16 unit scales (0x3f80) of length count.
 void launch_fill_unit_scales(uint16_t* d_scales, size_t count, cudaStream_t st);
 
@@ -106,6 +113,10 @@ void launch_exact_stats(const int8_t* d_codes, const uint16_t* d_scales,
 //    scratch needs at least 2 * ceil(num_bytes / 1024) * 32 bytes.
 void launch_merkle_root_1024(const void* d_data, size_t num_bytes, const uint32_t* d_key8,
                              uint32_t* d_scratch_u32, uint32_t* d_root8, cudaStream_t st);
+
+// 6a. Reduce already-computed leaf CVs in d_scratch_u32[0..num_leaves*8) to d_root8.
+void launch_merkle_reduce_leaves(uint32_t* d_scratch_u32, size_t num_leaves, const uint32_t* d_key8,
+                                 uint32_t* d_root8, cudaStream_t st);
 
 // 6b. Fused dual-root GPU keyed BLAKE3 Merkle (hashes codes + scales leaves in 1 grid and finishes both roots in 1 grid).
 //     scratch needs at least 2 * (ceil(bytes_a / 1024) + ceil(bytes_b / 1024)) * 32 bytes.

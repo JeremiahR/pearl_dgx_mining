@@ -101,6 +101,34 @@ class TestPerynGateway(unittest.TestCase):
             self.assertEqual(msg, "stale job")
             self.assertEqual(gw.shares_stale, 1)
 
+    def test_submit_waits_briefly_for_reconnect(self):
+        with tempfile.TemporaryDirectory() as td:
+            gw = PG.PerynGateway(
+                pools=[("singapore.pool.peryn.ai", 3333)],
+                wallet="prl1abc",
+                worker="dgx4",
+                password="x",
+                unix_path=str(Path(td) / "gw.sock"),
+                tcp_host="127.0.0.1",
+                tcp_port=0,
+                stats_path=str(Path(td) / "stats.json"),
+            )
+            gw._on_notify(
+                {
+                    "job_id": "job1",
+                    "header": "ab" * 76,
+                    "target": "00" * 28 + "00010000",
+                    "height": 100,
+                    "cert_version": 3,
+                    "diff": 1048576,
+                }
+            )
+            hb = gw.current_job["incomplete_header_bytes"]
+            # Disconnected -> times out cleanly after short reconnect_wait_s
+            ok, msg = asyncio.run(gw._submit_to_pool(hb, "proof_b64", reconnect_wait_s=0.05))
+            self.assertFalse(ok)
+            self.assertEqual(msg, "pool disconnected")
+
 
 if __name__ == "__main__":
     unittest.main()

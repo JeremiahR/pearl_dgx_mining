@@ -64,6 +64,7 @@ class PerynGateway:
         self._pool_writer: asyncio.StreamWriter | None = None
         self._rpc_id = 10
         self._pending_submits: dict[int, asyncio.Future] = {}
+        self._connected_ev = asyncio.Event()
         self._stop = asyncio.Event()
 
     def _load_persisted_counts(self) -> None:
@@ -230,6 +231,7 @@ class PerynGateway:
                 )
 
                 self.connected = True
+                self._connected_ev.set()
                 self.last_error = ""
                 self.consecutive_submit_errors = 0
                 backoff = 1.0
@@ -239,7 +241,10 @@ class PerynGateway:
                 print(f"peryn-gateway: connected to {host}:{port} as {user}", flush=True)
 
                 while not self._stop.is_set():
-                    line = await asyncio.wait_for(reader.readline(), timeout=120.0)
+                    # Pearl target block time is 194s (3m14s), and during LLM inference
+                    # idle mining is paused so no shares are sent; use a 420s read timeout
+                    # (>2x block time) while TCP keepalive (30s + 3x10s = 60s) detects dead sockets.
+                    line = await asyncio.wait_for(reader.readline(), timeout=420.0)
                     if not line:
                         raise ConnectionError("EOF from pool")
                     try:
@@ -288,10 +293,12 @@ class PerynGateway:
 
             except Exception as e:
                 self.connected = False
-                if "failback to primary" not in str(e):
-                    self.last_error = str(e)
+                self._connected_ev.clear()
+                err_text = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                if "failback to primary" not in err_text:
+                    self.last_error = err_text
                     self.failovers += 1
-                    print(f"peryn-gateway: pool {host}:{port} error: {e}", file=sys.stderr, flush=True)
+                    print(f"peryn-gateway: pool {host}:{port} error: {err_text}", file=sys.stderr, flush=True)
                 self.write_stats()
                 for fut in self._pending_submits.values():
                     if not fut.done():
@@ -313,11 +320,23 @@ class PerynGateway:
                 if "failback to primary" not in str(e):
                     backoff = min(backoff * 1.5, 15.0)
 
-    async def _submit_to_pool(self, header_b64: str, plain_proof_b64: str) -> tuple[bool, str]:
+    async def _submit_to_pool(
+        self, header_b64: str, plain_proof_b64: str, reconnect_wait_s: float = 4.0
+    ) -> tuple[bool, str]:
         job = self.jobs_by_header.get(header_b64)
         if job is None:
             self.shares_stale += 1
             return False, "stale job"
+        if (not self.connected or self._pool_writer is None) and reconnect_wait_s > 0.0:
+            # Buffer valid share briefly across transient pool EOF failover/reconnect
+            try:
+                await asyncio.wait_for(self._connected_ev.wait(), timeout=reconnect_wait_s)
+            except asyncio.TimeoutError:
+                pass
+            cur = self.current_job
+            if cur is not None and job.get("height", 0) and cur.get("height", 0) > job.get("height", 0):
+                self.shares_stale += 1
+                return False, "stale job (new block during reconnect)"
         if not self.connected or self._pool_writer is None:
             return False, "pool disconnected"
 

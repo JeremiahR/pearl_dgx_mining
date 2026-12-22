@@ -51,7 +51,9 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
 
   const activeProfile = st.watchdog?.profile ?? st.config.profile;
 
-  const net = st.earnings.netUsdPerDay;
+  const hero = st.headlineEarnings ?? st.earnings;
+  const displayTmac = st.hashrate.avg60mTmacS ?? st.hashrate.clusterTmacS;
+  const net = hero.netUsdPerDay;
   const netLabel =
     net != null ? `${net >= 0 ? "+" : "-"}$${Math.abs(net).toFixed(2)} net/d` : null;
 
@@ -101,14 +103,19 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
 
       <div className="pm-ov-row">
         <div>
-          <div className="pm-ov-stat">{st.hashrate.clusterTmacS.toFixed(1)} T-MAC/s</div>
+          <div className="pm-ov-stat">
+            {displayTmac.toFixed(1)} T-MAC/s
+            {hero.basis === "60m-avg" ? (
+              <span style={{ fontSize: 10.5, fontWeight: 500, color: "var(--color-muted)", marginLeft: 5 }}>60m avg</span>
+            ) : null}
+          </div>
           <div className="pm-ov-sub">
             {anonymize ? (
               "Earnings hidden (P)"
             ) : (
               <>
-                {st.earnings.prlPerDay != null ? `${st.earnings.prlPerDay.toFixed(2)} PRL/d` : "—"}
-                {st.earnings.usdPerDay != null ? ` ($${st.earnings.usdPerDay.toFixed(2)})` : ""}
+                {hero.prlPerDay != null ? `${hero.prlPerDay.toFixed(2)} PRL/d` : "—"}
+                {hero.usdPerDay != null ? ` ($${hero.usdPerDay.toFixed(2)})` : ""}
                 {netLabel ? (
                   <span style={{ color: (net ?? 0) >= 0 ? "#4ade80" : "#f87171", fontWeight: 600 }}>
                     {" "}· {netLabel}

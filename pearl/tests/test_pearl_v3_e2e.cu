@@ -58,16 +58,15 @@ int main() {
   CK(cudaMalloc(&d_bound, 32));
   CK(cudaMalloc(&d_hash_a, 32));
   CK(cudaMalloc(&d_hash_b, 32));
-  CK(cudaMalloc(&d_mk_a, ((size_t)M * K / 1024 + 1) * 32));
-  CK(cudaMalloc(&d_mk_b, ((size_t)N * K / 1024 + 1) * 32));
+  CK(cudaMalloc(&d_mk_a, 2 * ((size_t)M * K / 1024 + 1) * 32));
+  CK(cudaMalloc(&d_mk_b, 2 * ((size_t)N * K / 1024 + 1) * 32));
   CK(cudaMalloc(&d_hit, sizeof(V3HitRecord)));
 
   CK(cudaMemcpy(d_job_key, job_key, 32, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(d_bound, bound_le, 32, cudaMemcpyHostToDevice));
 
-  // Prepare static B
-  launch_v3_fill_i8(d_b, N, K, 0xB10C4B10C4ull, 0);
-  launch_merkle_root_1024(reinterpret_cast<const uint8_t*>(d_b), (size_t)N * K, d_job_key, d_mk_b, d_hash_b, 0);
+  // Prepare static B using fused fill + Merkle
+  launch_v3_fill_i8_merkle(d_b, N, K, 0xB10C4B10C4ull, d_job_key, d_mk_b, d_hash_b, 0);
   CK(cudaDeviceSynchronize());
 
   uint8_t raw_hash_b[32], b_seed[32];
@@ -85,8 +84,7 @@ int main() {
   int verified_hits = 0;
   for (uint64_t iter = 1; iter <= 50 && verified_hits < 10; ++iter) {
     CK(cudaMemset(d_hit, 0, sizeof(V3HitRecord)));
-    launch_v3_fill_i8(d_a, M, K, 0xA00000000ull + iter * 7919ull, 0);
-    launch_merkle_root_1024(reinterpret_cast<const uint8_t*>(d_a), (size_t)M * K, d_job_key, d_mk_a, d_hash_a, 0);
+    launch_v3_fill_i8_merkle(d_a, M, K, 0xA00000000ull + iter * 7919ull, d_job_key, d_mk_a, d_hash_a, 0);
     launch_v3_derive_a_seed(d_hash_a, d_b_seed, M, CERT_V, d_a_seed, 0);
     launch_v3_noise_add(d_a, d_a_noised, d_perm, d_a_seed, M, K, true, 0);
     launch_v3_mine_sm121(d_a_noised, d_b_noised, d_a_seed, d_bound, d_hit, M, N, K, 0);
@@ -170,7 +168,7 @@ int main() {
   CK(cudaEventElapsedTime(&ms_gemm, t0, t1));
   double gemm_tmac = (macs * ITERS) / (ms_gemm * 1e-3) / 1e12;
 
-  // Full E2E (fill + merkle + seed + noise + GEMM+lottery)
+  // Full E2E (unfused baseline)
   CK(cudaEventRecord(t0));
   for (int i = 0; i < ITERS; ++i) {
     launch_v3_fill_i8(d_a, M, K, 2000 + i, 0);
@@ -181,13 +179,29 @@ int main() {
   }
   CK(cudaEventRecord(t1));
   CK(cudaEventSynchronize(t1));
+  float ms_e2e_unfused = 0;
+  CK(cudaEventElapsedTime(&ms_e2e_unfused, t0, t1));
+  double e2e_unfused_tmac = (macs * ITERS) / (ms_e2e_unfused * 1e-3) / 1e12;
+
+  // Full E2E (fused fill+merkle + 16-row noise_add + unrolled GEMM+lottery)
+  CK(cudaEventRecord(t0));
+  for (int i = 0; i < ITERS; ++i) {
+    launch_v3_fill_i8_merkle(d_a, M, K, 3000 + i, d_job_key, d_mk_a, d_hash_a, 0);
+    launch_v3_derive_a_seed(d_hash_a, d_b_seed, M, CERT_V, d_a_seed, 0);
+    launch_v3_noise_add(d_a, d_a_noised, d_perm, d_a_seed, M, K, true, 0);
+    launch_v3_mine_sm121(d_a_noised, d_b_noised, d_a_seed, d_bound, d_hit, M, N, K, 0);
+  }
+  CK(cudaEventRecord(t1));
+  CK(cudaEventSynchronize(t1));
   float ms_e2e = 0;
   CK(cudaEventElapsedTime(&ms_e2e, t0, t1));
   double e2e_tmac = (macs * ITERS) / (ms_e2e * 1e-3) / 1e12;
 
-  std::printf("  GEMM+Lottery: %.3f ms/iter -> %.2f T-MAC/s (%.2f TOP/s)\n",
+  std::printf("  GEMM+Lottery:   %.3f ms/iter -> %.2f T-MAC/s (%.2f TOP/s)\n",
               ms_gemm / ITERS, gemm_tmac, gemm_tmac * 2.0);
-  std::printf("  Full E2E:     %.3f ms/iter -> %.2f T-MAC/s (%.2f TOP/s) [4x Sparks = %.1f T-MAC/s]\n",
+  std::printf("  E2E (unfused):  %.3f ms/iter -> %.2f T-MAC/s (%.2f TOP/s) [4x Sparks = %.1f T-MAC/s]\n",
+              ms_e2e_unfused / ITERS, e2e_unfused_tmac, e2e_unfused_tmac * 2.0, e2e_unfused_tmac * 4.0);
+  std::printf("  E2E (fused):    %.3f ms/iter -> %.2f T-MAC/s (%.2f TOP/s) [4x Sparks = %.1f T-MAC/s]\n",
               ms_e2e / ITERS, e2e_tmac, e2e_tmac * 2.0, e2e_tmac * 4.0);
   return 0;
 }

@@ -413,6 +413,7 @@ struct PearlRuntime::Impl {
   double last_rate_tflops = 0.0;
   double last_stats_write_s = 0.0;
   double last_work_s = 0.0;
+  std::atomic<double> last_idle_work_s{0.0};
   double work_ms_accum = 0.0;
 
   // Shared / V4 Idle GPU state
@@ -598,8 +599,10 @@ struct PearlRuntime::Impl {
     if (cfg.stats_dir.empty()) return;
     MiningStats st = stats();
     double tnow = now_s();
-    // Decay displayed recent rate smoothly to 0 if no mining work happened in last 3s
-    double rate_tf = (tnow - last_work_s > 3.0) ? 0.0 : st.recent_tflops_s;
+    // Decay displayed idle rate cleanly to 0 if no idle mining slice ran in the last 3s
+    // (e.g. while paused for LLM inference, so stale pre-inference tmac_s is never reported).
+    double last_idle = last_idle_work_s.load(std::memory_order_relaxed);
+    double rate_tf = (last_idle <= 0.0 || (tnow - last_idle) > 3.0) ? 0.0 : st.recent_tflops_s;
     double rate_tm = rate_tf * 0.5;
     long long unix_ts = (long long)std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::system_clock::now().time_since_epoch())
@@ -1036,9 +1039,7 @@ struct PearlRuntime::Impl {
       PEARL_CUDA_CHECK(cudaMemcpyAsync(d_v3_job_key, v3_job_key, 32, cudaMemcpyHostToDevice, st));
 
       uint64_t b_seed_rng = 0xB300000000000000ull ^ (uint64_t(cfg.rank) << 40) ^ idle_nonce++;
-      launch_v3_fill_i8(d_ib_codes, N, K, b_seed_rng, st);
-      launch_merkle_root_1024(reinterpret_cast<const uint8_t*>(d_ib_codes), bb,
-                              d_v3_job_key, d_iscr, d_irbc, st);
+      launch_v3_fill_i8_merkle(d_ib_codes, N, K, b_seed_rng, d_v3_job_key, d_iscr, d_irbc, st);
       PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
 
       uint8_t raw_hb[32];
@@ -1083,9 +1084,7 @@ struct PearlRuntime::Impl {
     auto prep_v3_a = [&](int slot) {
       PEARL_CUDA_CHECK(cudaMemsetAsync(d_v3_hit[slot], 0, sizeof(V3HitRecord), idle_prep_st));
       uint64_t a_rng = (uint64_t(cfg.rank) << 56) ^ (idle_nonce++ * 0x9e3779b97f4a7c15ull);
-      launch_v3_fill_i8(d_ia_codes[slot], M, K, a_rng, idle_prep_st);
-      launch_merkle_root_1024(reinterpret_cast<const uint8_t*>(d_ia_codes[slot]), ab,
-                              d_v3_job_key, d_iscr, d_irac[slot], idle_prep_st);
+      launch_v3_fill_i8_merkle(d_ia_codes[slot], M, K, a_rng, d_v3_job_key, d_iscr, d_irac[slot], idle_prep_st);
       launch_v3_derive_a_seed(d_irac[slot], d_v3_b_seed, M, job.cert_version, d_v3_a_seed[slot], idle_prep_st);
       launch_v3_noise_add(d_ia_codes[slot], reinterpret_cast<int8_t*>(d_ia_prime[slot]), d_v3_perm,
                           d_v3_a_seed[slot], M, K, true, idle_prep_st);
@@ -1135,23 +1134,29 @@ struct PearlRuntime::Impl {
     const double tnow = now_s();
     const double work_ms = (tnow - t0) * 1e3;
     last_work_s = tnow;
+    last_idle_work_s.store(tnow, std::memory_order_relaxed);
 
     const double batch_tf = double(iters_done) * 2.0 * double(M) * double(N) * double(K) * 1e-12;
     idle_iters.fetch_add(uint64_t(iters_done), std::memory_order_relaxed);
     double prev_itf = idle_tflops_done.load(std::memory_order_relaxed);
-    idle_tflops_done.store(prev_itf + batch_tf, std::memory_order_relaxed);
+    double new_itf = prev_itf + batch_tf;
+    idle_tflops_done.store(new_itf, std::memory_order_relaxed);
 
+    // If resuming after a long inference pause (>10s), reset rate window so dt isn't diluted
+    if (tnow - last_rate_window_s > 10.0) {
+      last_rate_window_s = t0;
+      last_rate_tflops = prev_itf;
+      work_ms_accum = 0.0;
+    }
     work_ms_accum += work_ms;
     if (tnow - last_rate_window_s >= 1.0) {
       double dt = tnow - last_rate_window_s;
-      double cur_tot = idle_tflops_done.load(std::memory_order_relaxed) +
-                       infer_tflops_done.load(std::memory_order_relaxed);
-      recent_tflops_s.store((cur_tot - last_rate_tflops) / dt, std::memory_order_relaxed);
+      recent_tflops_s.store(std::max(0.0, (new_itf - last_rate_tflops) / dt), std::memory_order_relaxed);
       if (cfg.rank != 0) {
         idle_duty.store(std::clamp((work_ms_accum * 1e-3) / dt, 0.0, 1.0), std::memory_order_relaxed);
       }
       work_ms_accum = 0.0;
-      last_rate_tflops = cur_tot;
+      last_rate_tflops = new_itf;
       last_rate_window_s = tnow;
     }
 
@@ -1231,8 +1236,7 @@ struct PearlRuntime::Impl {
       PEARL_CUDA_CHECK(cudaMemcpyAsync(d_ikb, kb, 32, cudaMemcpyHostToDevice, st));
 
       uint64_t b_seed = 0xB10C000000000000ull ^ (uint64_t(cfg.rank) << 40) ^ idle_nonce++;
-      launch_fill_idle_a(d_ib_codes, d_ib_ssq, d_ib_amax, N, K, b_seed, st);
-      launch_merkle_root_1024(d_ib_codes, bb, d_ikb, d_iscr, d_irbc, st);
+      launch_fill_idle_a_merkle(d_ib_codes, d_ib_ssq, d_ib_amax, N, K, b_seed, d_ikb, d_iscr, d_irbc, st);
       launch_merkle_root_1024(d_ib_scales, bsc * 2, d_ikb, d_iscr, d_irbs, st);
       PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
 
@@ -1272,8 +1276,8 @@ struct PearlRuntime::Impl {
 
     auto prep_v4_a = [&](int slot) {
       uint64_t a_seed = (uint64_t(cfg.rank) << 56) ^ (idle_nonce++ * 0x9e3779b97f4a7c15ull);
-      launch_fill_idle_a(d_ia_codes[slot], d_ia_ssq[slot], d_ia_amax[slot], M, K, a_seed, idle_prep_st);
-      launch_merkle_root_1024(d_ia_codes[slot], ab, d_ika, d_iscr, d_irac[slot], idle_prep_st);
+      launch_fill_idle_a_merkle(d_ia_codes[slot], d_ia_ssq[slot], d_ia_amax[slot], M, K, a_seed,
+                                d_ika, d_iscr, d_irac[slot], idle_prep_st);
       launch_finalize_a_keys(d_irac[slot], d_iras, d_ika, d_isb, M, kHashId1024, 4, d_iak[slot], idle_prep_st);
       launch_noisy_quant(d_ia_codes[slot], nullptr, d_ia_ssq[slot], d_ia_amax[slot],
                          d_iak[slot]->noise_key_a, 0, d_ifa, nullptr,
@@ -1299,23 +1303,28 @@ struct PearlRuntime::Impl {
     const double tnow = now_s();
     const double work_ms = (tnow - t0) * 1e3;
     last_work_s = tnow;
+    last_idle_work_s.store(tnow, std::memory_order_relaxed);
 
     const double batch_tf = double(effective_iters) * 2.0 * double(M) * double(N) * double(K) * 1e-12;
     idle_iters.fetch_add(uint64_t(effective_iters), std::memory_order_relaxed);
     double prev_itf = idle_tflops_done.load(std::memory_order_relaxed);
-    idle_tflops_done.store(prev_itf + batch_tf, std::memory_order_relaxed);
+    double new_itf = prev_itf + batch_tf;
+    idle_tflops_done.store(new_itf, std::memory_order_relaxed);
 
+    if (tnow - last_rate_window_s > 10.0) {
+      last_rate_window_s = t0;
+      last_rate_tflops = prev_itf;
+      work_ms_accum = 0.0;
+    }
     work_ms_accum += work_ms;
     if (tnow - last_rate_window_s >= 1.0) {
       double dt = tnow - last_rate_window_s;
-      double cur_tot = idle_tflops_done.load(std::memory_order_relaxed) +
-                       infer_tflops_done.load(std::memory_order_relaxed);
-      recent_tflops_s.store((cur_tot - last_rate_tflops) / dt, std::memory_order_relaxed);
+      recent_tflops_s.store(std::max(0.0, (new_itf - last_rate_tflops) / dt), std::memory_order_relaxed);
       if (cfg.rank != 0) {
         idle_duty.store(std::clamp((work_ms_accum * 1e-3) / dt, 0.0, 1.0), std::memory_order_relaxed);
       }
       work_ms_accum = 0.0;
-      last_rate_tflops = cur_tot;
+      last_rate_tflops = new_itf;
       last_rate_window_s = tnow;
     }
 

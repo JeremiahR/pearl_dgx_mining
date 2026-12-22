@@ -31,6 +31,12 @@ struct V3HitRecord {
 // Fill int8 matrix [rows, k] with fast SWAR GPU PRNG values in [-64, 63] (16 bytes/thread).
 void launch_v3_fill_i8(int8_t* dst, int rows, int k, uint64_t seed, cudaStream_t stream);
 
+// Fused fill_i8 + 1024-byte keyed BLAKE3 Merkle root (zero DRAM read-back for leaf hashing!).
+// Falls back cleanly to unfused fill + Merkle if (rows * k) is not a multiple of 1024.
+void launch_v3_fill_i8_merkle(int8_t* dst, int rows, int k, uint64_t seed,
+                              const uint32_t* d_key8, uint32_t* d_scratch_u32,
+                              uint32_t* d_root8, cudaStream_t stream);
+
 // Derive a_noise_seed on device directly from raw_hash_a (zero host sync!).
 void launch_v3_derive_a_seed(const uint32_t* d_raw_hash_a, const uint32_t* d_b_noise_seed,
                              uint32_t m, uint32_t cert_version, uint32_t* d_a_noise_seed,
