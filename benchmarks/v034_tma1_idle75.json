@@ -1,0 +1,13 @@
+{
+  "label": "v034_tma1_75",
+  "pct": 75,
+  "duration_s": 22.27,
+  "cluster_tmac_s": 274.73,
+  "cluster_tmac_s_integrated": 297.54,
+  "cluster_tops_s": 549.46,
+  "cluster_avg_w": 300.44,
+  "cluster_peak_w": 310.24,
+  "max_temp_c": 77.2,
+  "tops_per_w": 1.829,
+  "tops_per_dw": 2.095
+}

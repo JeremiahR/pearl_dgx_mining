@@ -167,42 +167,47 @@ def write_ai_chart() -> None:
 
 def write_efficiency_chart() -> None:
     t_v01 = load_tier("e2e_1024_opt_plus_fp8_mining.json", "64k_code")
-    t_v33 = load_tier("v032_iso_e2e_1024_lossless.json", "64k_code")
+    t_v35 = load_tier("v035_shared_e2e.json", "64k_code")
     c_on_p = load_conc_regime("e2e_concurrent_v02_mining_on.json", "c8_prefill_32k_16")
-    c_33_p = load_conc_regime("v032_iso_concurrent_lossless.json", "c8_prefill_32k_16")
+    c_35_p = load_conc_regime("v035_shared_conc.json", "c8_prefill_32k_16")
     c_on_m = load_conc_regime("e2e_concurrent_v02_mining_on.json", "c8_mixed_16k_512")
-    c_33_m = load_conc_regime("v032_iso_concurrent_lossless.json", "c8_mixed_16k_512")
+    c_35_m = load_conc_regime("v035_shared_conc.json", "c8_mixed_16k_512")
+    idle_v34 = json.loads((BENCH / "v034_tma1_idle75.json").read_text())
+
+    v02_tf_w = float(c_on_p["sustained_cluster_tflops_s"]) / float(c_on_p["power"]["cluster_avg_w"])
+    v35_tf_w = float(c_35_p["sustained_cluster_tflops_s"]) / float(c_35_p["power"]["cluster_avg_w"])
+    tf_w_gain = (v35_tf_w / v02_tf_w - 1.0) * 100.0
 
     p = [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-label="Mining Output, Power Drop, and Hashrate per Watt across releases">',
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-label="Mining Output, Power Savings, and Hashrate per Watt across releases through v0.3.5">',
         COMMON_DEFS,
         '  <rect width="1200" height="500" rx="18" fill="url(#bgGrad)"/>',
         '  <rect x="1" y="1" width="1198" height="498" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>',
         '  <text x="44" y="48" class="sans" font-size="24" font-weight="700" fill="#f8fafc">2. Mining Output, Power Savings &amp; Hashrate per Watt</text>',
-        '  <text x="44" y="73" class="sans" font-size="14" fill="#94a3b8">10× more useful PoUW, +27% peak idle kernel speed, 24% less cluster power — and Useful mining beats Idle by +30% per Watt.</text>',
+        '  <text x="44" y="73" class="sans" font-size="14" fill="#94a3b8">12.7× more useful PoUW (387 TF), +18.7% live V3 TMA idle (1.829 TOP/s/W), 24% less power — Useful beats Idle by +30% per ΔW.</text>',
         # Big 3-card hero strip
         '  <g transform="translate(44, 94)">',
         '    <rect x="0" y="0" width="356" height="82" rx="14" fill="#131c2e" stroke="#065f46"/>',
         '    <text x="20" y="26" class="sans" font-size="12" font-weight="700" fill="#34d399">USEFUL PoUW PER 64K PROMPT</text>',
-        f'    <text x="20" y="62" class="mono" font-size="28" font-weight="700" fill="#34d399">{float(t_v33["cluster_fp8_tflops"]):.0f} TF</text>',
-        f'    <text x="155" y="60" class="sans" font-size="14" fill="#cbd5e1">up from {float(t_v01["cluster_fp8_tflops"]):.0f} TF (10×)</text>',
+        f'    <text x="20" y="62" class="mono" font-size="28" font-weight="700" fill="#34d399">{float(t_v35["cluster_fp8_tflops"]):.0f} TF</text>',
+        f'    <text x="152" y="60" class="sans" font-size="13.5" fill="#cbd5e1">up from {float(t_v01["cluster_fp8_tflops"]):.0f} TF (12.7×)</text>',
         '    <rect x="378" y="0" width="356" height="82" rx="14" fill="#131c2e" stroke="#581c87"/>',
-        '    <text x="398" y="26" class="sans" font-size="12" font-weight="700" fill="#c084fc">4-SPARK POWER (2190 MHz LOCK)</text>',
-        '    <text x="398" y="62" class="mono" font-size="28" font-weight="700" fill="#f3e8ff">-24%</text>',
-        '    <text x="492" y="60" class="sans" font-size="14" fill="#cbd5e1">(-38 W to -57 W everywhere)</text>',
+        '    <text x="398" y="26" class="sans" font-size="12" font-weight="700" fill="#c084fc">USEFUL HASHRATE / TOTAL WATT</text>',
+        f'    <text x="398" y="62" class="mono" font-size="26" font-weight="700" fill="#f3e8ff">{v35_tf_w:.3f} TF/W</text>',
+        f'    <text x="580" y="60" class="mono" font-size="14" font-weight="700" fill="#34d399">{tf_w_gain:+.0f}% vs v0.2</text>',
         '    <rect x="756" y="0" width="356" height="82" rx="14" fill="#131c2e" stroke="#78350f"/>',
-        '    <text x="776" y="26" class="sans" font-size="12" font-weight="700" fill="#fbbf24">USEFUL vs USELESS PER EXTRA WATT</text>',
-        '    <text x="776" y="62" class="mono" font-size="24" font-weight="700" fill="#fef3c7">2.24 vs 1.72</text>',
-        '    <text x="975" y="60" class="mono" font-size="13" font-weight="700" fill="#34d399">+30% TF/ΔW</text>',
+        '    <text x="776" y="26" class="sans" font-size="12" font-weight="700" fill="#fbbf24">LIVE V3 TMA IDLE EFFICIENCY (75W)</text>',
+        f'    <text x="776" y="62" class="mono" font-size="25" font-weight="700" fill="#fef3c7">{idle_v34["tops_per_w"]:.3f} TOP/W</text>',
+        f'    <text x="978" y="60" class="mono" font-size="13" font-weight="700" fill="#34d399">{idle_v34["cluster_tmac_s"]:.0f} T-MAC/s</text>',
         '  </g>',
-        # Left card: Hashrate per Extra Watt + Power Drop
+        # Left card: Hashrate per Extra Watt
         '  <rect x="44" y="198" width="540" height="264" rx="14" fill="#111827" stroke="#1e293b"/>',
         '  <text x="68" y="230" class="sans" font-size="16" font-weight="700" fill="#f8fafc">Energy Efficiency: Useful vs Useless (TF/s per Extra Watt ↑)</text>',
     ]
 
     eff_bars = [
         ("Useless Idle (c=1)", 1.72, "#64748b", "1.72 TF/s per ΔW"),
-        ("Useless Idle (max)", 1.92, "url(#amberGrad)", "1.92 TF/s per ΔW"),
+        ("Useless V3 TMA ★", float(idle_v34["tops_per_dw"]), "url(#amberGrad)", f"{idle_v34['tops_per_dw']:.2f} TOP/s per ΔW (v0.3.4)"),
         ("Useful AI (c=8 pf)", 2.19, "url(#skyGrad)", "2.19 TF/s per ΔW"),
         ("Useful AI (c=1) ★", 2.24, "url(#emGrad)", "2.24 TF/s per ΔW (+30%!)"),
     ]
@@ -212,19 +217,18 @@ def write_efficiency_chart() -> None:
         w = val * scl
         p.append(f'  <text x="200" y="{y + 18}" class="sans" font-size="13" font-weight="700" fill="#f8fafc" text-anchor="end">{lbl}</text>')
         p.append(f'  <rect x="{xl:.1f}" y="{y + 2}" width="{w:.1f}" height="24" rx="5" fill="{fill}"/>')
-        tc = "#34d399" if "★" in lbl else "#e2e8f0"
+        tc = "#34d399" if "Useful AI (c=1)" in lbl else ("#fbbf24" if "TMA" in lbl else "#e2e8f0")
         p.append(f'  <text x="{xl + w + 10:.1f}" y="{y + 19}" class="mono" font-size="12.5" font-weight="700" fill="{tc}">{txt}</text>')
-    p.append('  <text x="68" y="446" class="sans" font-size="12" fill="#94a3b8">Per total Watt, v0.3.3 also jumped +20% (0.165 → 0.198 TF/s/W on c=8 prefill).</text>')
+    p.append(f'  <text x="68" y="446" class="sans" font-size="12" fill="#94a3b8">Per total Watt, c=8 prefill jumped +{tf_w_gain:.0f}% (0.165 → {v35_tf_w:.3f} TF/s/W with Shared FP8!).</text>')
 
-    # Right card: Peak Idle Kernel + Power Drop
+    # Right card: Cluster Power Drop + Unified Idle Ceiling
     p.append('  <rect x="616" y="198" width="540" height="264" rx="14" fill="#111827" stroke="#1e293b"/>')
-    p.append('  <text x="640" y="230" class="sans" font-size="16" font-weight="700" fill="#f8fafc">Cluster Power Drop (Watts ↓) &amp; Peak Idle Ceiling (TOP/s ↑)</text>')
+    p.append('  <text x="640" y="230" class="sans" font-size="16" font-weight="700" fill="#f8fafc">Cluster Power Drop (Watts ↓) &amp; Live Idle Jump (TOP/s ↑)</text>')
 
-    # Top half of right card: 2 power comparisons (Before -> After)
-    p.append('  <text x="640" y="258" class="sans" font-size="12.5" font-weight="700" fill="#c084fc">4-Spark Cluster Power: v0.2 → v0.3.3 (Uniform 2190 MHz)</text>')
+    p.append('  <text x="640" y="258" class="sans" font-size="12.5" font-weight="700" fill="#c084fc">4-Spark Cluster Power: v0.2 → v0.3.5 (Uniform 2190 MHz)</text>')
     pw_rows = [
-        ("c=8 Chat", float(c_on_m["power"]["cluster_avg_w"]), float(c_33_m["power"]["cluster_avg_w"])),
-        ("c=8 Prefill", float(c_on_p["power"]["cluster_avg_w"]), float(c_33_p["power"]["cluster_avg_w"])),
+        ("c=8 Chat", float(c_on_m["power"]["cluster_avg_w"]), float(c_35_m["power"]["cluster_avg_w"])),
+        ("c=8 Prefill", float(c_on_p["power"]["cluster_avg_w"]), float(c_35_p["power"]["cluster_avg_w"])),
     ]
     xr2, scw = 735.0, 270.0 / 250.0
     for i, (lbl, w_old, w_new) in enumerate(pw_rows):
@@ -233,22 +237,23 @@ def write_efficiency_chart() -> None:
         p.append(f'  <rect x="{xr2:.1f}" y="{y}" width="{w_old*scw:.1f}" height="14" rx="3" fill="#64748b"/>')
         p.append(f'  <text x="{xr2 + w_old*scw + 8:.1f}" y="{y + 11.5}" class="mono" font-size="11.5" fill="#94a3b8">{w_old:.0f} W</text>')
         p.append(f'  <rect x="{xr2:.1f}" y="{y + 17}" width="{w_new*scw:.1f}" height="15" rx="3" fill="url(#purpGrad)"/>')
-        p.append(f'  <text x="{xr2 + w_new*scw + 8:.1f}" y="{y + 29}" class="mono" font-size="12" font-weight="700" fill="#34d399">{w_new:.0f} W (-24%)</text>')
+        pct_d = (w_new / w_old - 1.0) * 100.0
+        p.append(f'  <text x="{xr2 + w_new*scw + 8:.1f}" y="{y + 29}" class="mono" font-size="12" font-weight="700" fill="#34d399">{w_new:.0f} W ({pct_d:.0f}%)</text>')
 
-    # Bottom half of right card: Unified Idle Ceiling (TOP/s = TF/s)
     p.append('  <line x1="640" y1="364" x2="1132" y2="364" stroke="#1e293b"/>')
-    p.append('  <text x="640" y="387" class="sans" font-size="12.5" font-weight="700" fill="#fbbf24">Idle Mining Ceiling (4× Cluster, Unified TOP/s = TF/s Scale)</text>')
+    p.append('  <text x="640" y="387" class="sans" font-size="12.5" font-weight="700" fill="#fbbf24">Live 75W V3 Idle &amp; V4 TMA Ceiling (Unified TOP/s = TF/s)</text>')
     id_rows = [
-        ("v0.2 V3 Idle", 536, "#64748b", "536 TOP/s"),
-        ("v0.3.3 V4 TMA ★", 834, "url(#emGrad)", "834 TF/s (+56%!)"),
+        ("v0.3.3 V3 (75W)", 463, "#64748b", "463 TOP/s (232 T-MAC/s)"),
+        ("v0.3.4 V3 TMA ★", float(idle_v34["cluster_tops_s"]), "url(#amberGrad)", f"{idle_v34['cluster_tops_s']:.0f} TOP/s (+18.7% live!)"),
+        ("v0.3.4 V4 TMA ★", 834, "url(#emGrad)", "834 TF/s (4× peak)"),
     ]
-    sci = 260.0 / 900.0
+    sci = 235.0 / 900.0
     for i, (lbl, val, fill, txt) in enumerate(id_rows):
-        y = 398 + i * 28
-        p.append(f'  <text x="750" y="{y + 14}" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">{lbl}</text>')
-        p.append(f'  <rect x="762" y="{y + 2}" width="{val*sci:.1f}" height="16" rx="4" fill="{fill}"/>')
-        tc = "#34d399" if "★" in lbl else "#cbd5e1"
-        p.append(f'  <text x="{762 + val*sci + 8:.1f}" y="{y + 14.5}" class="mono" font-size="12" font-weight="700" fill="{tc}">{txt}</text>')
+        y = 396 + i * 22
+        p.append(f'  <text x="750" y="{y + 12}" class="sans" font-size="11.5" font-weight="700" fill="#f8fafc" text-anchor="end">{lbl}</text>')
+        p.append(f'  <rect x="762" y="{y + 1}" width="{val*sci:.1f}" height="13" rx="3" fill="{fill}"/>')
+        tc = "#34d399" if "V4" in lbl else ("#fbbf24" if "V3 TMA" in lbl else "#cbd5e1")
+        p.append(f'  <text x="{762 + val*sci + 8:.1f}" y="{y + 12}" class="mono" font-size="11" font-weight="700" fill="{tc}">{txt}</text>')
 
     p.append("</svg>")
     OUT_EFF.write_text("\n".join(p) + "\n")

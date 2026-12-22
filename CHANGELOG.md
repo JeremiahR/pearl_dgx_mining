@@ -5,6 +5,30 @@ For standalone shareable release pages with embedded charts and interpretation g
 
 ---
 
+## [Unreleased — Staged & Silicon-Verified Point Releases (`v0.3.4` → `v0.4.1`)]
+
+### Staged `v0.3.4` — Production 3-Stage TMA 2D & KPI Regression Suite ([`docs/releases/v0.3.4.md`](docs/releases/v0.3.4.md))
+- **Production 3-Stage `48 KB` TMA 2D (`SWIZZLE_64B`) in Pearl V3 & V4 (`pearl/include/pearl_tma.cuh`, `pearl/src/pearl_gemm_sm121.cu`, `pearl/src/pearl_v3_sm121.cu`):**
+  - Live 4-Spark V3 mainnet idle (`75%` / `75 W` cap @ `2190 MHz`) jumped **`+18.7%`** (`231.5 → 274.7 T-MAC/s` = `549.5 TOP/s`) at a **new all-time efficiency record of `1.829 TOP/s per Watt` (`2.095 TOP/s per ΔW`, `+10.2%`)**.
+  - Quiet-GPU V3 fused E2E jumped **`+15.5%`** (`245.6 → 283.6 T-MAC/s` 4×; `95.07 T-MAC/s` GEMM), V4 full E2E jumped **`+13.9%`** (`554 → 631 TF/s` 4×), 100% Plonky2 ZK-STARK verified.
+  - Combined with `DSGB10_PF_SH_OVERLAP=1` + `DSGB10_PF_IDX_OVERLAP=1`, beat Control on **every TTFT (`-49 ms` on 64K), `C=1`, `C=8` mixed (`-4.8 s` medTTFT), and `C=8` prefill (`9,808 ptok/s`) at lower power** (`DSGB10_CERT_FP4=8` and `DSGB10_AR_FUSE_RS=11` empirically rejected by gate).
+- **Automated KPI Ledger & Regression Gate (`scripts/kpi_ledger.py`, `scripts/bench_kpi_suite.py`, `scripts/test_kpi_suite.py`, `benchmarks/kpi_ledger.json`):** 10/10 unit tests PASS.
+- **Standalone 0-ULP `ds41f` L1 Prefill TMA Verifier (`experiments/tma_sm121/bench_prefill_fp8_tma.cu`):** Hybrid 2D(A)+4D-L1(B) TMA verified `0` bit mismatches (`+9.1%` to `+19.4%` speedup).
+
+### Staged `v0.3.5` — Shared FP8 Expert `[w1;w3]` PoUW & Native `mxf4` Study ([`docs/releases/v0.3.5.md`](docs/releases/v0.3.5.md))
+- **Shared FP8 Expert PoUW (`PEARL_INFER_SHARED=1`, `sh13=20`, zero extra weight VRAM):** Dual-pointer non-owning `[sh_w1; sh_w3]` (`1152×5120`) + fused SwiGLU boosts useful FP8 PoUW **`+25.3%`** (`308.6 → 386.7 TF` per 64K prompt; `36.5 → 43.9 TF/s` on `c=8` prefill), lifting **Useful Hashrate per Total Watt to a new record `0.2432 TF/s/W` (`+47.6%` vs `v0.2.0`!)** while running `c=1` (`17.8 s`) and `c=8` mixed (`153.0 s`) faster than `v0.3.4`.
+- **Track 4 Native `mxf4`/`mxf8f6f4` `gemv_fp4` Study (`experiments/mxf4_gemv/bench_gemv_fp4_mxf4.cu`):** Proved Mia's `gemv_fp4` is already ~96% LPDDR5X DRAM-saturated (`334 µs` vs `322 µs` floor; native `mxf4`/`mxf8f6f4` reaches `306–316 µs`).
+
+### Staged `v0.4.0` — Deterministic TP=4 Cross-Session SAM Drafter & `C=1` Micro-Profiler ([`docs/releases/v0.4.0.md`](docs/releases/v0.4.0.md))
+- **Cross-Session SAM (`experiments/c1_tree_ibgda/sam_cross_session.h`, `scripts/patch_ds41f_sam.py`, `DSGB10_COPY_SAM=1`, `DSGB10_COPY_SHARED=16`):** Two-bank `57 MiB` fixed-arena GSAM (`0` hot-path heap allocs, `0.44 µs` lookup, hardware-checked `Cmd::sam_hash` across ranks 0..3) delivered **`+6.1%` faster live `C=4` concurrent coding (`143.4 → 152.2 ctok/s`)** and **`+57.6%` faster live repeated-turn generation (`58.7 → 92.5 tok/s`)** with zero rank divergence.
+- **`C=1` Decode Micro-Profiler (`scripts/profile_c1_decode.py`):** Per-row latency slope, draft histogram, turn breakdown, and SAM telemetry parser (`--self-test` PASS).
+
+### Staged `v0.4.1` — PearlQuant `E8-3bit + RHT` Live Cold Session Store & 128K–1M Indexer ([`docs/releases/v0.4.1.md`](docs/releases/v0.4.1.md))
+- **Live Cold Session Store Codec (`experiments/kv_e8/e8_session_codec.cuh`, `scripts/patch_ds41f_e8_spill.py`, `DSGB10_SPILL_E8=1`):** Compressed live 16K coding sessions on disk **`53.6 → 25.1 MiB` (`2.13×`)** and short sessions **`9.3 → 4.9 MiB` (`1.91×`)**, reloaded cleanly across restart (`DSGB10E8` backward-compatible with `DSGB10K1`), and unspilled `15,360` cached tokens on GPU in `328 ms` with zero errors.
+- **128K–1M Indexer Recall-Parity (`experiments/kv_e8/bench_e8_session_and_indexer.cu`):** `E8-3bit` (`50 B/key`) beat `dsgb10` `MXFP4` (`68 B/key`) on **every axis**: **`89.89%` vs `82.71%` Top-512 recall @ 128K (`7.06×` faster, `7.8 µs`)**, **`85.16%` vs `78.47%` @ 512K (`8.08×` faster, `24.3 µs`, `540 GB/s`)**, **`83.98%` vs `75.05%` @ 1M (`3.89×` faster)**.
+
+---
+
 ## [0.3.3] — 2026-12-22
 
 ### Added — Uniform `2190 MHz` (`-24%` Power) Isolated A/B, `122.5 tok/s` 64K Record, 3 GB10 `sm_121a` Experimental Tracks & Dedicated Release Pages

@@ -1,0 +1,13 @@
+{
+  "label": "ab_ctrl_tma0_100",
+  "pct": 100,
+  "duration_s": 18.38,
+  "cluster_tmac_s": 177.45,
+  "cluster_tmac_s_integrated": 165.09,
+  "cluster_tops_s": 354.9,
+  "cluster_avg_w": 226.02,
+  "cluster_peak_w": 292.23,
+  "max_temp_c": 75.6,
+  "tops_per_w": 1.57,
+  "tops_per_dw": 1.89
+}

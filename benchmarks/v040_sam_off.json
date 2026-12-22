@@ -1,0 +1,70 @@
+{
+  "label": "v040_sam_off",
+  "prime_a": {
+    "prompt_tokens": 7644,
+    "completion_tokens": 48,
+    "ttft_ms": 1085.3,
+    "ttlt_ms": 1612.0,
+    "decode_tps": 91.1,
+    "sha16": "10adffa350b30254",
+    "preview": "This script is a zero-dependency Python watchdog daemon that polls GPU temperature, power, and memory across a 4-node DG"
+  },
+  "edit_b": {
+    "prompt_tokens": 4097,
+    "completion_tokens": 768,
+    "ttft_ms": 600.2,
+    "ttlt_ms": 4619.5,
+    "decode_tps": 191.1,
+    "sha16": "583b39e970b60982",
+    "preview": "```python\n    def __init__(\n        self,\n        profile: str = \"med\",\n        deadband_low_c: float = 2.5,\n        dea"
+  },
+  "prime_c1": {
+    "prompt_tokens": 5647,
+    "completion_tokens": 16,
+    "ttft_ms": 892.0,
+    "ttlt_ms": 1085.0,
+    "decode_tps": 82.9,
+    "sha16": "f8a2934ee7bd57ad",
+    "preview": "The user shared a reference file and asked me to reply with OK. Simple acknowledgment"
+  },
+  "c4_wall_s": 14.28,
+  "c4_agg_tps": 143.4,
+  "c4_res": [
+    {
+      "prompt_tokens": 2697,
+      "completion_tokens": 512,
+      "ttft_ms": 488.3,
+      "ttlt_ms": 10823.6,
+      "decode_tps": 49.5,
+      "sha16": "9240e55bc82b6dd4",
+      "preview": "```python\n# worker 0\n#!/usr/bin/env python3\n\"\"\"Lightweight, zero-dependency Peryn Stratum -> Pearl Miner JSON-RPC 2.0 ga"
+    },
+    {
+      "prompt_tokens": 2697,
+      "completion_tokens": 512,
+      "ttft_ms": 2384.7,
+      "ttlt_ms": 12124.9,
+      "decode_tps": 52.6,
+      "sha16": "6c0f56ec5cc46c40",
+      "preview": "```python\n# worker 1\n#!/usr/bin/env python3\n\"\"\"Lightweight, zero-dependency Peryn Stratum -> Pearl Miner JSON-RPC 2.0 ga"
+    },
+    {
+      "prompt_tokens": 2697,
+      "completion_tokens": 512,
+      "ttft_ms": 4360.2,
+      "ttlt_ms": 12978.2,
+      "decode_tps": 59.4,
+      "sha16": "84b5b6b9a8882d1e",
+      "preview": "```python\n# worker 2\n#!/usr/bin/env python3\n\"\"\"Lightweight, zero-dependency Peryn Stratum -> Pearl Miner JSON-RPC 2.0 ga"
+    },
+    {
+      "prompt_tokens": 2697,
+      "completion_tokens": 512,
+      "ttft_ms": 5643.2,
+      "ttlt_ms": 14277.1,
+      "decode_tps": 59.3,
+      "sha16": "28270fc79a3a4fd0",
+      "preview": "```python\n# worker 3\n#!/usr/bin/env python3\n\"\"\"Lightweight, zero-dependency Peryn Stratum -> Pearl Miner JSON-RPC 2.0 ga"
+    }
+  ]
+}

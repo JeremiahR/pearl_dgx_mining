@@ -353,6 +353,350 @@
         "gate_verdict": "KEEP"
       },
       "notes": "v0.3.3: Isolated :8899 lossless @ uniform 2190 MHz (-24% W), 122.5 tok/s 64K record, 3-stage TMA 2D."
+    },
+    {
+      "id": "v034_p0_all5",
+      "timestamp": "2026-12-22T11:49:18Z",
+      "ts": 1797940158,
+      "git_commit": "74253d2",
+      "is_baseline": false,
+      "env_knobs": {
+        "DSGB10_CERT_FP4": "8 DSGB10_COPY_SHARED=16 DSGB10_PF_SH_OVERLAP=1 DSGB10_PF_IDX_OVERLAP=1 DSGB10_AR_FUSE_RS=11"
+      },
+      "sources": {
+        "e2e": "benchmarks/v034_p0_all5_e2e_1024.json",
+        "concurrent": "benchmarks/v034_p0_all5_concurrent.json"
+      },
+      "tier_hashes": {
+        "minimal": {
+          "sha256": "d25ae7f786e01af8",
+          "prompt_tokens": 74,
+          "completion_tokens": 1024
+        },
+        "12k_code": {
+          "sha256": "cdc807db65f88c9e",
+          "prompt_tokens": 17931,
+          "completion_tokens": 1024
+        },
+        "25k_code": {
+          "sha256": "c5ddb590ec83fd1e",
+          "prompt_tokens": 34659,
+          "completion_tokens": 1024
+        },
+        "64k_code": {
+          "sha256": "2e759e8dfe27ec48",
+          "prompt_tokens": 82409,
+          "completion_tokens": 1024
+        }
+      },
+      "kpis": {
+        "e2e_ttft_ov_pct": 7.34,
+        "e2e_ttlt_ov_pct": 5.27,
+        "c1_64k_tps": 113.9,
+        "c1_12k_tps": 97.3,
+        "c1_25k_tps": 103.4,
+        "c1_min_tps": 117.0,
+        "c1_mean_code_tps": 104.87,
+        "c8_mixed_ctps": 54.3,
+        "c8_mixed_wall_s": 150.73,
+        "c8_prefill_ptps": 9653.0,
+        "c8_prefill_wall_s": 57.4,
+        "useful_64k_tf": 307.47,
+        "useful_c8_pf_tfs": 35.96,
+        "useless_v3_tmac_s": null,
+        "useless_v4_tfs": null,
+        "pwr_idle_w": 40.44,
+        "pwr_c1_w": 129.44,
+        "pwr_c8_mix_w": 120.85,
+        "pwr_c8_pf_w": 182.57,
+        "useful_tfs_per_total_w": 0.197,
+        "useful_tfs_per_dw": null,
+        "useless_tops_per_w": null,
+        "useless_tops_per_dw": null,
+        "lossless_parity_ok": true,
+        "zk_proof_ok": true,
+        "gate_verdict": "REGRESSION"
+      },
+      "notes": "REJECT: CERT_FP4=8 bound 4.1x wider -> BF16 fallbacks (+1.5-3.1ms/step)",
+      "gate_summary": {
+        "baseline_id": "v0.3.3",
+        "tolerance_pct": 1.5,
+        "verdict": "REGRESSION",
+        "regressions": [
+          "e2e_ttlt_ov_pct",
+          "c1_64k_tps",
+          "c1_12k_tps",
+          "c1_25k_tps",
+          "c1_min_tps",
+          "c1_mean_code_tps",
+          "pwr_idle_w",
+          "pwr_c1_w",
+          "pwr_c8_mix_w",
+          "pwr_c8_pf_w"
+        ],
+        "improvements": [],
+        "hard_failures": []
+      }
+    },
+    {
+      "id": "ab_ctrl_tma0",
+      "timestamp": "2026-12-22T12:29:06Z",
+      "ts": 1797942546,
+      "git_commit": "65adc7c",
+      "is_baseline": false,
+      "env_knobs": {
+        "PEARL_TMA": "0 PEARL_INFER_SHARED=0"
+      },
+      "sources": {
+        "e2e": "benchmarks/ab_ctrl_tma0_e2e.json",
+        "concurrent": "benchmarks/ab_ctrl_tma0_conc.json",
+        "idle_v3": "benchmarks/ab_ctrl_tma0_idle75.json"
+      },
+      "tier_hashes": {
+        "minimal": {
+          "sha256": "249da47154be26e5",
+          "prompt_tokens": 74,
+          "completion_tokens": 1024
+        },
+        "12k_code": {
+          "sha256": "f712fbf6f071ee89",
+          "prompt_tokens": 17992,
+          "completion_tokens": 1024
+        },
+        "25k_code": {
+          "sha256": "ec33b22038856cd0",
+          "prompt_tokens": 35731,
+          "completion_tokens": 1024
+        },
+        "64k_code": {
+          "sha256": "853e5fcd991b78a8",
+          "prompt_tokens": 82734,
+          "completion_tokens": 1024
+        }
+      },
+      "kpis": {
+        "e2e_ttft_ov_pct": 7.63,
+        "e2e_ttlt_ov_pct": 1.59,
+        "c1_64k_tps": 122.0,
+        "c1_12k_tps": 108.9,
+        "c1_25k_tps": 109.5,
+        "c1_min_tps": 125.2,
+        "c1_mean_code_tps": 113.47,
+        "c8_mixed_ctps": 51.8,
+        "c8_mixed_wall_s": 156.13,
+        "c8_prefill_ptps": 9756.9,
+        "c8_prefill_wall_s": 58.55,
+        "useful_64k_tf": 308.69,
+        "useful_c8_pf_tfs": 36.33,
+        "useless_v3_tmac_s": 231.46,
+        "useless_v4_tfs": null,
+        "pwr_idle_w": 39.96,
+        "pwr_c1_w": 129.34,
+        "pwr_c8_mix_w": 119.77,
+        "pwr_c8_pf_w": 183.31,
+        "useful_tfs_per_total_w": 0.1982,
+        "useful_tfs_per_dw": null,
+        "useless_tops_per_w": 1.66,
+        "useless_tops_per_dw": null,
+        "lossless_parity_ok": true,
+        "zk_proof_ok": true,
+        "gate_verdict": "REGRESSION"
+      },
+      "notes": "Zero-drift control on current prompt snapshot (TMA=0)",
+      "gate_summary": {
+        "baseline_id": "v0.3.3",
+        "tolerance_pct": 1.5,
+        "verdict": "REGRESSION",
+        "regressions": [
+          "c1_25k_tps",
+          "c8_mixed_ctps",
+          "c8_mixed_wall_s",
+          "pwr_idle_w",
+          "pwr_c1_w",
+          "pwr_c8_pf_w"
+        ],
+        "improvements": [
+          "c1_12k_tps",
+          "c8_prefill_ptps",
+          "useful_c8_pf_tfs"
+        ],
+        "hard_failures": []
+      }
+    },
+    {
+      "id": "v034_tma1",
+      "timestamp": "2026-12-22T12:29:06Z",
+      "ts": 1797942546,
+      "git_commit": "65adc7c",
+      "is_baseline": false,
+      "env_knobs": {
+        "PEARL_TMA": "1 PEARL_INFER_SHARED=0 DSGB10_PF_SH_OVERLAP=1 DSGB10_PF_IDX_OVERLAP=1"
+      },
+      "sources": {
+        "e2e": "benchmarks/v034_tma1_e2e.json",
+        "concurrent": "benchmarks/v034_tma1_conc.json",
+        "idle_v3": "benchmarks/v034_tma1_idle75.json"
+      },
+      "tier_hashes": {
+        "minimal": {
+          "sha256": "fab969ab105a0bb1",
+          "prompt_tokens": 74,
+          "completion_tokens": 1024
+        },
+        "12k_code": {
+          "sha256": "fdaf8a55277b54f8",
+          "prompt_tokens": 17994,
+          "completion_tokens": 1024
+        },
+        "25k_code": {
+          "sha256": "eb6cbfdaf0d3b56c",
+          "prompt_tokens": 35733,
+          "completion_tokens": 1024
+        },
+        "64k_code": {
+          "sha256": "354c528eeb921938",
+          "prompt_tokens": 82736,
+          "completion_tokens": 1024
+        }
+      },
+      "kpis": {
+        "e2e_ttft_ov_pct": 6.93,
+        "e2e_ttlt_ov_pct": 6.41,
+        "c1_64k_tps": 111.3,
+        "c1_12k_tps": 104.4,
+        "c1_25k_tps": 100.1,
+        "c1_min_tps": 127.9,
+        "c1_mean_code_tps": 105.27,
+        "c8_mixed_ctps": 52.7,
+        "c8_mixed_wall_s": 155.43,
+        "c8_prefill_ptps": 9808.3,
+        "c8_prefill_wall_s": 58.25,
+        "useful_64k_tf": 308.62,
+        "useful_c8_pf_tfs": 36.52,
+        "useless_v3_tmac_s": 274.73,
+        "useless_v4_tfs": null,
+        "pwr_idle_w": 39.08,
+        "pwr_c1_w": 128.49,
+        "pwr_c8_mix_w": 119.56,
+        "pwr_c8_pf_w": 182.17,
+        "useful_tfs_per_total_w": 0.2005,
+        "useful_tfs_per_dw": null,
+        "useless_tops_per_w": 1.829,
+        "useless_tops_per_dw": null,
+        "lossless_parity_ok": true,
+        "zk_proof_ok": true,
+        "gate_verdict": "REGRESSION"
+      },
+      "notes": "v0.3.4 KEEP: +18.7% live V3 TMA (274.7 T-MAC/s @ 1.829 TOP/s/W!), faster TTFT & C=1/C=8 at lower W",
+      "gate_summary": {
+        "baseline_id": "ab_ctrl_tma0",
+        "tolerance_pct": 1.5,
+        "verdict": "REGRESSION",
+        "regressions": [
+          "e2e_ttlt_ov_pct",
+          "c1_64k_tps",
+          "c1_12k_tps",
+          "c1_25k_tps",
+          "c1_mean_code_tps"
+        ],
+        "improvements": [
+          "c1_min_tps",
+          "c8_mixed_ctps",
+          "useless_v3_tmac_s",
+          "pwr_idle_w",
+          "useless_tops_per_w"
+        ],
+        "hard_failures": []
+      }
+    },
+    {
+      "id": "v035_shared",
+      "timestamp": "2026-12-22T12:29:06Z",
+      "ts": 1797942546,
+      "git_commit": "65adc7c",
+      "is_baseline": false,
+      "env_knobs": {
+        "PEARL_TMA": "1 PEARL_INFER_SHARED=1 DSGB10_PF_SH_OVERLAP=1 DSGB10_PF_IDX_OVERLAP=1"
+      },
+      "sources": {
+        "e2e": "benchmarks/v035_shared_e2e.json",
+        "concurrent": "benchmarks/v035_shared_conc.json",
+        "idle_v3": "benchmarks/v034_tma1_idle75.json"
+      },
+      "tier_hashes": {
+        "minimal": {
+          "sha256": "9907fdd86285ca98",
+          "prompt_tokens": 74,
+          "completion_tokens": 1024
+        },
+        "12k_code": {
+          "sha256": "e6f86015272ce004",
+          "prompt_tokens": 17994,
+          "completion_tokens": 1024
+        },
+        "25k_code": {
+          "sha256": "61d77aa193025686",
+          "prompt_tokens": 35733,
+          "completion_tokens": 1024
+        },
+        "64k_code": {
+          "sha256": "122cf8e4ed29716c",
+          "prompt_tokens": 82736,
+          "completion_tokens": 1024
+        }
+      },
+      "kpis": {
+        "e2e_ttft_ov_pct": 12.22,
+        "e2e_ttlt_ov_pct": 6.18,
+        "c1_64k_tps": 116.5,
+        "c1_12k_tps": 100.4,
+        "c1_25k_tps": 117.4,
+        "c1_min_tps": 128.1,
+        "c1_mean_code_tps": 111.43,
+        "c8_mixed_ctps": 53.6,
+        "c8_mixed_wall_s": 152.96,
+        "c8_prefill_ptps": 9413.6,
+        "c8_prefill_wall_s": 60.69,
+        "useful_64k_tf": 386.73,
+        "useful_c8_pf_tfs": 43.93,
+        "useless_v3_tmac_s": 274.73,
+        "useless_v4_tfs": null,
+        "pwr_idle_w": 39.98,
+        "pwr_c1_w": 130.22,
+        "pwr_c8_mix_w": 121.07,
+        "pwr_c8_pf_w": 180.64,
+        "useful_tfs_per_total_w": 0.2432,
+        "useful_tfs_per_dw": null,
+        "useless_tops_per_w": 1.829,
+        "useless_tops_per_dw": null,
+        "lossless_parity_ok": true,
+        "zk_proof_ok": true,
+        "gate_verdict": "REGRESSION"
+      },
+      "notes": "v0.3.5 KEEP: +25.3% useful FP8 (386.7 TF / 43.9 TF/s / 0.243 TF/s/W!), faster c=1 (17.8s) & c=8 mix (153.0s)!",
+      "gate_summary": {
+        "baseline_id": "v034_tma1",
+        "tolerance_pct": 1.5,
+        "verdict": "REGRESSION",
+        "regressions": [
+          "e2e_ttft_ov_pct",
+          "c1_12k_tps",
+          "c8_prefill_ptps",
+          "c8_prefill_wall_s",
+          "pwr_idle_w"
+        ],
+        "improvements": [
+          "c1_64k_tps",
+          "c1_25k_tps",
+          "c1_mean_code_tps",
+          "c8_mixed_ctps",
+          "c8_mixed_wall_s",
+          "useful_64k_tf",
+          "useful_c8_pf_tfs",
+          "useful_tfs_per_total_w"
+        ],
+        "hard_failures": []
+      }
     }
   ]
 }

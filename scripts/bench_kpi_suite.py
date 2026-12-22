@@ -676,6 +676,7 @@ def run_isolated_ab(
             ("Stop isolated cluster (./stop.sh)", ["/usr/bin/bash", str(root / "stop.sh")], 120.0),
             ("Stop ds41f-bench.service", ["systemctl", "--user", "stop", "ds41f-bench.service"], 60.0),
             ("Reset failed ds41f-bench.service", ["systemctl", "--user", "reset-failed", "ds41f-bench.service"], 15.0),
+            ("Reset failed ds41f-1214.service", ["systemctl", "--user", "reset-failed", "ds41f-1214.service"], 15.0),
             ("Start production ds41f-1214.service", ["systemctl", "--user", "start", "ds41f-1214.service"], 300.0),
             ("Start spark-cluster-watchdog.timer", ["systemctl", "--user", "start", "spark-cluster-watchdog.timer"], 20.0),
             (f"Restore pearl-ctl.sh profile {restore_profile}", [str(pearl_ctl), "profile", restore_profile], 15.0),
