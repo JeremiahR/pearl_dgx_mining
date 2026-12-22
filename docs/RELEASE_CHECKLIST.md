@@ -20,8 +20,8 @@ Track and chart all KPIs on every release where inference or mining kernels chan
 1. **Verify & Commit Raw Benchmarks (`benchmarks/`):**
    - Run clean, reproducible benchmarks (quiet-GPU microbenchmarks + isolated `:8899` A/B when touching inference) and commit raw JSON traces in [`benchmarks/`](../benchmarks/).
    - Run all unit tests (`test_pearl_watchdog.py`, `test_peryn_gateway.py`) and CUDA/Rust consensus tests (`test_pearl_v3_e2e`, `test_pearl_v4_e2e --zk`) as applicable.
-2. **Regenerate the 5-KPI Multi-Release Progression Chart (`assets/release-progression.svg`):**
-   - Update [`scripts/gen_release_charts.py`](../scripts/gen_release_charts.py) with the new release's measured JSONs and run `python3 scripts/gen_release_charts.py`.
+2. **Regenerate the Two Clean Progression Charts (`assets/release-progression.svg` & `assets/efficiency-progression.svg`):**
+   - Update [`scripts/gen_release_charts.py`](../scripts/gen_release_charts.py) with the new release's measured JSONs and run `python3 scripts/gen_release_charts.py`. Keep both charts airy and 3-second-readable (big numbers, 2 cards per image, zero mixed axes).
    - Add a dedicated release SVG chart in `assets/` whenever a release introduces a major new benchmark dimension.
 3. **Write Dedicated Shareable Release Page (`docs/releases/vX.Y.Z.md`):**
    - **REQUIRED: Plain-English Interpretability Section** (*"What This Means in Plain English"*) right at the top — zero unexplained jargon, explaining what changed for a human user/operator, why the hardware behaved that way, and any tradeoffs.

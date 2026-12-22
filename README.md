@@ -19,7 +19,8 @@
 
 ### Multi-Release Progression (`Stock Mia` vs `Mining OFF` vs `v0.1.0 → v0.3.3`)
 
-![Multi-Release Progression: Stock Mia vs Optimized OFF vs v0.1.0 through v0.3.3](assets/release-progression.svg)
+![AI Speed and End-to-End Mining Overhead](assets/release-progression.svg)
+![Mining Output, Power Savings and Hashrate per Watt](assets/efficiency-progression.svg)
 
 ---
 

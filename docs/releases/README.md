@@ -4,7 +4,8 @@ Shareable, standalone release pages for every milestone of **`pearl_dgx_mining`*
 
 Every release page includes a **Plain-English Guide**, committed benchmark JSONs, and visual comparisons against Stock Mia and Mining-OFF baselines (see [`docs/RELEASE_CHECKLIST.md`](../RELEASE_CHECKLIST.md)).
 
-![Multi-Release Progression: Stock Mia vs Optimized OFF vs v0.1.0 through v0.3.3](../../assets/release-progression.svg)
+![AI Speed and End-to-End Mining Overhead](../../assets/release-progression.svg)
+![Mining Output, Power Savings and Hashrate per Watt](../../assets/efficiency-progression.svg)
 
 ---
 
