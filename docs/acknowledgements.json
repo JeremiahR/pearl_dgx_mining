@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-24",
+  "description": "Structured attribution registry mapping every upstream project, paper, tool, and community contribution to the specific speedups, kernel techniques, reliability fixes, and evaluations in pearl_dgx_mining (fp8dgx4).",
+  "sources": [
+    {
+      "id": "pearl-research-labs",
+      "name": "Pearl Research Labs",
+      "repo": "https://github.com/pearl-research-labs/pearl",
+      "license": "ISC / MIT",
+      "role": "Official Pearl V3/V4 PoUW consensus crates (zk-pow, pearl-blake3) and upstream CUDA/CuTeDSL/vLLM miner GPU & runtime optimizations"
+    },
+    {
+      "id": "miaai-lab",
+      "name": "MiaAI-Lab",
+      "repo": "https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks",
+      "extra_repos": [
+        "https://github.com/MiaAI-Lab/sparkDash"
+      ],
+      "license": "MIT",
+      "role": "4x DGX Spark DeepSeek-V4.1-Flash serving engine (v1.5.2 through v1.7), grouped_pq, paced decode L2 prefetch (l2pf.cu), and sparkDash benchmark/monitoring UI"
+    },
+    {
+      "id": "knapcio-ds41-fast",
+      "name": "knapcio (ds41-fast)",
+      "repo": "https://github.com/knapcio/ds41-fast",
+      "license": "MIT",
+      "role": "Independent C++/CUDA sm_121a DeepSeek-V4.1-Flash engine (v0.9.0 integrated via Mia v1.7; v0.17.0 Tier A zero-repack optimizations ported in v0.9.0 via patches/ds41-fast-tier-a.patch)"
+    },
+    {
+      "id": "blaesus-dsgb10",
+      "name": "Andy Shu (@blaesus)",
+      "repo": "https://github.com/blaesus/dsgb10",
+      "license": "MIT",
+      "role": "Original standalone C++/CUDA DeepSeek-V4.1-Flash 4x DGX Spark RoCE serving engine lineage"
+    },
+    {
+      "id": "picom-pico-dgx-ds4",
+      "name": "Patrick Moorhead (@Picom-code)",
+      "repo": "https://github.com/Picom-code/pico-dgx-ds4",
+      "license": "MIT",
+      "role": "Multi-user concurrency, 1M context, wide-step batching, copy/carryover drafting, and exact batch invariance lineage in dsgb10"
+    },
+    {
+      "id": "christopherowen",
+      "name": "Christopher Owen (@christopherowen)",
+      "repo": "https://github.com/christopherowen/dgx-spark-networking",
+      "extra_repos": [
+        "https://github.com/christopherowen/spark-ds41f",
+        "https://github.com/christopherowen/spark-ds41f-rattle"
+      ],
+      "license": "Apache-2.0 / MIT",
+      "role": "Switchless RoCE ring networking (sparknet), formal GPU memory-ordering/correctness insights, and TP=3/TP=4 switchless ring architecture"
+    },
+    {
+      "id": "tensorfold-sudoingx",
+      "name": "TensorFold & sudoingX",
+      "repo": "https://github.com/bertholomus/TensorFold",
+      "extra_repos": [
+        "https://github.com/sudoingX/dgx-spark-deepseek-v41"
+      ],
+      "role": "Paced one-block L2 prefetch design behind MiaAI-Lab l2pf.cu, which we redirected onto Pearl B'/B_peel buffers during decode"
+    },
+    {
+      "id": "nickharris808-certhead",
+      "name": "@nickharris808 (certhead)",
+      "repo": "https://github.com/nickharris808/certhead",
+      "role": "Error-bounded 0-ULP certified low-precision LM-head screening concept"
+    },
+    {
+      "id": "deepseek-ai",
+      "name": "DeepSeek AI",
+      "repo": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "extra_repos": [
+        "https://github.com/deepseek-ai/DeepSelect"
+      ],
+      "license": "MIT",
+      "role": "DeepSeek-V4.1-Flash-1214 weights, tokenizer, architecture (CED MoE, CSA2, mHC, Engram, DSpark), and DeepGEMM/DeepSelect/DeepInfer foundations"
+    },
+    {
+      "id": "nvidia-gb10",
+      "name": "NVIDIA (DGX Spark GB10 / CUDA 13.5)",
+      "repo": "https://docs.nvidia.com/dgx/dgx-spark/",
+      "role": "Blackwell sm_121a hardware (kind::mxf8f6f4 unit-scale MMA, TMA cp.async.bulk.tensor, setmaxnreg, PDL, redux.sync) and CUDA 13.5 toolchain"
+    },
+    {
+      "id": "community-auditors",
+      "name": "Community Readers & Peryn Pool",
+      "repo": "https://github.com/JeremiahR/pearl_dgx_mining",
+      "role": "Economic audit feedback (78% electricity margin fix and prl_per_day_per_tmac JSON key fix), live Peryn pool stats, and CoinMarketCap 30-day average PRL pricing feed"
+    }
+  ],
+  "attributions": [
+    {
+      "id": "v010-gb10-mxf8-pouw",
+      "release": "v0.1.0",
+      "category": "PEARL",
+      "source_id": "pearl-research-labs",
+      "upstream_ref": "zk-pow & pearl-blake3 crates; NVIDIA sm_121a kind::mxf8f6f4",
+      "lesson_or_technique": "Blackwell sm_121a 2x-rate unit-scale MXFP8 MMA (mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale) and Tensor Core BF16 peel for Pearl V3/V4 PoUW",
+      "our_implementation": [
+        "pearl/src/pearl_gemm_sm121.cu",
+        "pearl/src/pearl_ops.cu",
+        "pearl/src/pearl_v3_sm121.cu",
+        "pearl-proof-bridge/src/lib.rs"
+      ],
+      "status": "shipped"
+    },
+    {
+      "id": "v050-mia-v17-ds41fast-v090",
+      "release": "v0.5.0",
+      "category": "AI",
+      "source_id": "miaai-lab",
+      "secondary_source_ids": [
+        "knapcio-ds41-fast",
+        "blaesus-dsgb10",
+        "picom-pico-dgx-ds4"
+      ],
+      "upstream_ref": "MiaAI-Lab v1.7 (TP=4 lossless v19 + ds41-fast v0.9.0 + grouped_pq)",
+      "lesson_or_technique": "Lossless TP=4 serving baseline, grouped_pq prefill batching, and sparkDash canonical benchmark table",
+      "our_implementation": [
+        "scripts/patch_ds41f.py",
+        "scripts/bench_sparkdash_table.mjs",
+        "patches/sparkdash-pearl/"
+      ],
+      "status": "shipped"
+    },
+    {
+      "id": "v051-community-econ-audit",
+      "release": "v0.5.1",
+      "category": "BENCH",
+      "source_id": "community-auditors",
+      "upstream_ref": "Reader audit feedback on viability chart margin and prl_per_day_per_tmac key",
+      "lesson_or_technique": "Eliminated hardcoded 91% margin label (computed exact 78% electricity margin from live JSON) and fixed prl_per_day_per_tmac lookup with automated 688-check repo figure verifier",
+      "our_implementation": [
+        "scripts/gen_viability_chart.py",
+        "scripts/fetch_prl_price.py",
+        "scripts/verify_repo_figures.py"
+      ],
+      "status": "shipped"
+    },
+    {
+      "id": "v070-decode-l2pf-redirect",
+      "release": "v0.7.0",
+      "category": "PEARL",
+      "source_id": "miaai-lab",
+      "secondary_source_ids": [
+        "tensorfold-sudoingx"
+      ],
+      "upstream_ref": "MiaAI-Lab l2pf.cu (v1.5.2+, crediting TensorFold & sudoingX)",
+      "lesson_or_technique": "Redirected paced decode L2 prefetch windows onto Pearl B'/B_peel buffers (get_layer_b_ptrs) so mined decode layers hit L2 during attention/comm gaps",
+      "our_implementation": [
+        "pearl/src/pearl_runtime.cpp",
+        "scripts/patch_ds41f.py"
+      ],
+      "status": "shipped"
+    },
+    {
+      "id": "v080-pearl-quad-blake3-f32x2-ws",
+      "release": "v0.8.0",
+      "category": "PEARL",
+      "source_id": "pearl-research-labs",
+      "upstream_ref": "origin/simplify-miner & origin/fp8-scheme (tensor_hash_plus_stats/_blake3_lanes.py, noisy_quant/_quantization_ops.py, pre_quant/_kernel.py, mixed_gemm/_kernel_sm120.py)",
+      "lesson_or_technique": "4-lane cooperative Quad BLAKE3 (prmt.b32 rotr16/8, LEA.HI fusion, opaque rot12), packed f32x2 NoisyQuant, max.bf16x2 + redux.sync.max.u32 PreQuant, and 384-thread persistent setmaxnreg V3/V4 idle GEMM (+12.3% V3 GEMM, +9.7% V4 GEMM, -19% to -26% decode prep)",
+      "our_implementation": [
+        "pearl/include/pearl_blake3.cuh",
+        "pearl/src/pearl_ops.cu",
+        "pearl/src/pearl_gemm_sm121.cu",
+        "pearl/src/pearl_v3_sm121.cu"
+      ],
+      "status": "shipped"
+    },
+    {
+      "id": "v090-pearl-sm120-gemm-war-sext-tma-epilogue",
+      "release": "v0.9.0",
+      "category": "PEARL",
+      "source_id": "pearl-research-labs",
+      "upstream_ref": "origin/miner-optimizations@14db064a (mixed_gemm/_kernel_sm120.py, _kernel_register_acc.py, _lottery.py)",
+      "lesson_or_technique": "fence.proxy.async.shared::cta WAR barrier before TMA empty release, prefetch.tensormap, stride-17 sExt/sJp SMEM bank-conflict elimination, 128x256x64 2-BLAKE3-warp V4 WS idle GEMM (203.7 TF/s / 663.0 TF/s 4x E2E), 4-Spark 75W V3 WS idle (289.59 T-MAC/s, +11.6% vs v0.5.0), peel-on-AB-ring + overlapped cp.async alphas + subtiled TMA-store sD epilogue",
+      "our_implementation": [
+        "pearl/include/pearl_tma.cuh",
+        "pearl/src/pearl_gemm_sm121.cu",
+        "pearl/src/pearl_v3_sm121.cu"
+      ],
+      "status": "shipped"
+    },
+    {
+      "id": "v090-pearl-swar-strip-gram-peel-prequant",
+      "release": "v0.9.0",
+      "category": "PEARL",
+      "source_id": "pearl-research-labs",
+      "upstream_ref": "origin/miner-optimizations@14db064a (noisy_quant/_kernel_common.py, _kernel_sm120.py, _quantization_ops.py, noisy_quant_b/_kernel.py, pre_quant/_kernel.py)",
+      "lesson_or_technique": "Pair-interleaved F_self N-permutation + branchless 4-way SWAR round-and-strip + zero-transpose MXFP8 peel + ldmatrix.x4 + Split-K BK=128 NoisyQuant, algebraic 32x32 Gram-factor B-side peel, 1-step Newton reciprocal + magic-bias 0x4B400000 f32x2 PreQuant, and dp4a/bf16x2 4-lane noise-line generation",
+      "our_implementation": [
+        "pearl/include/pearl_nq_ptx.cuh",
+        "pearl/src/pearl_ops.cu"
+      ],
+      "status": "shipped"
+    },
+    {
+      "id": "v090-pearl-adaptive-leaf-duo-b3-single-merkle",
+      "release": "v0.9.0",
+      "category": "PEARL",
+      "source_id": "pearl-research-labs",
+      "upstream_ref": "origin/miner-optimizations@14db064a (tensor_hash_plus_stats/_blake3_lanes.py, _blake3_ops.py, _decode_host.py, _decode_kernel.py, _merkle_tree_roots_kernel.py, _block_stats.py)",
+      "lesson_or_technique": "Adaptive Cert-V4 A-tree leaf sizes (HashId 0..3 = 128/256/512/1024 B), 2-lane cooperative Duo BLAKE3, rolled 7-round BLAKE3 for decode/WS I-cache (-12% to -16% decode_prep), register-chained _finalize_commitment, in-CTA aligned subtree Merkle reduction + self-resetting atom.acq_rel.gpu last-CTA closer, warp __any_sync guards, and SWAR int8x4 exact stats",
+      "our_implementation": [
+        "pearl/include/pearl_blake3.cuh",
+        "pearl/include/pearl_v4.h",
+        "pearl/src/pearl_ops.cu",
+        "pearl/src/pearl_runtime.cpp"
+      ],
+      "status": "shipped"
+    },
+    {
+      "id": "v090-pearl-staged-b-publish-and-hitsignal",
+      "release": "v0.9.0",
+      "category": "PEARL",
+      "source_id": "pearl-research-labs",
+      "upstream_ref": "origin/miner-optimizations@14db064a PR #597 (vllm_miner/b_side/*, mining/gate.py, winners.py, pearl_gemm/pow/{_hit_signal.py,_reset.py})",
+      "lesson_or_technique": "Decoupled GPU B-prep staging slot + stream-ordered D2D commit_staged_b, zero-sync GPU finalize_b_keys, 64-slot pinned key ring, per-layer decode bounds, process-wide CUDA-graph capture admission gate, and hardened HitSignal (device lock, magic + job/ancestor stamps, st.release.sys.global.u32 doorbell, GPU atomic reset kernel)",
+      "our_implementation": [
+        "pearl/include/pearl_v4.h",
+        "pearl/include/pearl_runtime.h",
+        "pearl/src/pearl_runtime.cpp",
+        "pearl/src/pearl_ops.cu",
+        "pearl/src/pearl_gemm_sm121.cu"
+      ],
+      "status": "shipped"
+    },
+    {
+      "id": "v090-ds41-fast-v017-tier-a",
+      "release": "v0.9.0",
+      "category": "AI",
+      "source_id": "knapcio-ds41-fast",
+      "secondary_source_ids": [
+        "christopherowen",
+        "nickharris808-certhead",
+        "deepseek-ai"
+      ],
+      "upstream_ref": "knapcio/ds41-fast@v0.17.0 (db202b1)",
+      "lesson_or_technique": "15-file zero-repack Tier A port: Pearl CPU affinity isolation off RDMA core 5, dual-rail split ring4 relay + __nanosleep backoff + skip_self AG/RS, contiguous attn_p64_kernel + L2 prefetch, GROUP_M=8 prefill GEMM swizzle, discard.global.L2 dead mHC scratch, coalesced k_moe_up_96x192, DSGB10_BURST_CAP_US, cert_head PDL, and decode-boundary commit_staged_b (3/3 greedy SHA parity OFF; cuts Pearl-ON 92K TTFT overhead +10.84% -> +4.48% and 4K-256K prefill overhead -52% to -70%)",
+      "our_implementation": [
+        "patches/ds41-fast-tier-a.patch",
+        "scripts/build-ds41f-pearl.sh"
+      ],
+      "status": "shipped"
+    },
+    {
+      "id": "v080-rejected-mia-c8-branch",
+      "release": "v0.8.0",
+      "category": "AI",
+      "source_id": "miaai-lab",
+      "upstream_ref": "feat/gb10-c8-optimizations (607e29a, 4cd21c1; LimitMEMLOCK=infinity 5b989d9 kept)",
+      "lesson_or_technique": "Evaluated live on :8888 c8_distinct_code (R=16): 607e29a and 4cd21c1 regressed C=8 by -4% to -5% and were reverted; 5b989d9 (LimitMEMLOCK=infinity) was retained",
+      "our_implementation": [
+        "start.sh"
+      ],
+      "status": "evaluated_not_adopted"
+    }
+  ]
+}

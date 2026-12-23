@@ -1,0 +1,15 @@
+=== Test 1: V3 INT7 SM121 Multi-Lane Verification (10 hits + Plonky2 ZK Prove/Verify) ===
+  [PASS # 1] iter= 1 row_base= 128 (g=0) col_base=1408 (t=0) + Plonky2 ZK-STARK!
+  [PASS # 2] iter= 2 row_base= 640 (g=0) col_base=1412 (t=2)
+  [PASS # 3] iter= 3 row_base= 640 (g=0) col_base=1412 (t=2)
+  [PASS # 4] iter= 4 row_base= 640 (g=0) col_base=1408 (t=0)
+  [PASS # 5] iter= 5 row_base= 640 (g=0) col_base=1152 (t=0)
+  [PASS # 6] iter= 6 row_base= 512 (g=0) col_base=1412 (t=2)
+  [PASS # 7] iter= 7 row_base= 640 (g=0) col_base=1024 (t=0)
+  [PASS # 8] iter= 8 row_base= 640 (g=0) col_base=1282 (t=1)
+  [PASS # 9] iter= 9 row_base= 128 (g=0) col_base=1408 (t=0)
+  [PASS #10] iter=10 row_base= 640 (g=0) col_base=1280 (t=0)
+=== Test 2: V3 INT7 SM121 Benchmark (4096x4096x4096) ===
+  GEMM+Lottery:   0.733 ms/iter -> 93.81 T-MAC/s (187.63 TOP/s)
+  E2E (unfused):  0.972 ms/iter -> 70.72 T-MAC/s (141.44 TOP/s) [4x Sparks = 282.9 T-MAC/s]
+  E2E (fused):    0.947 ms/iter -> 72.60 T-MAC/s (145.20 TOP/s) [4x Sparks = 290.4 T-MAC/s]

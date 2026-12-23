@@ -1,0 +1,2023 @@
+--- a/engine/CMakeLists.txt	2026-12-23 23:47:57.915158593 +0700
++++ b/engine/CMakeLists.txt	2026-12-24 02:58:36.087020555 +0700
+@@ -22,8 +22,8 @@
+ if(NOT CMAKE_BUILD_TYPE)
+   set(CMAKE_BUILD_TYPE Release)
+ endif()
+-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -gencode arch=compute_121a,code=sm_121a --expt-relaxed-constexpr -lineinfo -Xptxas=-v")
+-add_subdirectory("/tmp/v090_build_check/pearl" "${CMAKE_BINARY_DIR}/pearl")  # PEARL_V4_FP8_INTEGRATION
++set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -gencode arch=compute_121a,code=sm_121a --expt-relaxed-constexpr -lineinfo")
++add_subdirectory("/tmp/ds41fast_build_check/pearl" "${CMAKE_BINARY_DIR}/pearl")  # PEARL_V4_FP8_INTEGRATION
+ set(CMAKE_CXX_FLAGS_RELEASE "-O3")
+ set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
+ 
+diff -ruN a/engine/comm/collectives.cu b/engine/comm/collectives.cu
+--- a/engine/comm/collectives.cu	2026-12-23 10:30:14.850780421 +0700
++++ b/engine/comm/collectives.cu	2026-12-24 02:54:57.000000000 +0700
+@@ -26,15 +26,34 @@
+ template <bool Wide>
+ __device__ __forceinline__ void stage_vectors(uint4* dst, const uint4* in, uint32_t n, uint32_t t, uint32_t stride) {
+   if constexpr (Wide) {
+-    for (; t + 3 * stride < n; t += 4 * stride) {
+-      uint4 v[4];
++    for (; t < n && n - t > 7 * stride; t += 8 * stride) {
++      uint4 v[8];
+ #pragma unroll
+-      for (int i = 0; i < 4; ++i) v[i] = in[t + i * stride];
++      for (int i = 0; i < 8; ++i) v[i] = in[t + i * stride];
+ #pragma unroll
+-      for (int i = 0; i < 4; ++i) dst[t + i * stride] = v[i];
++      for (int i = 0; i < 8; ++i) __stcg(dst + t + i * stride, v[i]);
+     }
++    for (; t < n; t += stride) __stcg(dst + t, in[t]);
++  } else {
++    for (; t < n; t += stride) dst[t] = in[t];
++  }
++}
++
++// Coherent unpack from host-mapped RX/TX ring slots using 8-wide __ldcv + __stcg when Wide.
++template <bool Wide>
++__device__ __forceinline__ void unpack_vectors(uint4* dst, const uint4* in, uint32_t n, uint32_t t, uint32_t stride) {
++  if constexpr (Wide) {
++    for (; t < n && n - t > 7 * stride; t += 8 * stride) {
++      uint4 v[8];
++#pragma unroll
++      for (int i = 0; i < 8; ++i) v[i] = __ldcv(in + t + i * stride);
++#pragma unroll
++      for (int i = 0; i < 8; ++i) __stcg(dst + t + i * stride, v[i]);
++    }
++    for (; t < n; t += stride) __stcg(dst + t, __ldcv(in + t));
++  } else {
++    for (; t < n; t += stride) dst[t] = __ldcv(in + t);
+   }
+-  for (; t < n; t += stride) dst[t] = in[t];
+ }
+ 
+ // A small gather often has just one vector per thread per rank. Issue independent
+@@ -114,6 +133,44 @@
+   }
+ }
+ 
++// Exact same ascending-rank-order reduction as reduce16, reading this rank's own 16-byte word
++// from `self_v` (directly from GPU input) instead of host-mapped send_buf.
++template <bool kBf16>
++__device__ __forceinline__ uint4 reduce16_self(const DevChannel& ch, uint64_t s, size_t off, uint4 self_v) {
++  uint4 v[kRanks];
++#pragma unroll
++  for (int k = 0; k < kRanks; ++k) v[k] = (k == ch.rank) ? self_v : ld_cv16(src(ch, s, k) + off);
++  if constexpr (kBf16) {
++    float out[8];
++    bf16x8_to_f32(v[0], out);
++#pragma unroll
++    for (int k = 1; k < kRanks; ++k) {
++      float f[8];
++      bf16x8_to_f32(v[k], f);
++#pragma unroll
++      for (int j = 0; j < 8; ++j) out[j] += f[j];
++    }
++    uint32_t w[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      __nv_bfloat162 b = __floats2bfloat162_rn(out[2 * j], out[2 * j + 1]);
++      w[j] = *(uint32_t*)&b;
++    }
++    return make_uint4(w[0], w[1], w[2], w[3]);
++  } else {
++    float4 a = make_float4(__uint_as_float(v[0].x), __uint_as_float(v[0].y),
++                           __uint_as_float(v[0].z), __uint_as_float(v[0].w));
++#pragma unroll
++    for (int k = 1; k < kRanks; ++k) {
++      a.x += __uint_as_float(v[k].x);
++      a.y += __uint_as_float(v[k].y);
++      a.z += __uint_as_float(v[k].z);
++      a.w += __uint_as_float(v[k].w);
++    }
++    return make_uint4(__float_as_uint(a.x), __float_as_uint(a.y), __float_as_uint(a.z), __float_as_uint(a.w));
++  }
++}
++
+ template <bool kBf16>
+ __global__ void __launch_bounds__(kThreads) allreduce_kernel(DevChannel ch, const uint4* in, uint4* out, uint32_t nbytes) {
+   const uint64_t s = next_seq(ch);
+@@ -241,22 +298,32 @@
+   uint4* sb = (uint4*)send_buf(ch, s);
+   const uint32_t chunks = nbytes / 16;
+   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
++  const bool skip_self = (const uint8_t*)in == (const uint8_t*)out + (size_t)ch.rank * nbytes;
+   stage_vectors<Wide>(sb, in, chunks, t0, stride);
+   post_grid(ch, s, nbytes);
+   wait_all(ch, s);
+-  gather_vectors<Wide>(ch, s, out, chunks, chunks, t0, stride);
++  if (skip_self) {
++    for (int r = 0; r < kRanks; ++r)
++      if (r != ch.rank)
++        unpack_vectors<Wide>(out + (size_t)r * chunks, (const uint4*)src(ch, s, r), chunks, t0, stride);
++  } else {
++    gather_vectors<Wide>(ch, s, out, chunks, chunks, t0, stride);
++  }
+   finish_grid(ch, s);
+ }
+ 
+ // All-gather of more than cap bytes per rank: chunks of up to cap bytes, pipelined one deep like
+ // the bulk all-reduce (chunk j + 1 is posted as soon as chunk j has arrived, and chunk j is copied
+-// out while j + 1 travels).
++// out while j + 1 travels). On TP=4 with Wide enabled, unpack 1-hop neighbours in arrival order
++// while 2-hop relayed opp is still in flight, and skip self when in-place.
+ template <bool Wide>
+ __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch, const uint4* in, uint4* out, size_t nbytes,
+                                                                   uint32_t chunk) {
+   const uint64_t s0 = next_seq(ch);
+   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+   const size_t nchunks = (nbytes + chunk - 1) / chunk;
++  const size_t pitch = nbytes / 16;
++  const bool skip_self = (const uint8_t*)in == (const uint8_t*)out + (size_t)ch.rank * nbytes;
+   auto len = [&](size_t j) { return (uint32_t)(nbytes - j * chunk < chunk ? nbytes - j * chunk : chunk); };
+   auto send = [&](size_t j, uint64_t s) {
+     const uint32_t chunks = len(j) / 16;
+@@ -265,13 +332,40 @@
+     stage_vectors<Wide>(sb, cin, chunks, t0, stride);
+     post_grid(ch, s, len(j));
+   };
++  auto unpack_rank = [&](size_t j, uint64_t s, int r) {
++    const uint32_t chunks = len(j) / 16;
++    uint4* dst = out + (size_t)r * pitch + j * (chunk / 16);
++    const uint4* rsrc = (const uint4*)src(ch, s, r);
++    unpack_vectors<Wide>(dst, rsrc, chunks, t0, stride);
++  };
+   send(0, s0);
+   for (size_t j = 0; j < nchunks; j++) {
+     const uint64_t s = s0 + j;
+-    wait_all(ch, s);
+-    if (j + 1 < nchunks) send(j + 1, s + 1);
+-    const uint32_t chunks = len(j) / 16;
+-    gather_vectors<Wide>(ch, s, out + j * (chunk / 16), nbytes / 16, chunks, t0, stride);
++#if DSGB10_RANKS == 4
++    if constexpr (Wide) {
++      const int prev_r = (ch.rank + kRanks - 1) % kRanks;
++      const int next_r = (ch.rank + 1) % kRanks;
++      const int opp_r = (ch.rank + 2) % kRanks;
++      // Unpack the 200G neighbour first on ranks adjacent to kSlowLink.
++      const bool next_first = ch.rank == (kSlowLink + 1) % kRanks;
++      wait_peer(ch, s, next_first ? kPeerNext : kPeerPrev);
++      unpack_rank(j, s, next_first ? next_r : prev_r);
++      wait_peer(ch, s, next_first ? kPeerPrev : kPeerNext);
++      unpack_rank(j, s, next_first ? prev_r : next_r);
++      wait_all(ch, s);
++      if (j + 1 < nchunks) send(j + 1, s + 1);
++      unpack_rank(j, s, opp_r);
++      if (!skip_self) unpack_rank(j, s, ch.rank);
++    } else
++#endif
++    {
++      wait_all(ch, s);
++      if (j + 1 < nchunks) send(j + 1, s + 1);
++      for (int r = 0; r < kRanks; ++r) {
++        if (r == ch.rank && skip_self) continue;
++        unpack_rank(j, s, r);
++      }
++    }
+   }
+   finish_grid(ch, s0 + nchunks - 1);
+ }
+@@ -321,13 +415,16 @@
+     const size_t u0 = i * (piece / 16);
+     uint4* sb = (uint4*)send_buf(ch, s);
+     for (int k = 0; k < kRanks; k++) {
++      if (k == ch.rank) continue;  // skip_self: proxy never reads own slice; read directly from `in` during reduce
+       const uint8_t* q = in + (size_t)k * rows * ld_in;
+-      for (uint32_t j = t0; j < pl; j += stride) sb[(size_t)k * pl + j] = *(const uint4*)(q + at(u0 + j, ld_in));
++      for (uint32_t j = t0; j < pl; j += stride)
++        __stcg(&sb[(size_t)k * pl + j], *(const uint4*)(q + at(u0 + j, ld_in)));
+     }
+   };
+   copy(0, s0);
+   post_grid(ch, s0, kRanks * len(0), kOpReduceScatter);
+   if (npieces > 1) copy(1, s0 + 1);
++  const uint8_t* self_in = in + (size_t)ch.rank * rows * ld_in;
+   for (size_t i = 0; i < npieces; i++) {
+     const uint64_t s = s0 + i;
+     wait_all(ch, s);
+@@ -335,8 +432,13 @@
+     TEST_STALL(i, npieces);
+     const uint32_t pl = len(i) / 16;
+     const size_t u0 = i * (piece / 16), qoff = (size_t)ch.rank * pl * 16;
+-    for (uint32_t j = t0; j < pl; j += stride)
+-      *(uint4*)(out + at(u0 + j, ld_out)) = reduce16<kBf16>(ch, s, qoff + (size_t)j * 16);
++    for (uint32_t j = t0; j < pl; j += stride) {
++      const size_t u = u0 + j;
++      const uint32_t row = upr.quotient(uint32_t(u));
++      const size_t col = (u - (size_t)row * upr.d) * 16;
++      const uint4 self_v = *(const uint4*)(self_in + row * ld_in + col);
++      *(uint4*)(out + row * ld_out + col) = reduce16_self<kBf16>(ch, s, qoff + (size_t)j * 16, self_v);
++    }
+     if (i + 2 < npieces) {
+       if (i > 0) wait_posted(ch, s + 1);  // every block is done with s - 1's send buffer (see above)
+       copy(i + 2, s + 2);
+@@ -353,6 +455,7 @@
+   size_t out_stride[kMaxAgSegs];
+   size_t off[kMaxAgSegs + 1];  // stream offset of each segment; off[nseg] = total
+   int nseg;
++  uint32_t skip_self_mask;     // bit g set when in[g] == out[g] + rank * out_stride[g]
+ };
+ 
+ template <bool Wide>
+@@ -361,18 +464,33 @@
+   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+   const size_t total = a.off[a.nseg], nchunks = (total + chunk - 1) / chunk;
+   auto len = [&](size_t j) { return (uint32_t)(total - j * chunk < chunk ? total - j * chunk : chunk); };
+-  auto seg_of = [&](size_t x) {
+-    int g = 0;
+-    while (g + 1 < a.nseg && x >= a.off[g + 1]) ++g;
+-    return g;
+-  };
+   auto copy = [&](size_t j, uint64_t s) {
+-    const uint32_t units = len(j) / 16;
++    const size_t c0 = j * chunk;
++    const size_t c1 = c0 + len(j);
+     uint4* sb = (uint4*)send_buf(ch, s);
+-    for (uint32_t i = t0; i < units; i += stride) {
+-      const size_t x = j * chunk + (size_t)i * 16;
+-      const int g = seg_of(x);
+-      sb[i] = *(const uint4*)(a.in[g] + (x - a.off[g]));
++    for (int g = 0; g < a.nseg; ++g) {
++      const size_t lo = c0 > a.off[g] ? c0 : a.off[g];
++      const size_t hi = c1 < a.off[g + 1] ? c1 : a.off[g + 1];
++      if (lo >= hi) continue;
++      const uint32_t u_off = (uint32_t)((lo - c0) / 16);
++      const uint32_t u_cnt = (uint32_t)((hi - lo) / 16);
++      const uint4* seg_in = (const uint4*)(a.in[g] + (lo - a.off[g]));
++      stage_vectors<Wide>(sb + u_off, seg_in, u_cnt, t0, stride);
++    }
++  };
++  auto unpack_rank = [&](size_t j, uint64_t s, int r) {
++    const size_t c0 = j * chunk;
++    const size_t c1 = c0 + len(j);
++    const uint4* rsrc = (const uint4*)src(ch, s, r);
++    for (int g = 0; g < a.nseg; ++g) {
++      if (r == ch.rank && ((a.skip_self_mask >> g) & 1u)) continue;
++      const size_t lo = c0 > a.off[g] ? c0 : a.off[g];
++      const size_t hi = c1 < a.off[g + 1] ? c1 : a.off[g + 1];
++      if (lo >= hi) continue;
++      const uint32_t u_off = (uint32_t)((lo - c0) / 16);
++      const uint32_t u_cnt = (uint32_t)((hi - lo) / 16);
++      uint4* seg_out = (uint4*)(a.out[g] + (size_t)r * a.out_stride[g] + (lo - a.off[g]));
++      unpack_vectors<Wide>(seg_out, rsrc + u_off, u_cnt, t0, stride);
+     }
+   };
+   copy(0, s0);
+@@ -380,26 +498,29 @@
+   if (nchunks > 1) copy(1, s0 + 1);
+   for (size_t j = 0; j < nchunks; j++) {
+     const uint64_t s = s0 + j;
+-    wait_all(ch, s);
+-    if (j + 1 < nchunks) post_grid(ch, s + 1, len(j + 1));
+-    TEST_STALL(j, nchunks);
+-    const uint32_t units = len(j) / 16;
++#if DSGB10_RANKS == 4
+     if constexpr (Wide) {
+-      for (uint32_t i = t0; i < units; i += stride) {
+-        const size_t x = j * chunk + (size_t)i * 16;
+-        const int g = seg_of(x);
+-        auto* dst = reinterpret_cast<uint4*>(a.out[g] + (x - a.off[g]));
+-        gather_word(ch, s, i, dst, a.out_stride[g] / 16);
+-      }
+-    } else {
+-      for (int k = 0; k < kRanks; k++) {
+-        const uint8_t* p = src(ch, s, k);
+-        for (uint32_t i = t0; i < units; i += stride) {
+-          const size_t x = j * chunk + (size_t)i * 16;
+-          const int g = seg_of(x);
+-          *(uint4*)(a.out[g] + k * a.out_stride[g] + (x - a.off[g])) = ld_cv16(p + (size_t)i * 16);
+-        }
+-      }
++      const int prev_r = (ch.rank + kRanks - 1) % kRanks;
++      const int next_r = (ch.rank + 1) % kRanks;
++      const int opp_r = (ch.rank + 2) % kRanks;
++      // Unpack 1-hop neighbours as soon as they land while 2-hop relayed opp is still in flight.
++      const bool next_first = ch.rank == (kSlowLink + 1) % kRanks;
++      wait_peer(ch, s, next_first ? kPeerNext : kPeerPrev);
++      unpack_rank(j, s, next_first ? next_r : prev_r);
++      wait_peer(ch, s, next_first ? kPeerPrev : kPeerNext);
++      unpack_rank(j, s, next_first ? prev_r : next_r);
++      wait_all(ch, s);
++      if (j + 1 < nchunks) post_grid(ch, s + 1, len(j + 1));
++      TEST_STALL(j, nchunks);
++      unpack_rank(j, s, opp_r);
++      unpack_rank(j, s, ch.rank);
++    } else
++#endif
++    {
++      wait_all(ch, s);
++      if (j + 1 < nchunks) post_grid(ch, s + 1, len(j + 1));
++      TEST_STALL(j, nchunks);
++      for (int r = 0; r < kRanks; ++r) unpack_rank(j, s, r);
+     }
+     if (j + 2 < nchunks) copy(j + 2, s + 2);
+   }
+@@ -729,11 +850,12 @@
+     a.out_stride[g] = segs[g].out_stride ? segs[g].out_stride : segs[g].bytes;
+     if (a.out_stride[g] < segs[g].bytes || a.out_stride[g] % 16)
+       die("comm: invalid all-gather stride %zu for %zu bytes", a.out_stride[g], segs[g].bytes);
++    if (a.in[g] == a.out[g] + (size_t)ch.rank * a.out_stride[g]) a.skip_self_mask |= 1u << g;
+     a.off[g + 1] = a.off[g] + segs[g].bytes;
+   }
+   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+   static const uint32_t ag_cap =
+-      std::getenv("DSGB10_AG_PIECE") ? (uint32_t)std::strtoul(std::getenv("DSGB10_AG_PIECE"), nullptr, 10) : (2u << 20);
++      std::getenv("DSGB10_AG_PIECE") ? (uint32_t)std::strtoul(std::getenv("DSGB10_AG_PIECE"), nullptr, 10) : (8u << 20);
+   const uint32_t piece = std::min<uint32_t>(ch.cap, ag_cap ? ag_cap : ch.cap) & ~63u;
+   auto kernel = wide_copy() ? allgather_multi_kernel<true> : allgather_multi_kernel<false>;
+   kernel<<<blocks, kThreads, 0, st>>>(ch, a, piece ? piece : (ch.cap & ~63u));
+diff -ruN a/engine/comm/ring.cpp b/engine/comm/ring.cpp
+--- a/engine/comm/ring.cpp	2026-12-23 10:30:14.850780421 +0700
++++ b/engine/comm/ring.cpp	2026-12-24 02:53:56.000000000 +0700
+@@ -65,8 +65,22 @@
+ }
+ #else
+ // Flags per buffer set, one cache line each. A/B: first and second half of a neighbour's direct write
+-// (A is the half this rank relays onward, so it is sent first).
+-enum FlagIdx { kFromPrevA, kFromPrevB, kFromNextA, kFromNextB, kOpp0, kOpp1, kPost, kSent, kFlagsPerParity };
++// (A is the half this rank relays onward, so it is sent first). Each opposite-rank relay has a contiguous
++// pair (opp0/opp0B from next->prev, opp1/opp1B from prev->next) so dual-rail split relays write them
++// independently while unsplit relays and direct mode publish each pair with set_flag_pair.
++enum FlagIdx {
++  kFromPrevA,
++  kFromPrevB,
++  kFromNextA,
++  kFromNextB,
++  kOpp0,
++  kOpp0B,
++  kOpp1,
++  kOpp1B,
++  kPost,
++  kSent,
++  kFlagsPerParity
++};
+ 
+ // Byte offsets inside the region; identical on every rank, so remote address = peer base + offset.
+ struct Layout {
+@@ -173,10 +187,10 @@
+   return (uint64_t(k) << 56) | seq;
+ }
+ 
+-// At most one direct chain per slot on this QP, plus at most two
++// At most one direct chain per slot on this QP, plus up to kSlots
+ // two-WR relays. Even an error CQE per WR fits.
+ constexpr int kSendWr = 2048, kCqEntries = 4096, kChainWr = 4;
+-static_assert(kChainWr * kSlots + 2 * 2 <= kSendWr && kSendWr <= kCqEntries);
++static_assert(kChainWr * kSlots + kSlots * 2 <= kSendWr && kSendWr <= kCqEntries);
+ 
+ // ---------------------------------------------------------------- TCP bootstrap
+ void startup_timeout(int fd, int seconds) {
+@@ -452,7 +466,7 @@
+     die("%s: qp rtr: %s", devname, strerror(errno));
+   memset(&at, 0, sizeof at);
+   at.qp_state = IBV_QPS_RTS;
+-  at.timeout = 14;
++  at.timeout = 10;  // ~4.2 ms RoCE retry timeout (4.096 us * 2^10; was 14 = ~67 ms)
+   at.retry_cnt = 7;
+   at.rnr_retry = 7;
+   at.sq_psn = L.me.psn;
+@@ -551,6 +565,7 @@
+   Link to_opp[kDomains];  // direct mode only: straight to the opposite rank
+ #endif
+   bool direct = false;
++  bool dual_relay = true;  // DSGB10_RING_DUAL_RELAY (default 1): dual-rail split relay + kSendLag relay lag + A-first posting
+   bool host_bcast = false;
+   bool merge = false;  // direct mode: a small contribution goes to a neighbour as one write and one flag pair
+   int rs_bal = 0;      // direct mode: how a reduce-scatter's neighbour quarters use the two domains (Options::rs_bal)
+@@ -566,7 +581,8 @@
+     uint64_t gh[4], gs_ns;  // gaps under 25 us / 100 us / 1 ms / longer, and the sum of those under 1 ms
+   } sb[2][33]{};
+   uint64_t stat_arrival = 1, stat_fin = 1, stat_prev_last = 0, stat_last_print = 0, stat_printed_n = 0, stat_n = 0;
+-  int pending[kSlots]{};  // direct chain tails awaiting CQEs, proxy thread only
++  int pending[kSlots]{};          // direct chain tails awaiting CQEs, proxy thread only
++  int pending_relay[2][kSlots]{}; // [0]=to_prev, [1]=to_next: relay chain tails awaiting CQEs, proxy thread only
+   static void signal_send(ibv_send_wr& w, uint64_t seq) {
+     w.send_flags |= IBV_SEND_SIGNALED;
+     w.wr_id = wr_id(kWrDirect, seq);
+@@ -662,6 +678,8 @@
+     }
+     I.direct = v != 0;
+     I.merge = v >= 2;
++    const char* dr = std::getenv("DSGB10_RING_DUAL_RELAY");
++    I.dual_relay = !dr || !*dr || std::atoi(dr) != 0;
+     const char* bc = std::getenv("DSGB10_RING_BCAST");
+     I.host_bcast = !bc || std::atoi(bc);
+     const char* b = std::getenv("DSGB10_RING_RSBAL");
+@@ -745,7 +763,9 @@
+     D.wait[p][kWaitNextA] = I.flag(p, kFromNextA);
+     D.wait[p][kWaitNextB] = I.flag(p, kFromNextB);
+     D.wait[p][kWaitOpp0] = I.flag(p, kOpp0);
++    D.wait[p][kWaitOpp0B] = I.flag(p, kOpp0B);
+     D.wait[p][kWaitOpp1] = I.flag(p, kOpp1);
++    D.wait[p][kWaitOpp1B] = I.flag(p, kOpp1B);
+ #endif
+     D.post[p] = I.flag(p, kPost);
+     D.sent[p] = net ? I.flag(p, kSent) : nullptr;
+@@ -1050,7 +1070,8 @@
+   names[kSent] = "sent";
+   auto name = [&](int k) { return names[k].c_str(); };
+ #else
+-  static const char* names[] = {"fromPrevA", "fromPrevB", "fromNextA", "fromNextB", "opp0", "opp1", "post", "sent"};
++  static const char* names[] = {"fromPrevA", "fromPrevB", "fromNextA", "fromNextB",
++                                "opp0",      "opp0B",     "opp1",      "opp1B",     "post", "sent"};
+   static_assert(sizeof(names) / sizeof(*names) == kFlagsPerParity);
+   auto name = [&](int k) { return names[k]; };
+ #endif
+@@ -1083,9 +1104,13 @@
+       }
+     } else {
+       const bool prev_side = kind == kWrRelayToPrev;
+-      auto& progress = prev_side ? relay_prev : relay_next;
+-      progress.complete(seq);
+-      (prev_side ? done_relay_prev : done_relay_next).store(progress.done, std::memory_order_relaxed);
++      const int dir = prev_side ? 0 : 1;
++      const int p = seq % kSlots;
++      if (--pending_relay[dir][p] == 0) {
++        auto& progress = prev_side ? relay_prev : relay_next;
++        progress.complete(seq);
++        (prev_side ? done_relay_prev : done_relay_next).store(progress.done, std::memory_order_relaxed);
++      }
+     }
+   }
+   return n;
+@@ -1364,50 +1389,69 @@
+       {{&to_next[0], &to_next[split ? 1 : 0]}, L.from_prev[p], L.flag(p, kFromPrevA), L.flag(p, kFromPrevB), true},
+       {{&to_prev[0], &to_prev[split ? 1 : 0]}, L.from_next[p], L.flag(p, kFromNextA), L.flag(p, kFromNextB), false},
+   };
+-  for (Side& sd : sides) {
+-    Seg a, b;
+-    direct_segs(op, rank, sd.to_next, n, opt.rs_slow_pct, a, b);
+-    // Direct mode: nobody relays. An all-exchange still sends each neighbour all of it (A and B); a
+-    // reduce-scatter sends a neighbour only its own quarter (B), with A's flag for the waiters.
+-    if (direct && op == kOpReduceScatter) a.len = 0;
+-    static_assert(kFromPrevB == kFromPrevA + 1 && kFromNextB == kFromNextA + 1, "the A and B flags must be neighbours");
+-    if (direct && merge && !split) {
+-      // nobody relays, so A need not go first: the neighbour's bytes in one write, both flags in one
+-      Chain c;
+-      if (op == kOpReduceScatter) c.write(*sd.l[0], mine + b.off, b.len, sd.buf + b.off);
+-      else c.write(*sd.l[0], mine, n, sd.buf);
+-      c.set_flag_pair(*sd.l[0], seq, n, op, sd.fa);
+-      signal_send(c.wr[c.n - 1], seq);
+-      post_chain(*sd.l[0], c.wr, c.n);
+-    } else if (!split) {
+-      Chain c;
+-      c.write(*sd.l[0], mine + a.off, a.len, sd.buf + a.off);
+-      c.set_flag(*sd.l[0], 0, seq, n, op, sd.fa);
+-      c.write(*sd.l[0], mine + b.off, b.len, sd.buf + b.off);
+-      c.set_flag(*sd.l[0], 1, seq, n, op, sd.fb);
+-      signal_send(c.wr[c.n - 1], seq);
+-      post_chain(*sd.l[0], c.wr, c.n);
+-    } else {
+-      Chain ca, cb;
++  static_assert(kFromPrevB == kFromPrevA + 1 && kFromNextB == kFromNextA + 1, "the A and B flags must be neighbours");
++  if (!split) {
++    for (Side& sd : sides) {
++      Seg a, b;
++      direct_segs(op, rank, sd.to_next, n, opt.rs_slow_pct, a, b);
++      // Direct mode: nobody relays. An all-exchange still sends each neighbour all of it (A and B); a
++      // reduce-scatter sends a neighbour only its own quarter (B), with A's flag for the waiters.
++      if (direct && op == kOpReduceScatter) a.len = 0;
++      if (direct && merge) {
++        // nobody relays, so A need not go first: the neighbour's bytes in one write, both flags in one
++        Chain c;
++        if (op == kOpReduceScatter) c.write(*sd.l[0], mine + b.off, b.len, sd.buf + b.off);
++        else c.write(*sd.l[0], mine, n, sd.buf);
++        c.set_flag_pair(*sd.l[0], seq, n, op, sd.fa);
++        signal_send(c.wr[c.n - 1], seq);
++        post_chain(*sd.l[0], c.wr, c.n);
++      } else {
++        Chain c;
++        c.write(*sd.l[0], mine + a.off, a.len, sd.buf + a.off);
++        c.set_flag(*sd.l[0], 0, seq, n, op, sd.fa);
++        c.write(*sd.l[0], mine + b.off, b.len, sd.buf + b.off);
++        c.set_flag(*sd.l[0], 1, seq, n, op, sd.fb);
++        signal_send(c.wr[c.n - 1], seq);
++        post_chain(*sd.l[0], c.wr, c.n);
++      }
++    }
++  } else {
++    Chain ca[2], cb[2];
++    for (int i = 0; i < 2; ++i) {
++      Side& sd = sides[i];
++      Seg a, b;
++      direct_segs(op, rank, sd.to_next, n, opt.rs_slow_pct, a, b);
++      if (direct && op == kOpReduceScatter) a.len = 0;
+       if (direct && op == kOpReduceScatter && rs_bal) {
+         // nobody relays, so A is empty and today's B (the neighbour's whole quarter) loads domain 1 with 2.5 quarters
+         // against domain 0's 0.5. Spread it: in halves (1), or next's on domain 0 and prev's on domain 1 (2). The
+         // bytes land where they did; flag A follows what domain 0 carries, flag B what domain 1 carries.
+         const uint32_t h = rs_bal == 1 ? split_at(b.len) : sd.to_next ? b.len : 0;
+-        ca.write(*sd.l[0], mine + b.off, h, sd.buf + b.off);
+-        ca.set_flag(*sd.l[0], 0, seq, n, op, sd.fa);
+-        cb.write(*sd.l[1], mine + b.off + h, b.len - h, sd.buf + b.off + h);
+-        cb.set_flag(*sd.l[1], 0, seq, n, op, sd.fb);
++        ca[i].write(*sd.l[0], mine + b.off, h, sd.buf + b.off);
++        ca[i].set_flag(*sd.l[0], 0, seq, n, op, sd.fa);
++        cb[i].write(*sd.l[1], mine + b.off + h, b.len - h, sd.buf + b.off + h);
++        cb[i].set_flag(*sd.l[1], 0, seq, n, op, sd.fb);
+       } else {
+-        ca.write(*sd.l[0], mine + a.off, a.len, sd.buf + a.off);
+-        ca.set_flag(*sd.l[0], 0, seq, n, op, sd.fa);
+-        cb.write(*sd.l[1], mine + b.off, b.len, sd.buf + b.off);
+-        cb.set_flag(*sd.l[1], 0, seq, n, op, sd.fb);
++        ca[i].write(*sd.l[0], mine + a.off, a.len, sd.buf + a.off);
++        ca[i].set_flag(*sd.l[0], 0, seq, n, op, sd.fa);
++        cb[i].write(*sd.l[1], mine + b.off, b.len, sd.buf + b.off);
++        cb[i].set_flag(*sd.l[1], 0, seq, n, op, sd.fb);
++      }
++      signal_send(ca[i].wr[ca[i].n - 1], seq);
++      signal_send(cb[i].wr[cb[i].n - 1], seq);
++    }
++    if (dual_relay && !direct) {
++      // Cut-through A-first posting: fire both neighbours' relayed A halves before either B half
++      // so both neighbours begin relaying to the opposite rank immediately.
++      post_chain(*sides[0].l[0], ca[0].wr, ca[0].n);
++      post_chain(*sides[1].l[0], ca[1].wr, ca[1].n);
++      post_chain(*sides[0].l[1], cb[0].wr, cb[0].n);
++      post_chain(*sides[1].l[1], cb[1].wr, cb[1].n);
++    } else {
++      for (int i = 0; i < 2; ++i) {
++        post_chain(*sides[i].l[0], ca[i].wr, ca[i].n);
++        post_chain(*sides[i].l[1], cb[i].wr, cb[i].n);
+       }
+-      signal_send(ca.wr[ca.n - 1], seq);
+-      signal_send(cb.wr[cb.n - 1], seq);
+-      post_chain(*sd.l[0], ca.wr, ca.n);
+-      post_chain(*sd.l[1], cb.wr, cb.n);
+     }
+   }
+   if (direct) post_opp(seq, n, op);
+@@ -1415,7 +1459,7 @@
+ }
+ 
+ // Direct mode: this rank's contribution (reduce-scatter: the opposite rank's quarter) straight into the
+-// opposite rank's opp buffer, at the offsets the relays would have used, then the two flags the relays
++// opposite rank's opp buffer, at the offsets the relays would have used, then the four flags the relays
+ // would have set. Small ones go as one write on opt.relay_domain, so the two NIC functions share the
+ // three peers; large ones as two halves on the two domains, like the neighbours' parts.
+ void Ring::Impl::post_opp(uint64_t seq, uint32_t n, uint32_t op) {
+@@ -1426,21 +1470,22 @@
+     len = n / 4;
+     off = (rank + 2) % kRanks * len;
+   }
+-  static_assert(kOpp1 == kOpp0 + 1, "the opp flags must be neighbours");
++  static_assert(kOpp0B == kOpp0 + 1 && kOpp1 == kOpp0B + 1 && kOpp1B == kOpp1 + 1, "the opp flags must be contiguous");
+   if (n < opt.split_domains_from) {
+     Link& l = to_opp[opt.relay_domain];
+     Chain c;
+     c.write(l, mine + off, len, L.opp[p] + off);
+     c.set_flag_pair(l, seq, n, op, L.flag(p, kOpp0));
++    c.set_flag_pair(l, seq, n, op, L.flag(p, kOpp1));
+     signal_send(c.wr[c.n - 1], seq);
+     post_chain(l, c.wr, c.n);
+   } else {
+     const uint32_t h = split_at(len);
+     Chain c0, c1;
+     c0.write(to_opp[0], mine + off, h, L.opp[p] + off);
+-    c0.set_flag(to_opp[0], 0, seq, n, op, L.flag(p, kOpp0));
++    c0.set_flag_pair(to_opp[0], seq, n, op, L.flag(p, kOpp0));
+     c1.write(to_opp[1], mine + off + h, len - h, L.opp[p] + off + h);
+-    c1.set_flag(to_opp[1], 0, seq, n, op, L.flag(p, kOpp1));
++    c1.set_flag_pair(to_opp[1], seq, n, op, L.flag(p, kOpp1));
+     signal_send(c0.wr[c0.n - 1], seq);
+     signal_send(c1.wr[c1.n - 1], seq);
+     post_chain(to_opp[0], c0.wr, c0.n);
+@@ -1449,31 +1494,50 @@
+ }
+ 
+ // Forward a neighbour's part A to the other neighbour, for whom it comes from the opposite rank:
+-// what next sent goes to prev as its opp flag 0, what prev sent goes to next as its opp flag 1.
+-// All-exchange relays travel on opt.relay_domain; reduce-scatter relays on the other domain, which
+-// then carries part A plus the relay while B has the first one to itself.
++// what next sent goes to prev as its opp0/opp0B pair, what prev sent goes to next as its opp1/opp1B pair.
++// When dual_relay is enabled and the relayed segment is at least split_domains_from bytes, split it across
++// both PCI domains (h0 on domain 0 writing f0, h1 on domain 1 writing f1). Otherwise send on one domain and
++// publish both adjacent flags in a single inline set_flag_pair write.
+ void Ring::Impl::post_relay(bool to_prev_side, uint64_t seq, uint32_t n, uint32_t op) {
+   const int p = seq % kSlots;
++  const int dir = to_prev_side ? 0 : 1;
+   const Seg r = relay_seg(op, rank, to_prev_side, n, opt.rs_slow_pct);
+-  const int d = op == kOpReduceScatter ? 1 - opt.relay_domain : opt.relay_domain;
+-  Chain c;
+-  if (to_prev_side) {
+-    Link& l = to_prev[d];
+-    c.write(l, base + L.from_next[p] + r.off, r.len, L.opp[p] + r.off);
+-    c.set_flag(l, 0, seq, n, op, L.flag(p, kOpp0));
+-    c.wr[c.n - 1].send_flags |= IBV_SEND_SIGNALED;
+-    c.wr[c.n - 1].wr_id = wr_id(kWrRelayToPrev, seq);
+-    post_chain(l, c.wr, c.n);
+-    st.relayed[0].fetch_add(1, std::memory_order_relaxed);
++  const uint32_t h0 = split_at(r.len);
++  const uint32_t h1 = r.len - h0;
++  const bool split = dual_relay && kDomains > 1 && r.len >= opt.split_domains_from && h0 > 0 && h1 > 0;
++  assert(!pending_relay[dir][p]);
++  pending_relay[dir][p] = split ? 2 : 1;
++  Link* links = to_prev_side ? to_prev : to_next;
++  const uint8_t* src_buf = base + (to_prev_side ? L.from_next[p] : L.from_prev[p]);
++  const int f0 = to_prev_side ? kOpp0 : kOpp1;
++  const int f1 = to_prev_side ? kOpp0B : kOpp1B;
++  const WrKind wk = to_prev_side ? kWrRelayToPrev : kWrRelayToNext;
++  static_assert(kOpp0B == kOpp0 + 1 && kOpp1B == kOpp1 + 1, "relay opp flag pairs must be contiguous");
++  if (split) {
++    Chain c0, c1;
++    c0.write(links[0], src_buf + r.off, h0, L.opp[p] + r.off);
++    c0.set_flag(links[0], 0, seq, n, op, L.flag(p, f0));
++    c0.wr[c0.n - 1].send_flags |= IBV_SEND_SIGNALED;
++    c0.wr[c0.n - 1].wr_id = wr_id(wk, seq);
++
++    c1.write(links[1], src_buf + r.off + h0, h1, L.opp[p] + r.off + h0);
++    c1.set_flag(links[1], 0, seq, n, op, L.flag(p, f1));
++    c1.wr[c1.n - 1].send_flags |= IBV_SEND_SIGNALED;
++    c1.wr[c1.n - 1].wr_id = wr_id(wk, seq);
++
++    post_chain(links[0], c0.wr, c0.n);
++    post_chain(links[1], c1.wr, c1.n);
+   } else {
+-    Link& l = to_next[d];
+-    c.write(l, base + L.from_prev[p] + r.off, r.len, L.opp[p] + r.off);
+-    c.set_flag(l, 0, seq, n, op, L.flag(p, kOpp1));
++    const int d = op == kOpReduceScatter ? 1 - opt.relay_domain : opt.relay_domain;
++    Link& l = links[d];
++    Chain c;
++    c.write(l, src_buf + r.off, r.len, L.opp[p] + r.off);
++    c.set_flag_pair(l, seq, n, op, L.flag(p, f0));
+     c.wr[c.n - 1].send_flags |= IBV_SEND_SIGNALED;
+-    c.wr[c.n - 1].wr_id = wr_id(kWrRelayToNext, seq);
++    c.wr[c.n - 1].wr_id = wr_id(wk, seq);
+     post_chain(l, c.wr, c.n);
+-    st.relayed[1].fetch_add(1, std::memory_order_relaxed);
+   }
++  st.relayed[dir].fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+ #endif
+@@ -1609,10 +1673,11 @@
+ #if DSGB10_RANKS == 8
+     worked |= poll_mesh();
+ #else
++    const uint64_t relay_lag = dual_relay ? uint64_t(kSendLag) : 1ull;
+     if (!direct) {
+       Flag* f = flag(next_relay_prev % kSlots, kFromNextA);
+       if (load_acquire(&f->seq) == next_relay_prev) {
+-        if (done_relay_next.load(std::memory_order_relaxed) + 1 >= next_relay_prev) {
++        if (done_relay_next.load(std::memory_order_relaxed) + relay_lag >= next_relay_prev) {
+           io_fence();
+           post_relay(true, next_relay_prev, load_relaxed(&f->nbytes), load_relaxed(&f->op));
+           if (next_relay_prev < tr.size()) tr[next_relay_prev].relay[0] = now_ns();
+@@ -1627,7 +1692,7 @@
+     if (!direct) {
+       Flag* f = flag(next_relay_next % kSlots, kFromPrevA);
+       if (load_acquire(&f->seq) == next_relay_next) {
+-        if (done_relay_prev.load(std::memory_order_relaxed) + 1 >= next_relay_next) {
++        if (done_relay_prev.load(std::memory_order_relaxed) + relay_lag >= next_relay_next) {
+           io_fence();
+           post_relay(false, next_relay_next, load_relaxed(&f->nbytes), load_relaxed(&f->op));
+           if (next_relay_next < tr.size()) tr[next_relay_next].relay[1] = now_ns();
+diff -ruN a/engine/comm/ring.h b/engine/comm/ring.h
+--- a/engine/comm/ring.h	2026-12-23 10:30:14.850780421 +0700
++++ b/engine/comm/ring.h	2026-12-24 02:52:51.000000000 +0700
+@@ -37,8 +37,22 @@
+ 
+ #if DSGB10_RANKS == 4
+ // The flags a rank waits on before reading a collective's contributions: both halves of each
+-// neighbour's direct write (they may travel on different PCI domains) and the two relayed halves.
+-enum WaitFlag { kWaitPrevA, kWaitPrevB, kWaitNextA, kWaitNextB, kWaitOpp0, kWaitOpp1, kNumWait };
++// neighbour's direct write (they may travel on different PCI domains) and both halves of each
++// relayed opposite-rank transfer (dual-rail split relay writes each half on its own domain;
++// unsplit relay or direct mode writes each adjacent pair together via set_flag_pair).
++enum WaitFlag {
++  kWaitPrevA,
++  kWaitPrevB,
++  kWaitNextA,
++  kWaitNextB,
++  kWaitOpp0,
++  kWaitOpp0B,
++  kWaitOpp1,
++  kWaitOpp1B,
++  kNumWait
++};
++static_assert(kWaitPrevB == kWaitPrevA + 1 && kWaitNextB == kWaitNextA + 1 &&
++              kWaitOpp0B == kWaitOpp0 + 1 && kWaitOpp1 == kWaitOpp0B + 1 && kWaitOpp1B == kWaitOpp1 + 1);
+ #else
+ constexpr int kNumWait = (kRanks - 1) * kDomains;
+ #endif
+@@ -115,20 +129,23 @@
+ }  // namespace mesh
+ #endif
+ 
+-// A relay of n + 2 needs the reverse relay of n + 1, which needs completion of n.
+-// Hence at most two per direction can be outstanding. Adjacent relays on different
+-// PCI domains can complete out of order. Only advance over a contiguous prefix.
++// Relays can complete out of order across PCI domains and up to kSlots deep when the CW/CCW
++// lag window is kSendLag. Advance `done` over the contiguous completed prefix while keeping
++// `second` (s == done + 2 completed) exact for existing model tests.
+ struct RelayProgress {
+   uint64_t done = 0;
+   bool second = false;
++  uint64_t mask = 0;  // bit (s - done - 1) set when s completed ahead of done + 1
+   void complete(uint64_t s) {
+-    if (s == done + 1) {
+-      done += 1 + second;
+-      second = false;
+-    } else {
+-      assert(s == done + 2 && !second);
+-      second = true;
++    assert(s > done && s - done <= 64);
++    const uint64_t bit = 1ull << (s - done - 1);
++    assert((mask & bit) == 0);
++    mask |= bit;
++    while (mask & 1ull) {
++      ++done;
++      mask >>= 1;
+     }
++    second = (mask & 2ull) != 0;
+   }
+ };
+ 
+diff -ruN a/engine/comm/ring_dev.cuh b/engine/comm/ring_dev.cuh
+--- a/engine/comm/ring_dev.cuh	2026-12-23 10:30:14.850780421 +0700
++++ b/engine/comm/ring_dev.cuh	2026-12-24 02:53:05.000000000 +0700
+@@ -124,8 +124,14 @@
+         if (sent) f = &sent->seq;
+       }
+       bool ok = !f;
+-      while (!__all_sync(0xffffffffu, ok)) {
++      uint32_t spins = 0;
++      for (;;) {
+         if (!ok) ok = ld_acquire_sys(f) == expected;
++        if (__all_sync(0xffffffffu, ok)) break;
++#if __CUDA_ARCH__ >= 700
++        __nanosleep(spins < 4096u ? 16u : 64u);
++#endif
++        ++spins;
+       }
+     }
+     __syncthreads();
+@@ -135,20 +141,73 @@
+     }
+     if (t0 && gridDim.x * gridDim.y * gridDim.z > 1) st_release_gpu(ch.ready, s);
+   } else {
+-    if (t0)
++    if (t0) {
++      uint32_t spins = 0;
+       while (ld_acquire_gpu(ch.ready) < s) {
++#if __CUDA_ARCH__ >= 700
++        __nanosleep(spins < 4096u ? 16u : 64u);
++#endif
++        ++spins;
+       }
++    }
+     __syncthreads();
+   }
+ }
+ 
++#if DSGB10_RANKS == 4
++enum PeerIdx : int { kPeerPrev = 0, kPeerNext = 1, kPeerOpp = 2 };
++#endif
++
++// Wait until a single peer's arrival flags for collective s have landed.
++// On TP=4, peer_idx is kPeerPrev (0), kPeerNext (1), or kPeerOpp (2).
++// On TP=8, peer_idx is 0..kRanks-2 (sender - (sender > ch.rank)).
++// Every thread in the calling block must execute this (ends with __syncthreads()).
++// Callers must still execute wait_all(ch, s) before posting s + 1 or reusing slots.
++__device__ __forceinline__ void wait_peer(const DevChannel& ch, uint64_t s, int peer_idx) {
++  if (threadIdx.x < 32 && threadIdx.y == 0 && threadIdx.z == 0) {
++    const int lane = threadIdx.x;
++    const int sl = slot(s);
++    const uint64_t* f = nullptr;
++#if DSGB10_RANKS == 4
++    if (peer_idx == kPeerPrev) {
++      if (lane < 2) f = &ch.wait[sl][kWaitPrevA + lane]->seq;
++    } else if (peer_idx == kPeerNext) {
++      if (lane < 2) f = &ch.wait[sl][kWaitNextA + lane]->seq;
++    } else if (peer_idx == kPeerOpp) {
++      if (lane < 4) f = &ch.wait[sl][kWaitOpp0 + lane]->seq;
++    }
++#else
++    if (peer_idx >= 0 && peer_idx < kRanks - 1 && lane < kDomains) {
++      f = &ch.wait[sl][peer_idx * kDomains + lane]->seq;
++    }
++#endif
++    bool ok = !f;
++    uint32_t spins = 0;
++    for (;;) {
++      if (!ok) ok = ld_acquire_sys(f) == s;
++      if (__all_sync(0xffffffffu, ok)) break;
++#if __CUDA_ARCH__ >= 700
++      __nanosleep(spins < 4096u ? 16u : 64u);
++#endif
++      ++spins;
++    }
++  }
++  __syncthreads();
++}
++
+ // Every block of the grid has passed post_grid(ch, s): its last block publishes s only then, so
+ // whatever any block read before its post_grid(s) has been read. A pipelined kernel calls this (every
+ // thread of the block) before it rewrites a send buffer other blocks may still be reading.
+ __device__ __forceinline__ void wait_posted(const DevChannel& ch, uint64_t s) {
+-  if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
++  if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
++    uint32_t spins = 0;
+     while (ld_acquire_sys(&ch.post[slot(s)]->seq) < s) {
++#if __CUDA_ARCH__ >= 700
++      __nanosleep(spins < 4096u ? 16u : 64u);
++#endif
++      ++spins;
+     }
++  }
+   __syncthreads();
+ }
+ 
+diff -ruN a/engine/dspark/dspark.cu b/engine/dspark/dspark.cu
+--- a/engine/dspark/dspark.cu	2026-12-23 10:30:14.850780421 +0700
++++ b/engine/dspark/dspark.cu	2026-12-24 02:54:28.000000000 +0700
+@@ -39,11 +39,20 @@
+ constexpr int kTopKPad = dsk::kTopK;  // dsk::moe's picks per row
+ 
+ // blk7: the block rows of draft() (g_nd1) and of the batch passes (g_ndb) in device memory, set once by the
+-// first Draft (nd_init) and read by the kernels below
+-__device__ int g_nd1 = kDraftModel, g_ndb = kDraftModel;
+-__global__ void nd_set_kernel(int a, int b) { g_nd1 = a, g_ndb = b; }
+-__global__ void nd_get_kernel(int* o) { o[0] = g_nd1, o[1] = g_ndb; }
++// first Draft (nd_init) and read by the kernels below.
++// K7_PROTECT_MASK (DSGB10_K7_PROTECT_MASK, default 1): when nd > kDraftModel (5), draft rows 0..4 attend
++// only to history + draft keys 0..4 (matching DSpark's trained block size), while rows 5..nd-1 attend to 0..nd-1.
++__device__ int g_nd1 = kDraftModel, g_ndb = kDraftModel, g_k7_protect = 1;
++__global__ void nd_set_kernel(int a, int b, int k7p) { g_nd1 = a, g_ndb = b, g_k7_protect = k7p; }
++__global__ void nd_get_kernel(int* o) { o[0] = g_nd1, o[1] = g_ndb, o[2] = g_k7_protect; }
+ __global__ void nd_set1_kernel(int a) { g_nd1 = a; }  // DSGB10_DRAFT_DYN: first in each body of the step's draft switch
++bool k7_protect_mask_env() {
++  static const bool on = [] {
++    const char* e = getenv("DSGB10_K7_PROTECT_MASK");
++    return !e || !*e || atoi(e) != 0;
++  }();
++  return on;
++}
+ int nd_env(const char* name) {
+   const char* e = getenv(name);
+   if (!e || !*e) return kDraftModel;
+@@ -148,7 +157,8 @@
+     const int p = *start;
+     pos[j] = p + 1 + j;
+     lo[j] = max(0, p - (attn::kWindow - 1));
+-    hi[j] = p + g_nd1;
++    const int span = (g_k7_protect && g_nd1 > kDraftModel && j < kDraftModel) ? kDraftModel : g_nd1;
++    hi[j] = p + span;
+     if (j == 0) ids[0] = id;
+   }
+ }
+@@ -174,7 +184,8 @@
+     const int p = start[e];
+     pos[r] = p + 1 + j;
+     lo[r] = max(0, p - (attn::kWindow - 1));
+-    hi[r] = p + g_ndb;
++    const int span = (g_k7_protect && g_ndb > kDraftModel && j < kDraftModel) ? kDraftModel : g_ndb;
++    hi[r] = p + span;
+     if (j == 0) ids[8 * e] = id;
+   }
+ }
+@@ -1922,18 +1933,20 @@
+   }
+   ids_ = b.ids;
+   conf_ = b.conf;
+-  {  // blk7: the block rows into device memory, read back (every rank the same environment)
++  {  // blk7: the block rows and K7 protect mask into device memory, read back (every rank the same environment)
+     int* o;
+-    int got[2] = {-1, -1};
+-    CUDA_CHECK(cudaMalloc(&o, 8));
+-    nd_set_kernel<<<1, 1>>>(draft_rows(), draft_rows_batch());
++    const int k7p = k7_protect_mask_env() ? 1 : 0;
++    int got[3] = {-1, -1, -1};
++    CUDA_CHECK(cudaMalloc(&o, 12));
++    nd_set_kernel<<<1, 1>>>(draft_rows(), draft_rows_batch(), k7p);
+     nd_get_kernel<<<1, 1>>>(o);
+-    CUDA_CHECK(cudaMemcpy(got, o, 8, cudaMemcpyDeviceToHost));
++    CUDA_CHECK(cudaMemcpy(got, o, 12, cudaMemcpyDeviceToHost));
+     CUDA_CHECK(cudaFree(o));
+-    if (got[0] != draft_rows() || got[1] != draft_rows_batch()) die("dspark::Draft: block rows %d %d on the device", got[0], got[1]);
++    if (got[0] != draft_rows() || got[1] != draft_rows_batch() || got[2] != k7p)
++      die("dspark::Draft: block rows %d %d k7_protect %d on the device", got[0], got[1], got[2]);
+     if (rank == 0)
+-      std::fprintf(stderr, "dspark: block rows %d (one session, DSGB10_DRAFT_MAX), %d (batch passes, DSGB10_DRAFT_MAXB; %d entries a narrow pass)\n",
+-                   got[0], got[1], batch_ents());
++      std::fprintf(stderr, "dspark: block rows %d (one session, DSGB10_DRAFT_MAX), %d (batch passes, DSGB10_DRAFT_MAXB; %d entries a narrow pass), k7_protect=%d (DSGB10_K7_PROTECT_MASK)\n",
++                   got[0], got[1], batch_ents(), got[2]);
+   }
+   if (const char* v = getenv("DSPARK_VROWS")) {  // EXPERIMENT, bench only
+     vrows_ = atoi(v);
+diff -ruN a/engine/kernels/common.cuh b/engine/kernels/common.cuh
+--- a/engine/kernels/common.cuh	2026-12-23 20:52:49.805863166 +0700
++++ b/engine/kernels/common.cuh	2026-12-24 02:55:11.000000000 +0700
+@@ -23,6 +23,17 @@
+         "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+ }
+ 
++// Same with hardware byte_id selectors for packed 4-byte ue8m0 scales (zero shift/mask per MMA).
++template <uint16_t BID_A, uint16_t BID_B>
++__device__ __forceinline__ void mma_e4m3_e4m3_bid(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
++                                                  uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
++  asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
++      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
++      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"(BID_A), "h"((uint16_t)0),
++        "r"(sfb), "h"(BID_B), "h"((uint16_t)0));
++}
++
+ // Same with B in e2m1 (one value per byte, in bits 5:2).
+ __device__ __forceinline__ void mma_e4m3_e2m1(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                               uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+@@ -105,15 +116,36 @@
+   return v;
+ }
+ 
+-// Streaming loads that skip L1 allocation: weights are read once per step.
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++// Pure warp-uniform L2 evict_first cache descriptor (ptxas hoists into a uniform register pair).
++__device__ __forceinline__ uint64_t l2_evict_first_pol() {
++  uint64_t pol;
++  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
++  return pol;
++}
++#endif
++
++// Streaming loads that skip L1 allocation and mark L2 lines evict_first: weights are read once per step.
+ __device__ __forceinline__ uint2 ldg_stream64(const void* p) {
+   uint2 r;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  const uint64_t pol = l2_evict_first_pol();
++  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
++               : "=r"(r.x), "=r"(r.y)
++               : "l"(p), "l"(pol));
++#else
+   asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
++#endif
+   return r;
+ }
+ __device__ __forceinline__ uint32_t ldg_stream32(const void* p) {
+   uint32_t r;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  const uint64_t pol = l2_evict_first_pol();
++  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(r) : "l"(p), "l"(pol));
++#else
+   asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(p));
++#endif
+   return r;
+ }
+ // ldg_stream32 of a when flags & mask, else of b: one load issues, into one register, both addresses base +
+@@ -122,18 +154,35 @@
+ // register's old value alive for ptxas.
+ __device__ __forceinline__ uint32_t ldg_stream32_sel(uint32_t flags, uint32_t mask, const void* a, const void* b) {
+   uint32_t r;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  const uint64_t pol = l2_evict_first_pol();
++  asm volatile(
++      "{\n .reg .pred q;\n .reg .b32 m;\n and.b32 m, %1, %2;\n setp.ne.b32 q, m, 0;\n mov.u32 %0, 0;\n"
++      " @q ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%3], %5;\n"
++      " @!q ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%4], %5;\n}"
++      : "=r"(r)
++      : "r"(flags), "r"(mask), "l"(a), "l"(b), "l"(pol));
++#else
+   asm volatile(
+       "{\n .reg .pred q;\n .reg .b32 m;\n and.b32 m, %1, %2;\n setp.ne.b32 q, m, 0;\n mov.u32 %0, 0;\n"
+       " @q ld.global.nc.L1::no_allocate.u32 %0, [%3];\n @!q ld.global.nc.L1::no_allocate.u32 %0, [%4];\n}"
+       : "=r"(r)
+       : "r"(flags), "r"(mask), "l"(a), "l"(b));
++#endif
+   return r;
+ }
+ __device__ __forceinline__ uint4 ldg_stream128(const void* p) {
+   uint4 r;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  const uint64_t pol = l2_evict_first_pol();
++  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
++               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
++               : "l"(p), "l"(pol));
++#else
+   asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                : "l"(p));
++#endif
+   return r;
+ }
+ 
+diff -ruN a/engine/kernels/gemv16.cu b/engine/kernels/gemv16.cu
+--- a/engine/kernels/gemv16.cu	2026-12-20 02:40:48.781455354 +0700
++++ b/engine/kernels/gemv16.cu	2026-12-24 02:55:11.000000000 +0700
+@@ -80,6 +80,16 @@
+ // and 4 at e (x, y; z). Predicated rather than branched (h is warp-uniform).
+ __device__ __forceinline__ uint4 ldg_bf16x(uint32_t h, const uint8_t* r, const uint8_t* s, const uint8_t* e) {
+   uint4 v;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  const uint64_t pol = l2_evict_first_pol();
++  asm volatile(
++      "{\n\t.reg .pred p;\n\tsetp.lt.s32 p, %4, 0;\n\t"
++      "@p ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%5], %8;\n\t"
++      "@!p ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%6], %8;\n\t"
++      "@!p ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %2, [%7], %8;\n\t}"
++      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++      : "r"(h), "l"(r), "l"(s), "l"(e), "l"(pol));
++#else
+   asm volatile(
+       "{\n\t.reg .pred p;\n\tsetp.lt.s32 p, %4, 0;\n\t"
+       "@p ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%5];\n\t"
+@@ -87,6 +97,7 @@
+       "@!p ld.global.nc.L1::no_allocate.u32 %2, [%7];\n\t}"
+       : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+       : "r"(h), "l"(r), "l"(s), "l"(e));
++#endif
+   return v;
+ }
+ 
+@@ -94,7 +105,7 @@
+ // (lane t: k = 16t..16t+15, one 32-block). The k order inside an MMA is permuted identically for A and B.
+ // RB: the rows it is built for, 8 (k_gemv16) or 16 (k_gemv16_r16: rows 8..15 in the MMAs' upper half,
+ // lane group g has rows g and g + 8; the same weight loads and MMAs).
+-template <int FMT, int MT, bool CC, bool NORM, int RB, bool PRE2 = false>
++template <int FMT, int MT, bool CC, bool NORM, int RB, bool PRE2 = false, bool DO_PDL = true>
+ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W,
+                                             const uint8_t* __restrict__ S, int N, int K, int group_rows,
+                                             float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
+@@ -283,8 +294,10 @@
+   if constexpr (PRE2) {
+     if (p0 + KU < p1) load(bb, sb, p0 + KU);
+   }
+-  pdl_launch_dependents();
+-  pdl_wait();
++  if constexpr (DO_PDL) {
++    pdl_launch_dependents();
++    pdl_wait();
++  }
+   if constexpr (kSx) {
+     const bool first = blockIdx.x == 0;
+     rmsnorm_rows(nin.x, K, nin.w, M, K, nin.eps, red, sx, K + 32, first ? nin.q : nullptr, K, first ? nin.qs : nullptr,
+@@ -392,10 +405,11 @@
+                                                        float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
+                                                        uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn, int wk,
+                                                        NormIn nin) {
++  pdl_launch_dependents();
+   pdl_wait();
+   if ((mask[blockIdx.x] != 0) == (invert != 0)) return;
+   const int rows = M_ptr ? *M_ptr : M;
+-  gemv16_body<FMT, MT, false, NORM, kLowRows>(x, rows, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
++  gemv16_body<FMT, MT, false, NORM, kLowRows, false, false>(x, rows, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
+ }
+ 
+ template <int FMT, int MT, bool NORM>
+@@ -407,10 +421,11 @@
+                                                               float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
+                                                               uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn,
+                                                               int wk, NormIn nin) {
++  pdl_launch_dependents();
+   pdl_wait();
+   if ((mask[blockIdx.x] != 0) == (invert != 0)) return;
+   const int rows = M_ptr ? *M_ptr : M;
+-  gemv16_body<FMT, MT, false, NORM, kMaxRows>(x, rows, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
++  gemv16_body<FMT, MT, false, NORM, kMaxRows, false, false>(x, rows, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
+ }
+ 
+ template <int FMT, int MT, bool CC, bool NORM, int RB, bool PRE2 = false>
+diff -ruN a/engine/kernels/prefill.cu b/engine/kernels/prefill.cu
+--- a/engine/kernels/prefill.cu	2026-12-23 19:03:48.257235994 +0700
++++ b/engine/kernels/prefill.cu	2026-12-24 02:56:59.000000000 +0700
+@@ -150,6 +150,37 @@
+             make_uint4(__float_as_uint(s[4]), __float_as_uint(s[5]), __float_as_uint(s[6]), __float_as_uint(s[7])), pol);
+ }
+ 
++__device__ __forceinline__ void stg64_ef(void* p, uint2 v, uint64_t pol) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;" ::"l"(p), "r"(v.x), "r"(v.y), "l"(pol) : "memory");
++#else
++  (void)pol;
++  *reinterpret_cast<uint2*>(p) = v;
++#endif
++}
++
++// GROUP_M = 8 2D L2 CTA swizzle: maps (blockIdx.x, blockIdx.y) bijectively onto (nt, mt) so 8 consecutive
++// M-tiles share the same N-tile weights in GB10's 24 MiB L2 while every (nt, mt) tile runs exactly once.
++__device__ __forceinline__ void swizzle_cta_group_m8(int& nt, int& mt) {
++  constexpr int kGroupM = 8;
++  const int num_n = (int)gridDim.x;
++  const int num_m = (int)gridDim.y;
++  const int linear = (int)blockIdx.y * num_n + (int)blockIdx.x;
++  const int group_size = kGroupM * num_n;
++  const int group_id = linear / group_size;
++  const int first_m = group_id * kGroupM;
++  const int cur_group_m = min(kGroupM, num_m - first_m);
++  const int in_group = linear - group_id * group_size;
++  nt = in_group / cur_group_m;
++  mt = first_m + (in_group - nt * cur_group_m);
++}
++
++inline bool pf_gemm_swizzle() {
++  static const bool on =
++      !std::getenv("DSGB10_PF_GEMM_SWIZZLE") || std::atoi(std::getenv("DSGB10_PF_GEMM_SWIZZLE")) != 0;
++  return on;
++}
++
+ __device__ __forceinline__ void ldsm4(uint32_t addr, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
+   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+@@ -226,6 +257,7 @@
+   int n_inter;
+   const __nv_bfloat16* sum_part = nullptr;  // kEpiBf16Sum4: first kRanks - 1 partials
+   size_t sum_slot = 0;                      // kEpiBf16Sum4: stride between partials (elements)
++  bool swizzle = true;
+ };
+ 
+ template <int BM, int BN, int WM, int WN, int STAGES, int EPI>
+@@ -239,8 +271,10 @@
+   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+   const int wm = warp % NWM, wn = warp / NWM;
+   const int M = a.M, K = a.K, KT = K / 64, KB = K / 32;
+-  // n-tiles along x: the CTAs that read the same activation rows run together
+-  const int m0 = blockIdx.y * BM, nt = blockIdx.x;
++  // GROUP_M = 8 2D L2 CTA swizzle (DSGB10_PF_GEMM_SWIZZLE=0 reverts to raw blockIdx.x / blockIdx.y)
++  int nt = (int)blockIdx.x, mt_cta = (int)blockIdx.y;
++  if (a.swizzle) swizzle_cta_group_m8(nt, mt_cta);
++  const int m0 = mt_cta * BM;
+   int si = 0;
+   if (EPI == kEpiBf16)
+     while (si + 1 < a.nseg && nt >= a.tile0[si + 1]) ++si;
+@@ -320,11 +354,11 @@
+   }
+   load_sf(0);
+   for (int kt = 0; kt < KT; ++kt) {
+-    uint32_t sfa[2][MI], sfb[2][NI];
++    uint32_t sfa[MI], sfb[NI];
+ #pragma unroll
+-    for (int mi = 0; mi < MI; ++mi) sfa[0][mi] = sfa_n[mi], sfa[1][mi] = sfa_n[mi] >> 8;
++    for (int mi = 0; mi < MI; ++mi) sfa[mi] = sfa_n[mi];
+ #pragma unroll
+-    for (int ni = 0; ni < NI; ++ni) sfb[0][ni] = sfb_n[ni], sfb[1][ni] = sfb_n[ni] >> 8;
++    for (int ni = 0; ni < NI; ++ni) sfb[ni] = sfb_n[ni];
+     if (kt + 1 < KT) load_sf(kt + 1);
+     cp_async_wait<STAGES - 2>();
+     __syncthreads();
+@@ -351,9 +385,14 @@
+ #pragma unroll
+       for (int mi = 0; mi < MI; ++mi)
+ #pragma unroll
+-        for (int ni = 0; ni < NI; ++ni)
+-          mma_e4m3_e4m3(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1], sfa[kb][mi],
+-                        sfb[kb][ni]);
++        for (int ni = 0; ni < NI; ++ni) {
++          if (kb == 0)
++            mma_e4m3_e4m3_bid<0, 0>(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1],
++                                    sfa[mi], sfb[ni]);
++          else
++            mma_e4m3_e4m3_bid<1, 1>(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1],
++                                    sfa[mi], sfb[ni]);
++        }
+     }
+   }
+   cp_async_wait<0>();
+@@ -429,7 +468,9 @@
+   const size_t smem = std::max<size_t>((size_t)STAGES * (BM + BN) * 64, (size_t)BM * (BN + 8) * 2);
+   static bool attr = false;
+   if (!attr) set_smem(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI>, smem), attr = true;
+-  launch_pdl(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI>, dim3(ntiles, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true, a);
++  GemmArgs aa = a;
++  aa.swizzle = pf_gemm_swizzle();
++  launch_pdl(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI>, dim3(ntiles, (aa.M + BM - 1) / BM), dim3(NTH), smem, st, true, aa);
+ }
+ 
+ // =============================================================================================
+@@ -451,6 +492,7 @@
+   const uint8_t* W1 = nullptr;
+   float* yf1 = nullptr;
+   bool rnd = false;
++  bool swizzle = true;
+ };
+ 
+ // Fused MXFP8 x MXFP8 grouped wo_a GEMM: quantizes BF16 x -> e4m3+ue8m0 on-the-fly during K-tile load,
+@@ -466,7 +508,9 @@
+   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+   const int wm = warp % NWM, wn = warp / NWM;
+   const int M = a.M, K = a.K, KT = K / 64, KB = K / 32;
+-  const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
++  int nt = (int)blockIdx.x, mt_cta = (int)blockIdx.y;
++  if (a.swizzle) swizzle_cta_group_m8(nt, mt_cta);
++  const int m0 = mt_cta * BM, n0 = nt * BN;
+   const int grp = n0 / a.group_rows;
+ 
+   const uint8_t* bsrc[BCH];
+@@ -530,9 +574,9 @@
+   }
+   load_sfb(0);
+   for (int kt = 0; kt < KT; ++kt) {
+-    uint32_t sfb[2][NI];
++    uint32_t sfb[NI];
+ #pragma unroll
+-    for (int ni = 0; ni < NI; ++ni) sfb[0][ni] = sfb_n[ni], sfb[1][ni] = sfb_n[ni] >> 8;
++    for (int ni = 0; ni < NI; ++ni) sfb[ni] = sfb_n[ni];
+     if (kt + 1 < KT) load_sfb(kt + 1);
+     cp_async_wait<STAGES - 2>();
+     __syncthreads();
+@@ -541,14 +585,17 @@
+     dsk::cp_async_commit();
+     const uint32_t sa0 = s_base + (kt % STAGES) * STG, sb0 = sa0 + SA;
+     const uint8_t* smSA = smem + (kt % STAGES) * STG + SA + SB;
++    uint32_t sfa[MI];
++#pragma unroll
++    for (int mi = 0; mi < MI; ++mi)
++      sfa[mi] = *reinterpret_cast<const uint16_t*>(smSA + (wm * WM + mi * 16 + g + 8 * (lane & 1)) * 2);
+ #pragma unroll
+     for (int kb = 0; kb < 2; ++kb) {
+-      uint32_t af[MI][4], bfr[NI][2], sfa[MI];
++      uint32_t af[MI][4], bfr[NI][2];
+ #pragma unroll
+       for (int mi = 0; mi < MI; ++mi) {
+         const int r = wm * WM + mi * 16 + (lane & 7) + 8 * ((lane >> 3) & 1), c = 2 * kb + (lane >> 4);
+         ldsm4(sa0 + r * 64 + 16 * (c ^ ((r >> 1) & 3)), af[mi][0], af[mi][1], af[mi][2], af[mi][3]);
+-        sfa[mi] = smSA[(wm * WM + mi * 16 + g + 8 * (lane & 1)) * 2 + kb];
+       }
+ #pragma unroll
+       for (int nj = 0; nj < NI / 2; ++nj) {
+@@ -559,9 +606,14 @@
+ #pragma unroll
+       for (int mi = 0; mi < MI; ++mi)
+ #pragma unroll
+-        for (int ni = 0; ni < NI; ++ni)
+-          mma_e4m3_e4m3(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1], sfa[mi],
+-                        sfb[kb][ni]);
++        for (int ni = 0; ni < NI; ++ni) {
++          if (kb == 0)
++            mma_e4m3_e4m3_bid<0, 0>(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1],
++                                    sfa[mi], sfb[ni]);
++          else
++            mma_e4m3_e4m3_bid<1, 1>(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1],
++                                    sfa[mi], sfb[ni]);
++        }
+     }
+     if (nk < KT) quant_a(nk, nk % STAGES);
+   }
+@@ -600,8 +652,10 @@
+       std::max<size_t>((size_t)STAGES * (BM * 64 + BN * 64 + BM * 2), (size_t)BM * (BN + 8) * 2);
+   static bool attr = false;
+   if (!attr) set_smem(k_gemm_woa_fp8<BM, BN, WM, WN, STAGES>, smem), attr = true;
+-  launch_pdl(k_gemm_woa_fp8<BM, BN, WM, WN, STAGES>, dim3(a.N / BN, (a.M + BM - 1) / BM), dim3(NTH), smem, st, false,
+-             a);
++  G16Args aa = a;
++  aa.swizzle = pf_gemm_swizzle();
++  launch_pdl(k_gemm_woa_fp8<BM, BN, WM, WN, STAGES>, dim3(aa.N / BN, (aa.M + BM - 1) / BM), dim3(NTH), smem, st, false,
++             aa);
+ }
+ 
+ struct WoaPqArgs {
+@@ -611,6 +665,7 @@
+   int N, group_rows;
+   uint8_t *q, *qs;
+   int Q = 0, off = 0, k0 = 0;  // grouped mode: full-Q slice pitch, row offset within Q, first slice index
++  bool swizzle = true;
+ };
+ 
+ template <int BM, int BN, int WM, int WN, int STAGES, bool kGrouped = false>
+@@ -624,7 +679,9 @@
+   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+   const int wm = warp % NWM, wn = warp / NWM;
+   const int M = a.M, K = a.K, KT = K / 64, KB = K / 32, ldas = a.lda / 32;
+-  const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
++  int nt = (int)blockIdx.x, mt_cta = (int)blockIdx.y;
++  if (a.swizzle) swizzle_cta_group_m8(nt, mt_cta);
++  const int m0 = mt_cta * BM, n0 = nt * BN;
+   const int grp = n0 / a.group_rows;
+ 
+   const uint8_t* xq_base = a.xq;
+@@ -705,11 +762,11 @@
+   }
+   load_sf(0);
+   for (int kt = 0; kt < KT; ++kt) {
+-    uint32_t sfa[2][MI], sfb[2][NI];
++    uint32_t sfa[MI], sfb[NI];
+ #pragma unroll
+-    for (int mi = 0; mi < MI; ++mi) sfa[0][mi] = sfa_n[mi], sfa[1][mi] = sfa_n[mi] >> 8;
++    for (int mi = 0; mi < MI; ++mi) sfa[mi] = sfa_n[mi];
+ #pragma unroll
+-    for (int ni = 0; ni < NI; ++ni) sfb[0][ni] = sfb_n[ni], sfb[1][ni] = sfb_n[ni] >> 8;
++    for (int ni = 0; ni < NI; ++ni) sfb[ni] = sfb_n[ni];
+     if (kt + 1 < KT) load_sf(kt + 1);
+     cp_async_wait<STAGES - 2>();
+     __syncthreads();
+@@ -734,9 +791,14 @@
+ #pragma unroll
+       for (int mi = 0; mi < MI; ++mi)
+ #pragma unroll
+-        for (int ni = 0; ni < NI; ++ni)
+-          mma_e4m3_e4m3(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1], sfa[kb][mi],
+-                        sfb[kb][ni]);
++        for (int ni = 0; ni < NI; ++ni) {
++          if (kb == 0)
++            mma_e4m3_e4m3_bid<0, 0>(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1],
++                                    sfa[mi], sfb[ni]);
++          else
++            mma_e4m3_e4m3_bid<1, 1>(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1],
++                                    sfa[mi], sfb[ni]);
++        }
+     }
+   }
+   cp_async_wait<0>();
+@@ -773,9 +835,11 @@
+   const size_t smem = std::max<size_t>((size_t)STAGES * (BM * 64 + BN * 64), (size_t)BM * (BN + 8) * 2);
+   static bool attr = false;
+   if (!attr) set_smem(k_gemm_woa_fp8_pq<BM, BN, WM, WN, STAGES, kGrouped>, smem), attr = true;
++  WoaPqArgs aa = a;
++  aa.swizzle = pf_gemm_swizzle();
+   launch_pdl(k_gemm_woa_fp8_pq<BM, BN, WM, WN, STAGES, kGrouped>,
+-             dim3(a.N / BN, (a.M + BM - 1) / BM, kGrouped ? nslices : 1), dim3(NTH), smem, st, true,
+-             a);
++             dim3(aa.N / BN, (aa.M + BM - 1) / BM, kGrouped ? nslices : 1), dim3(NTH), smem, st, true,
++             aa);
+ }
+ 
+ template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN>
+@@ -3149,7 +3213,6 @@
+           }
+         }
+         if (rel_mask != 0u) {
+-          fence_acq_rel_gpu();
+           __syncwarp();
+           if (lane < 4 && ((rel_mask >> lane) & 1u)) st_rel_gpu_u32(my_tptr, tk_base + my_slot + 1u);
+         }
+@@ -3531,13 +3594,31 @@
+     }
+   }
+   asm volatile("barrier.sync 2, 384;\n" ::: "memory");
+-  for (int u = warp; u < rows * 6; u += 12) {
+-    const int r = u / 6, jb = u % 6;
+-    const float v = bf2f(sH[r * 200 + 32 * jb + lane]);
+-    const uint32_t ex = act_scale_byte(warp_max(fabsf(v)));
+-    const int dst_lane = hq_perm ? ((((lane >> 3) | ((lane & 4) ? 4 : 0)) << 2) | (lane & 3)) : lane;
+-    a.hq[(size_t)(base + r) * kInterP + q * 192 + 32 * jb + dst_lane] = (uint8_t)quant_e4m3(v, ex);
+-    if (lane == 0) a.hs[(size_t)(base + r) * kKB2P + q * 6 + jb] = (uint8_t)ex;
++  {
++    const uint64_t pol_hq = l2_policy(1);
++    const int total_u = rows * 6;
++    const int q4 = lane & 3, quad = lane & ~3, s0 = quad + ((q4 & 1) << 1);
++    for (int u0 = 0; u0 < total_u; u0 += 96) {
++      const int u = u0 + (tid >> 2);
++      const bool ok = u < total_u;
++      const int r = ok ? (u / 6) : 0;
++      const int jb = ok ? (u % 6) : 0;
++      float fv[8];
++      bf16x8(*reinterpret_cast<const uint4*>(&sH[r * 200 + 32 * jb + 8 * q4]), fv);
++      uint32_t ex;
++      uint2 qv = quant8(fv, ex);
++      if (hq_perm) {
++        const uint32_t ex0 = __shfl_sync(0xffffffffu, qv.x, s0);
++        const uint32_t ex1 = __shfl_sync(0xffffffffu, qv.x, s0 + 1);
++        const uint32_t oy0 = __shfl_sync(0xffffffffu, qv.y, s0);
++        const uint32_t oy1 = __shfl_sync(0xffffffffu, qv.y, s0 + 1);
++        qv = (q4 < 2) ? make_uint2(ex0, ex1) : make_uint2(oy0, oy1);
++      }
++      if (ok) {
++        stg64_ef(a.hq + (size_t)(base + r) * kInterP + q * 192 + 32 * jb + 8 * q4, qv, pol_hq);
++        if (q4 == 0) a.hs[(size_t)(base + r) * kKB2P + q * 6 + jb] = (uint8_t)ex;
++      }
++    }
+   }
+ }
+ 
+@@ -3811,17 +3892,36 @@
+     }
+   }
+   asm volatile("barrier.sync 2, 256;\n" ::: "memory");
+-  for (int u = warp; u < rows * 4; u += 8) {
+-    const int r = u >> 2, jb = u & 3;
+-    if (jb < 3) {
+-      const float v = bf2f(sH[r * 104 + 32 * jb + lane]);
+-      const uint32_t ex = act_scale_byte(warp_max(fabsf(v)));
+-      const int dst_lane = hq_perm ? ((((lane >> 3) | ((lane & 4) ? 4 : 0)) << 2) | (lane & 3)) : lane;
+-      a.hq[(size_t)(base + r) * kInterP + 192 + 32 * jb + dst_lane] = (uint8_t)quant_e4m3(v, ex);
+-      if (lane == 0) a.hs[(size_t)(base + r) * kKB2P + 6 + jb] = (uint8_t)ex;
+-    } else {
+-      a.hq[(size_t)(base + r) * kInterP + 288 + lane] = 0u;
+-      if (lane == 0) a.hs[(size_t)(base + r) * kKB2P + 9] = (uint8_t)act_scale_byte(0.f);
++  {
++    const uint64_t pol_hq = l2_policy(1);
++    const int total_u = rows * 4;
++    const int q4 = lane & 3, quad = lane & ~3, s0 = quad + ((q4 & 1) << 1);
++    for (int u0 = 0; u0 < total_u; u0 += 64) {
++      const int u = u0 + (tid >> 2);
++      const bool ok = u < total_u;
++      const int r = ok ? (u >> 2) : 0;
++      const int jb = ok ? (u & 3) : 0;
++      const int jb_s = jb < 3 ? jb : 0;
++      float fv[8];
++      bf16x8(*reinterpret_cast<const uint4*>(&sH[r * 104 + 32 * jb_s + 8 * q4]), fv);
++      uint32_t ex;
++      uint2 qv = quant8(fv, ex);
++      if (hq_perm) {
++        const uint32_t ex0 = __shfl_sync(0xffffffffu, qv.x, s0);
++        const uint32_t ex1 = __shfl_sync(0xffffffffu, qv.x, s0 + 1);
++        const uint32_t oy0 = __shfl_sync(0xffffffffu, qv.y, s0);
++        const uint32_t oy1 = __shfl_sync(0xffffffffu, qv.y, s0 + 1);
++        qv = (q4 < 2) ? make_uint2(ex0, ex1) : make_uint2(oy0, oy1);
++      }
++      if (ok) {
++        if (jb < 3) {
++          stg64_ef(a.hq + (size_t)(base + r) * kInterP + 192 + 32 * jb + 8 * q4, qv, pol_hq);
++          if (q4 == 0) a.hs[(size_t)(base + r) * kKB2P + 6 + jb] = (uint8_t)ex;
++        } else {
++          stg64_ef(a.hq + (size_t)(base + r) * kInterP + 288 + 8 * q4, make_uint2(0u, 0u), pol_hq);
++          if (q4 == 0) a.hs[(size_t)(base + r) * kKB2P + 9] = (uint8_t)act_scale_byte(0.f);
++        }
++      }
+     }
+   }
+ }
+diff -ruN a/engine/kernels/prefill_attn.cu b/engine/kernels/prefill_attn.cu
+--- a/engine/kernels/prefill_attn.cu	2026-12-23 10:30:14.851780417 +0700
++++ b/engine/kernels/prefill_attn.cu	2026-12-24 02:56:59.000000000 +0700
+@@ -17,6 +17,7 @@
+ // topk are prefetched while the current block computes.
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ 
+ #include "attn/attn_common.cuh"
+ #include "common/check.h"
+@@ -514,6 +515,7 @@
+   uint16_t* out;
+   uint8_t* out_q;
+   uint8_t* out_s;
++  bool contig;
+ };
+ 
+ __device__ __forceinline__ void issue_block64(const P64Args& a, uint8_t* sm, int p, int b, int st) {
+@@ -730,11 +732,14 @@
+   const uint4* qhi_base = reinterpret_cast<const uint4*>(sm + kOffQhi64) + ((hg * 2 + dg) * kQHi64) * 32;
+ 
+   const int G = gridDim.x;
+-  const int nrows = a.rows > (int)blockIdx.x ? (a.rows - 1 - (int)blockIdx.x) / G + 1 : 0;
++  const int row0 = a.contig ? (int)((int64_t)blockIdx.x * a.rows / G) : (int)blockIdx.x;
++  const int row_end = a.contig ? (int)((int64_t)(blockIdx.x + 1) * a.rows / G) : a.rows;
++  const int r_step = a.contig ? 1 : G;
++  const int nrows = a.contig ? (row_end - row0) : (a.rows > (int)blockIdx.x ? (a.rows - 1 - (int)blockIdx.x) / G + 1 : 0);
+   const int nitems = nrows * a.nb;
+   if (nitems == 0) return;
+ 
+-  int p_cur = __ldg(a.pos + blockIdx.x), p_nxt = (int)blockIdx.x + G < a.rows ? __ldg(a.pos + blockIdx.x + G) : 0;
++  int p_cur = __ldg(a.pos + row0), p_nxt = row0 + r_step < row_end ? __ldg(a.pos + row0 + r_step) : 0;
+   issue_tab64(a, sm, p_cur, 0);
+   issue_block64(a, sm, p_cur, 0, 0);
+   pa::cp_commit();
+@@ -743,17 +748,25 @@
+   float o0[8][4], o1[8][4];
+   float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
+   for (int it = 0; it < nitems; ++it) {
+-    const int ri = it / a.nb, b = it - ri * a.nb, r = blockIdx.x + ri * G, st = it & 1;
++    const int ri = it / a.nb, b = it - ri * a.nb, r = row0 + ri * r_step, st = it & 1;
+     const float2* tb = reinterpret_cast<const float2*>(sm + kOffTab64 + (ri & 1) * kRope * 4);
+     if (b == 0 && ri > 0) {
+       p_cur = p_nxt;
+-      p_nxt = r + G < a.rows ? __ldg(a.pos + r + G) : 0;
++      p_nxt = r + r_step < row_end ? __ldg(a.pos + r + r_step) : 0;
+     }
+     pa::cp_wait_all();
+     __syncthreads();
+     if (b == 0) {
+       load_q64(a, sm, tb, r, hg, kg, dg, qa_reg);
+       pa::bar_sync(9 + hg, 128);  // kg==1 sees Q_hi written by kg==0
++      if (a.contig && r + 1 < row_end) {
++        // Prefetch next query's Q (64 heads x 512 bf16 = 65536 B = 512 cache lines): 1 line per thread.
++        const int ph = tid >> 3;
++        const int pl = tid & 7;
++        const uint16_t* q_next = a.q + (size_t)(ph / attn::kHeads) * a.grp_stride +
++                                 ((size_t)(r + 1) * attn::kHeads + (ph % attn::kHeads)) * kHead + pl * 64;
++        asm volatile("prefetch.global.L2 [%0];" ::"l"(q_next));
++      }
+ #pragma unroll
+       for (int n = 0; n < 8; ++n) {
+         o0[n][0] = o0[n][1] = o0[n][2] = o0[n][3] = 0.f;
+@@ -764,7 +777,7 @@
+     }
+     if (it + 1 < nitems) issue_block64(a, sm, b + 1 < a.nb ? p_cur : p_nxt, b + 1 < a.nb ? b + 1 : 0, st ^ 1);
+     if (b == 0 && a.kmax > 0) issue_tk64(a, sm, r);
+-    if (b == 1 && r + G < a.rows) issue_tab64(a, sm, p_nxt, (ri + 1) & 1);
++    if (b == 1 && r + r_step < row_end) issue_tab64(a, sm, p_nxt, (ri + 1) & 1);
+     pa::cp_commit();
+ 
+     const uint8_t* cod = sm + kOffCode64 + st * kCodeB64;
+@@ -964,6 +977,8 @@
+   a.out = out;
+   a.out_q = out_q;
+   a.out_s = out_s;
++  static const bool contig = !std::getenv("DSGB10_PF_ATTN_CONTIG") || std::atoi(std::getenv("DSGB10_PF_ATTN_CONTIG")) != 0;
++  a.contig = contig;
+   if (out_q && out_s)
+     attn_p64_kernel<true><<<std::min(rows, nsm), kThreads64, kSmem64, s>>>(a);
+   else
+diff -ruN a/engine/kernels/prefill_mhc.cu b/engine/kernels/prefill_mhc.cu
+--- a/engine/kernels/prefill_mhc.cu	2026-12-20 02:40:48.781455354 +0700
++++ b/engine/kernels/prefill_mhc.cu	2026-12-24 02:55:11.000000000 +0700
+@@ -16,6 +16,7 @@
+ // CTAs pulls hc_fn's parts (cold: each boundary has its own) and res from DRAM only a block or two ahead.
+ // hc_post, hc_pre, the norm and the Sinkhorn are attn's op for op (bit-identical); the projection
+ // differs from attn::hc_partial (and cuBLAS) in summation order only.
++#include <cstdlib>
+ #include "attn/attn_common.cuh"
+ #include "common/check.h"
+ #include "kernels/common.cuh"
+@@ -440,7 +441,8 @@
+ };
+ 
+ template <int R, bool POST>
+-__global__ void __launch_bounds__(kSThreads) hc_bsplit_kernel(HcBoundary a, int rows, float* scr, int* cnt) {
++__global__ void __launch_bounds__(kSThreads) hc_bsplit_kernel(HcBoundary a, int rows, float* scr, int* cnt,
++                                                              bool discard_scr) {
+   constexpr int kS = SSmem<R>::S, kMT = SSmem<R>::MT, kRowsP = 16 * kMT, kSubB = R * kSHalf * 2;
+   extern __shared__ __align__(16) uint8_t smem_raw[];
+   SSmem<R>& sm = *reinterpret_cast<SSmem<R>*>(smem_raw);
+@@ -642,6 +644,20 @@
+       sm.rsx[rr] = rsqrtf(__fadd_rn(__fmul_rn(tot, 1.0f / kDim), attn::kNormEps));
+     }
+   __syncthreads();
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  // g_split_scr is private scratch owned solely by hc_bsplit_kernel and is 100% dead after this barrier.
++  // R * kSScr * sizeof(float) is an exact multiple of 128 B for R in {4, 8, 16} (7296 / 14592 / 29184 B),
++  // and r0 * kSScr * sizeof(float) is 128 B aligned on cudaMalloc'd scr (256 B aligned).
++  if (discard_scr) {
++    constexpr int kScrLines = (R * kSScr * (int)sizeof(float)) / 128;
++    static_assert((R * kSScr * (int)sizeof(float)) % 128 == 0, "128B aligned discard");
++    uint8_t* scr_base = reinterpret_cast<uint8_t*>(scr + (size_t)r0 * kSScr);
++    for (int i = tid; i < kScrLines; i += kSThreads)
++      asm volatile("discard.global.L2 [%0], 128;\n" ::"l"(scr_base + (size_t)i * 128) : "memory");
++  }
++#else
++  (void)discard_scr;
++#endif
+   if (proj && tid < (R < 8 ? 32 : 4 * R)) {  // attn::hc_finish, as the default kernel
+     const int rr = tid >> 2, j = tid & 3, r = r0 + rr;
+     const bool valid = rr < nr;
+@@ -778,10 +794,12 @@
+     attr = true;
+   }
+   const dim3 grid((rows + R - 1) / R, 2);
++  static const bool discard_scr =
++      !std::getenv("DSGB10_MHC_DISCARD") || std::atoi(std::getenv("DSGB10_MHC_DISCARD")) != 0;
+   if (a.sub)
+-    hc_bsplit_kernel<R, true><<<grid, kSThreads, smem, s>>>(a, rows, g_split_scr, g_split_cnt);
++    hc_bsplit_kernel<R, true><<<grid, kSThreads, smem, s>>>(a, rows, g_split_scr, g_split_cnt, discard_scr);
+   else
+-    hc_bsplit_kernel<R, false><<<grid, kSThreads, smem, s>>>(a, rows, g_split_scr, g_split_cnt);
++    hc_bsplit_kernel<R, false><<<grid, kSThreads, smem, s>>>(a, rows, g_split_scr, g_split_cnt, discard_scr);
+   CUDA_CHECK(cudaGetLastError());
+ }
+ }  // namespace
+diff -ruN a/engine/model/model.cu b/engine/model/model.cu
+--- a/engine/model/model.cu	2026-12-23 20:50:56.578462528 +0700
++++ b/engine/model/model.cu	2026-12-24 02:54:28.000000000 +0700
+@@ -28,6 +28,34 @@
+ 
+ namespace {
+ 
++bool pearl_capture_quiesce_on() {
++  static const bool on =
++      !getenv("DSGB10_PEARL_CAPTURE_QUIESCE") || atoi(getenv("DSGB10_PEARL_CAPTURE_QUIESCE")) != 0;
++  return on;
++}
++
++bool pearl_commit_staged_on() {
++  static const bool on =
++      !getenv("DSGB10_PEARL_COMMIT_STAGED") || atoi(getenv("DSGB10_PEARL_COMMIT_STAGED")) != 0;
++  return on;
++}
++
++struct PearlCaptureQuiesceGuard {
++  pearl::PearlRuntime* pr = nullptr;
++  explicit PearlCaptureQuiesceGuard(pearl::PearlRuntime* p) : pr((p && pearl_capture_quiesce_on()) ? p : nullptr) {
++    if (pr) pr->begin_capture_quiesce();
++  }
++  void end() {
++    if (pr) {
++      pr->end_capture_quiesce();
++      pr = nullptr;
++    }
++  }
++  ~PearlCaptureQuiesceGuard() { end(); }
++  PearlCaptureQuiesceGuard(const PearlCaptureQuiesceGuard&) = delete;
++  PearlCaptureQuiesceGuard& operator=(const PearlCaptureQuiesceGuard&) = delete;
++};
++
+ // Bench only (Model::set_route_shift): row blockIdx.x's router logits [kExperts] rotated by
+ // shift * (row / group).
+ // DIAGNOSTICS (DSGB10_ROUTE_DUMP=FILE, rank 0): layer L's routed experts of every row into a ring by step,
+@@ -1448,7 +1476,11 @@
+   // Golden checks run eagerly. Rank 0's dumps add no collectives, so the other ranks may still replay.
+   uint32_t eager = flags & (kFlagInject | kFlagInjectSub | kFlagLogits);
+   if (rank == 0 && sink) eager |= flags & kFlagDump;
+-  if (pearl_rt) { pearl_rt->touch_active(); pearl_rt->wait_prep_quiesce(); }  // PEARL_V4_V070
++  if (pearl_rt) {
++    pearl_rt->touch_active();
++    pearl_rt->wait_prep_quiesce();  // PEARL_V4_V070
++    if (pearl_commit_staged_on()) pearl_rt->commit_staged_b(st);  // PEARL_V4_V090: stream-ordered B-side rotation
++  }
+   const int slot = (int)(n % ops::kOutSlots);
+   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+   if (opt.graphs && !eager && warm[R]) {
+@@ -1523,6 +1555,7 @@
+ cudaGraphExec_t Model::Impl::ensure_sample_graph(int max_rows) {
+   auto it = sample_graphs.find(max_rows);
+   if (it != sample_graphs.end()) return it->second;
++  PearlCaptureQuiesceGuard pearl_cap_guard(pearl_rt);
+   const auto mode = cudaStreamCaptureModeThreadLocal;
+   cudaGraph_t g, cap;
+   CUDA_CHECK(cudaGraphCreate(&g, 0));
+@@ -1547,6 +1580,7 @@
+   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ep.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
+   ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, nullptr, exact_sample_ctx(h_exact, true), st);
+   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
++  pearl_cap_guard.end();
+   cudaGraphExec_t e;
+   CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
+   CUDA_CHECK(cudaGraphDestroy(g));
+@@ -1561,6 +1595,7 @@
+   const auto key = std::make_pair(R, ctx);
+   const auto it = graphs.find(key);
+   if (it != graphs.end()) return it->second;
++  PearlCaptureQuiesceGuard pearl_cap_guard(pearl_rt);
+   const auto mode = cudaStreamCaptureModeThreadLocal;
+   cudaGraph_t g, cap;
+   CUDA_CHECK(cudaGraphCreate(&g, 0));
+@@ -1592,6 +1627,7 @@
+   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ep.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
+   ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, nullptr, exact_sample_ctx(h_exact, true), st);
+   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
++  pearl_cap_guard.end();
+   cudaGraphExec_t e;
+   CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
+   CUDA_CHECK(cudaGraphDestroy(g));
+@@ -1628,6 +1664,9 @@
+   return -logf(-log1pf(-x));
+ }
+ 
++__device__ __forceinline__ void cert_pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
++__device__ __forceinline__ void cert_pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
++
+ // Row b = blockIdx.x: xn[b] = an upper bound of ||x_b||_2 (x the normed final hidden); cand[b] = this rank's largest
+ // lower bound of a logit (Mode 0 greedy & Mode 2 top-p) or Gumbel-perturbed logit/T (Mode 1 untruncated Gumbel).
+ // Block 0 clears the CTA mask and counts the step.
+@@ -1637,6 +1676,8 @@
+   __shared__ float sv[32];
+   __shared__ int si[32];
+   const int b = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
++  cert_pdl_trigger();
++  cert_pdl_wait();
+   if (b == 0) {
+     for (int i = t; i < kCertMaskBytes; i += 1024) mask[i] = 0;
+     if (t == 0) stats[0] += 1;
+@@ -1719,6 +1760,8 @@
+                                                     float* logits, uint8_t* mask, uint32_t* stats, int force,
+                                                     float delta_scale) {
+   const int b = blockIdx.x, t = threadIdx.x;
++  cert_pdl_trigger();
++  cert_pdl_wait();
+   if (b >= R) return;
+   const float T = g[b].v, n = xn[b];
+   const bool forced = force > 0 && stats[0] % (uint32_t)force == 0;
+@@ -1853,23 +1896,28 @@
+   const int ncand = R <= dsk::kLowRows ? dsk::kLowRows : kCertRows;
+   const bool fp4 = cert.h4 && cert.B4 && R <= cert.fp4_max_r;
+   const float* Bptr = fp4 ? cert.B4 : cert.B;
++  static const bool cert_pdl = !getenv("DSGB10_CERT_PDL") || atoi(getenv("DSGB10_CERT_PDL")) != 0;
+   dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
++  dsk::GemvCfg ccert{2, 1, 8};
++  ccert.pdl = cert_pdl;
+   if (fp4)
+-    dsk::gemv_fp4w_f32(hfin, R, cert.h4, cert.h4s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
++    dsk::gemv_fp4w_f32(hfin, R, cert.h4, cert.h4s, kVocabPart, kDim, cert.clog, ccert, st);
+   else
+-    dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
+-  attn::launch(k_cert_lo, dim3(ncand), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
++    dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, ccert, st);
++  attn::launch(k_cert_lo, dim3(ncand), dim3(1024), 0, st, cert_pdl, (const float*)cert.clog, (const bf16*)hfin,
+                (const float*)Bptr, (const ops::StepIn*)in_d, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask,
+                cert.stats, cert.bscale);
+   comm::argmax_rows(ch, cert.cand, cert.gcand, ncand, st);  // COLLECTIVE: each row's threshold over the ranks
+-  attn::launch(k_cert_mask, dim3(ncand), dim3(1024), 0, st, false, (const float*)cert.clog, (const float*)Bptr,
++  attn::launch(k_cert_mask, dim3(ncand), dim3(1024), 0, st, cert_pdl, (const float*)cert.clog, (const float*)Bptr,
+                (const float*)cert.xn, (const comm::ArgMax*)cert.gcand, (const ops::StepIn*)in_d, R, kVocabPart * rank,
+                logits, cert.mask, cert.stats, cert.force, cert.delta_scale);
+   static const bool reuse_hfin = !getenv("DSGB10_CERT_REUSE_HFIN") || atoi(getenv("DSGB10_CERT_REUSE_HFIN")) != 0;
++  dsk::GemvCfg cmask = chead;
++  cmask.pdl = cert_pdl;
+   if (reuse_hfin)
+-    dsk::gemv_bf16x_masked(hfin, R, head, kVocabPart, kDim, logits, chead, cert.mask, st);
++    dsk::gemv_bf16x_masked(hfin, R, head, kVocabPart, kDim, logits, cmask, cert.mask, st);
+   else
+-    dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, chead, cert.mask, st);
++    dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, cmask, cert.mask, st);
+   if (cert.check) {
+     dsk::gemv_bf16x_norm(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, cert.logits2, nullptr, chead, st);
+     attn::launch(k_cert_check, dim3(ncand), dim3(1024), 0, st, false, (const float*)logits, (const float*)cert.logits2,
+diff -ruN a/engine/model/spec.cu b/engine/model/spec.cu
+--- a/engine/model/spec.cu	2026-12-23 19:03:48.264153704 +0700
++++ b/engine/model/spec.cu	2026-12-24 02:54:28.000000000 +0700
+@@ -58,6 +58,34 @@
+ 
+ namespace {
+ 
++bool pearl_capture_quiesce_on() {
++  static const bool on =
++      !getenv("DSGB10_PEARL_CAPTURE_QUIESCE") || atoi(getenv("DSGB10_PEARL_CAPTURE_QUIESCE")) != 0;
++  return on;
++}
++
++bool pearl_commit_staged_on() {
++  static const bool on =
++      !getenv("DSGB10_PEARL_COMMIT_STAGED") || atoi(getenv("DSGB10_PEARL_COMMIT_STAGED")) != 0;
++  return on;
++}
++
++struct PearlCaptureQuiesceGuard {
++  pearl::PearlRuntime* pr = nullptr;
++  explicit PearlCaptureQuiesceGuard(pearl::PearlRuntime* p) : pr((p && pearl_capture_quiesce_on()) ? p : nullptr) {
++    if (pr) pr->begin_capture_quiesce();
++  }
++  void end() {
++    if (pr) {
++      pr->end_capture_quiesce();
++      pr = nullptr;
++    }
++  }
++  ~PearlCaptureQuiesceGuard() { end(); }
++  PearlCaptureQuiesceGuard(const PearlCaptureQuiesceGuard&) = delete;
++  PearlCaptureQuiesceGuard& operator=(const PearlCaptureQuiesceGuard&) = delete;
++};
++
+ constexpr int kSegs = dspark::kMaxGatherSegs;
+ struct GatherArgs {
+   dspark::GatherSeg s[kSegs];
+@@ -1412,6 +1440,7 @@
+   Spec& sp = *spec;
+   const auto it = sp.graphs.find(ctx);
+   if (it != sp.graphs.end()) return it->second;
++  PearlCaptureQuiesceGuard pearl_cap_guard(pearl_rt);
+   const clock_t t0 = clock();
+   size_t free0 = 0, free1 = 0, total = 0;
+   CUDA_CHECK(cudaMemGetInfo(&free0, &total));
+@@ -1559,6 +1588,7 @@
+                                sp.draft->gcand());
+   CUDA_CHECK(cudaGetLastError());
+   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
++  pearl_cap_guard.end();
+   cudaGraphExec_t e;
+   CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
+   CUDA_CHECK(cudaGraphDestroy(g));
+@@ -1591,6 +1621,7 @@
+   const auto it = gmap.find(ctx);
+   if (it != gmap.end()) return it->second;
+   if (sp.bents < 2) die("model: a batch spec step needs Options::slots > 1");
++  PearlCaptureQuiesceGuard pearl_cap_guard(pearl_rt);
+   const clock_t t0 = clock();
+   size_t free0 = 0, free1 = 0, total = 0;
+   CUDA_CHECK(cudaMemGetInfo(&free0, &total));
+@@ -1955,6 +1986,7 @@
+   k_spec_publish_batch<<<1, 32, 0, st>>>(in_d, out_h);
+   CUDA_CHECK(cudaGetLastError());
+   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
++  pearl_cap_guard.end();
+   cudaGraphExec_t e;
+   const cudaError_t ie = cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority);
+   if (ie != cudaSuccess) {  // DIAGNOSTICS: what the graph holds, then the error
+@@ -2117,7 +2149,10 @@
+     engram_prepare(pos0, R, seq);
+   }
+   const cudaGraphExec_t e = spec_graph(scan_ctx(pos_last));
+-  if (pearl_rt) pearl_rt->wait_prep_quiesce();  // PEARL_V4_V070
++  if (pearl_rt) {
++    pearl_rt->wait_prep_quiesce();  // PEARL_V4_V070
++    if (pearl_commit_staged_on()) pearl_rt->commit_staged_b(st);  // PEARL_V4_V090: stream-ordered B-side rotation
++  }
+   const int slot = (int)(n % ops::kOutSlots);
+   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+   CUDA_CHECK(cudaGraphLaunch(e, st));
+@@ -2144,7 +2179,10 @@
+     late.pos0 = -1, late.R = 0, late.seq[0] = seq[0], late.seq[1] = seq[1];
+   }
+   const cudaGraphExec_t e = spec_graph(scan_ctx(std::min(pos_bound, opt.max_ctx - 1)));
+-  if (pearl_rt) pearl_rt->wait_prep_quiesce();
++  if (pearl_rt) {
++    pearl_rt->wait_prep_quiesce();
++    if (pearl_commit_staged_on()) pearl_rt->commit_staged_b(st);  // PEARL_V4_V090
++  }
+   const int slot = (int)(n % ops::kOutSlots);
+   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+   CUDA_CHECK(cudaGraphLaunch(e, st));
+@@ -2267,7 +2305,10 @@
+     engram_rows(R, in.tokens, in.pos, in.slot, seq, ops::spec_body_rows(R));
+   }
+   const cudaGraphExec_t e = spec_batch_graph(scan_ctx(pos_last));
+-  if (pearl_rt) pearl_rt->wait_prep_quiesce();
++  if (pearl_rt) {
++    pearl_rt->wait_prep_quiesce();
++    if (pearl_commit_staged_on()) pearl_rt->commit_staged_b(st);  // PEARL_V4_V090
++  }
+   const int slot = (int)(n % ops::kOutSlots);
+   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+   CUDA_CHECK(cudaGraphLaunch(e, st));
+@@ -2305,7 +2346,10 @@
+   }
+   // copy drafts: a step that carries a copy window runs the copy step graph (DSGB10_EXACT_SOLO), every other the batch step graph
+   const cudaGraphExec_t e = spec_batch_graph(scan_ctx(std::min(b.pos_bound, opt.max_ctx - 1)), in.copy_on != 0);
+-  if (pearl_rt) pearl_rt->wait_prep_quiesce();
++  if (pearl_rt) {
++    pearl_rt->wait_prep_quiesce();
++    if (pearl_commit_staged_on()) pearl_rt->commit_staged_b(st);  // PEARL_V4_V090
++  }
+   const int slot = (int)(n % ops::kOutSlots);
+   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+   CUDA_CHECK(cudaGraphLaunch(e, st));
+diff -ruN a/engine/server/main.cpp b/engine/server/main.cpp
+--- a/engine/server/main.cpp	2026-12-23 19:03:48.253433950 +0700
++++ b/engine/server/main.cpp	2026-12-24 02:53:22.000000000 +0700
+@@ -1138,7 +1138,29 @@
+   }
+   pearl::PearlRuntime pearl_rt(pearl_cfg);
+   if (pearl_cfg.enabled) {
++    // Isolate Pearl background threads (poll_thr, submit_thr, Plonky2/Rayon) off Mia's pinned cores
++    // (RDMA proxy CPU 5, wave probe CPU 6, Engram CPU 9, Serve I/O CPU 12, main decode thread CPU 15).
++    static const bool isolate_pearl =
++        !std::getenv("DSGB10_PEARL_CPU_ISOLATE") || std::atoi(std::getenv("DSGB10_PEARL_CPU_ISOLATE")) != 0;
++    cpu_set_t orig_mask;
++    bool isolated_mask = false;
++    if (isolate_pearl) {
++      CPU_ZERO(&orig_mask);
++      if (sched_getaffinity(0, sizeof(orig_mask), &orig_mask) == 0) {
++        cpu_set_t pearl_mask = orig_mask;
++        for (int cpu : {5, 6, 9, 12, 15}) {
++          if (cpu < CPU_SETSIZE) CPU_CLR(cpu, &pearl_mask);
++        }
++        if (CPU_COUNT(&pearl_mask) > 0 && sched_setaffinity(0, sizeof(pearl_mask), &pearl_mask) == 0)
++          isolated_mask = true;
++      }
++    }
+     pearl_rt.start();
++    if (isolated_mask) {
++      sched_setaffinity(0, sizeof(orig_mask), &orig_mask);
++      if (a.rank == 0)
++        std::printf("pearl[rank 0]: isolated background threads off Mia pinned CPUs {5,6,9,12,15}\n");
++    }
+     m.set_pearl(&pearl_rt);
+     if (pearl_cfg.infer_mine && pearl_cfg.infer_decode) {
+       bool ready = pearl_rt.wait_initial_ready(15.0);
+diff -ruN a/engine/server/serve.cpp b/engine/server/serve.cpp
+--- a/engine/server/serve.cpp	2026-12-23 19:03:48.255459450 +0700
++++ b/engine/server/serve.cpp	2026-12-24 02:54:28.000000000 +0700
+@@ -64,6 +64,7 @@
+ #include <cerrno>
+ #include <chrono>
+ #include <condition_variable>
++#include <cstdlib>
+ #include <cstdio>
+ #include <cstring>
+ #include <deque>
+@@ -214,6 +215,13 @@
+     ev_.pop_front();
+     return true;
+   }
++  bool pop_until(Event& e, std::chrono::steady_clock::time_point deadline) {
++    std::unique_lock<std::mutex> l(mu_);
++    if (!cv_.wait_until(l, deadline, [&] { return !ev_.empty(); })) return false;
++    e = std::move(ev_.front());
++    ev_.pop_front();
++    return true;
++  }
+   // Only the server thread pops events. The reader appends to a deque, which
+   // preserves element references. Do not keep the pointer across pop().
+   const Request* next_submit() {
+@@ -486,6 +494,19 @@
+   return v;
+ }
+ 
++// Idle-engine adaptive burst coalescing cap in microseconds (DSGB10_BURST_CAP_US, default 12000; 0 disables).
++// Solo idle request waits at most 1 ms; additional arrivals within 8 ms slide the deadline forward by +3 ms
++// (and +1 ms thereafter) up to the cap, never reopening an expired deadline.
++uint64_t burst_cap_us() {
++  static const uint64_t v = [] {
++    const char* e = getenv("DSGB10_BURST_CAP_US");
++    if (!e || !*e) return (uint64_t)12000;
++    const long long x = std::atoll(e);
++    return x > 0 ? (uint64_t)std::min<long long>(x, 100000) : (uint64_t)0;
++  }();
++  return v;
++}
++
+ // The server's index of a planned stop's kept sessions (keep(); keepfile.h: 0600 in a 0700 directory,
+ // whole or not at all): a header, then each session: id, handle, restart ranges, LRU clock and time,
+ // history, encoder-only snapshots.
+@@ -650,12 +671,55 @@
+         ready_.pop_front();
+       } else if (!wait_.empty() && admit(wait_.front(), true)) {
+         continue;
+-      } else if (io_.pop(e, (rot_.empty() && reads_.empty()) ? pearl_idle_wait_ms() : 0)) {
++      } else if (const bool was_idle = rot_.empty() && reads_.empty();
++                 io_.pop(e, was_idle ? pearl_idle_wait_ms() : 0)) {
+         if (e.release) {
+           if (flying_.count(e.session)) later_.insert(e.session);
+           else release(e.session);
+         } else if (!e.rq.conn->dead) {  // a gone front-end's requests need no answer
+-          admit(e.rq);
++          const uint64_t cap_us = (was_idle && wait_.empty() && slot_.size() > 1) ? burst_cap_us() : 0;
++          if (cap_us > 0) {
++            const uint64_t coalesce_us = std::min<uint64_t>(1000, cap_us);
++            const uint64_t wide_cap_us = std::min<uint64_t>(8000, cap_us);
++            const uint64_t slide_us = std::clamp<uint64_t>(coalesce_us, 300, 1000);
++            const uint64_t wide_slide_us = 3 * slide_us;
++            const auto t_start = std::chrono::steady_clock::now();
++            auto deadline = t_start + std::chrono::microseconds(coalesce_us);
++            const auto cap_tp = t_start + std::chrono::microseconds(cap_us);
++            const auto wide_cap_tp = t_start + std::chrono::microseconds(wide_cap_us);
++            std::vector<Event> burst;
++            burst.reserve(slot_.size());
++            burst.push_back(std::move(e));
++            size_t submits = 1;
++            while (!g_stop && submits < slot_.size()) {
++              if (std::chrono::steady_clock::now() >= deadline) break;
++              Event e2;
++              if (!io_.pop_until(e2, deadline)) break;
++              const auto t_arr = std::chrono::steady_clock::now();
++              if (e2.release) {
++                burst.push_back(std::move(e2));
++                continue;
++              }
++              if (e2.rq.conn->dead) continue;
++              ++submits;
++              if (t_arr < deadline) {
++                const auto narrow = std::min(t_arr + std::chrono::microseconds(slide_us), cap_tp);
++                const auto wide = std::min(t_arr + std::chrono::microseconds(wide_slide_us), wide_cap_tp);
++                deadline = std::max(deadline, std::max(narrow, wide));
++              }
++              burst.push_back(std::move(e2));
++            }
++            for (Event& ev : burst) {
++              if (ev.release) {
++                if (flying_.count(ev.session)) later_.insert(ev.session);
++                else release(ev.session);
++              } else if (!ev.rq.conn->dead) {
++                admit(ev.rq);
++              }
++            }
++          } else {
++            admit(e.rq);
++          }
+         }
+       } else if (!reads_.empty()) {
+         weave();
+@@ -1611,7 +1675,7 @@
+ 
+   std::list<Read>::iterator pick_second_for_pair(std::list<Read>::iterator it1) {
+     const uint64_t no = ws_.picks + 2;
+-    const bool waited = (no % weave::kWaitedEvery) == 0;
++    const bool waited = (no % weave::waited_every()) == 0;
+     auto best = reads_.end();
+     for (auto it = reads_.begin(); it != reads_.end(); ++it) {
+       if (it == it1) continue;
+diff -ruN a/engine/server/weave.h b/engine/server/weave.h
+--- a/engine/server/weave.h	2026-12-23 10:30:14.853780409 +0700
++++ b/engine/server/weave.h	2026-12-24 02:53:22.000000000 +0700
+@@ -4,6 +4,7 @@
+ #pragma once
+ #include <algorithm>
+ #include <cstdint>
++#include <cstdlib>
+ 
+ namespace srv::weave {
+ 
+@@ -46,7 +47,17 @@
+   return end;
+ }
+ 
+-constexpr uint64_t kWaitedEvery = 4;  // every fourth chunk is the longest-waiting read's
++constexpr uint64_t kWaitedEvery = 16;  // every kWaitedEvery-th chunk is the longest-waiting read's (DSGB10_WAITED_EVERY)
++
++inline uint64_t waited_every() {
++  static const uint64_t v = [] {
++    const char* e = std::getenv("DSGB10_WAITED_EVERY");
++    if (!e || !*e) return kWaitedEvery;
++    const long long x = std::atoll(e);
++    return x > 0 ? (uint64_t)x : kWaitedEvery;
++  }();
++  return v;
++}
+ 
+ // A prompt read in progress, as the decisions see it.
+ struct Entry {
+@@ -58,12 +69,12 @@
+ };
+ 
+ // The read that has chunk number `no`, of the reads in progress: the one with the fewest rows left (a short
+-// prompt is not held up by a long one); every kWaitedEvery-th chunk the one that waited longest for one
++// prompt is not held up by a long one); every waited_every()-th chunk the one that waited longest for one
+ // (every read keeps going whatever arrives).
+ template <class It>
+ It pick(It first, It last, uint64_t no) {
+   It it = first;
+-  const bool waited = no % kWaitedEvery == 0;
++  const bool waited = no % waited_every() == 0;
+   for (It k = first; k != last; ++k)
+     if (waited ? k->picked < it->picked : k->n - k->pos < it->n - it->pos) it = k;
+   return it;

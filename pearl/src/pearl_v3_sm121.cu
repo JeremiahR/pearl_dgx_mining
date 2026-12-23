@@ -51,7 +51,7 @@ __device__ __forceinline__ void ldmatrix_x4_u32(uint32_t& r0, uint32_t& r1, uint
                : "r"(addr));
 }
 
-__device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+[[maybe_unused]] __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
                                             const void* smem_ptr) {
   ldmatrix_x4_u32(r0, r1, r2, r3, smem_u32(smem_ptr));
 }
@@ -623,7 +623,9 @@ __global__ __launch_bounds__(128, 2) void k_v3_mine_128x128x64_tma(
   uint8_t* sB = smem + STAGES * 8192;                               // STAGES * 8192 B
   uint64_t* bars = reinterpret_cast<uint64_t*>(smem + STAGES * 16384);  // STAGES * 8 B
 
-  if (tid == 0) {
+  if (wid == 0 && tma::elect_one_sync()) {
+    tma::prefetch_descriptor(&tmap_a);
+    tma::prefetch_descriptor(&tmap_b);
 #pragma unroll
     for (int s = 0; s < STAGES; ++s) {
       tma::mbarrier_init(&bars[s], 1u);
@@ -896,9 +898,10 @@ __global__ __launch_bounds__(384, 1) void k_v3_mine_ws_tma(
     const uint32_t* __restrict__ d_bound_le,
     V3HitRecord* __restrict__ d_hit, int m, int n, int k) {
   static_assert(STAGES == 3, "k_v3_mine_ws_tma requires STAGES=3");
-  constexpr int SA_BYTES = 8192;    // 128 x 64
-  constexpr int SB_BYTES = 16384;   // 256 x 64 = two 128x64 tiles (sB0, sB1)
-  constexpr int SJP_BYTES = 16384;  // 256 threads x 16 uint32
+  constexpr int SA_BYTES = 8192;             // 128 x 64
+  constexpr int SB_BYTES = 16384;            // 256 x 64 = two 128x64 tiles (sB0, sB1)
+  constexpr int kJpStride = 17;              // padded stride (gcd(17, 32) == 1 -> 0 bank conflicts!)
+  constexpr int SJP_BYTES = 256 * kJpStride * 4;  // 17,408 B (256B aligned!)
 
   const int grid_m = m >> 7;
   const int grid_n = n >> 8;
@@ -907,18 +910,22 @@ __global__ __launch_bounds__(384, 1) void k_v3_mine_ws_tma(
   const int n_chunks = n_k64 >> 1;
   if (blockIdx.x >= total_tiles || n_chunks <= 0) return;
 
-  const int tid = threadIdx.x;  // 0..351 (11 warps)
-  const int wid = tid >> 5;     // 0..10
+  const int tid = threadIdx.x;  // 0..383 (12 warps = 3 aligned 128-thread warpgroups)
+  const int wid = tid >> 5;     // 0..11
   const int lane = tid & 31;
 
   // Dynamic SMEM starts at exact offset 0 (512B/1024B-aligned for SWIZZLE_64B). Zero static SMEM!
   extern __shared__ __align__(128) uint8_t smem[];
-  uint8_t* sA = smem;                                                        // [0 .. 24575]
-  uint8_t* sB = smem + STAGES * SA_BYTES;                                    // [24576 .. 73727]
-  uint4* sJp = reinterpret_cast<uint4*>(smem + STAGES * (SA_BYTES + SB_BYTES));  // [73728 .. 90111]
+  uint8_t* sA = smem;                                                                // [0 .. 24575]
+  uint8_t* sB = smem + STAGES * SA_BYTES;                                            // [24576 .. 73727]
+  uint32_t* sJp = reinterpret_cast<uint32_t*>(smem + STAGES * (SA_BYTES + SB_BYTES));  // [73728 .. 91135]
   V3WsMeta* meta = reinterpret_cast<V3WsMeta*>(
-      smem + STAGES * (SA_BYTES + SB_BYTES) + SJP_BYTES);                    // [90112 .. 90623]
+      smem + STAGES * (SA_BYTES + SB_BYTES) + SJP_BYTES);                            // [91136 .. 91647]
 
+  if (wid == 8 && tma::elect_one_sync()) {
+    tma::prefetch_descriptor(&tmap_a);
+    tma::prefetch_descriptor(&tmap_b);
+  }
   if (wid == 0 && tma::elect_one_sync()) {
 #pragma unroll
     for (int s = 0; s < STAGES; ++s) {
@@ -989,18 +996,15 @@ __global__ __launch_bounds__(384, 1) void k_v3_mine_ws_tma(
 #pragma unroll 1
         for (int pass = 0; pass < 4; ++pass) {
           const int slot = b3_wid * 128 + pass * 32 + lane;  // exact MMA tid in 0..255
-          const uint4 v0 = sJp[slot * 4 + 0];
-          const uint4 v1 = sJp[slot * 4 + 1];
-          const uint4 v2 = sJp[slot * 4 + 2];
-          const uint4 v3 = sJp[slot * 4 + 3];
-          uint32_t msg[16] = {
-              v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
-              v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w};
+          const uint32_t* src_jp = sJp + slot * kJpStride;
+          uint32_t msg[16];
+#pragma unroll
+          for (int w = 0; w < 16; ++w) msg[w] = src_jp[w];
           uint32_t key[8];
 #pragma unroll
           for (int i = 0; i < 8; ++i) key[i] = meta->key[i];
           uint32_t h[8];
-          blake3_compress(key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, h);
+          blake3_compress_rolled(key, msg, 0u, 0u, 64u, B3F_SINGLE_BLOCK_KEYED, h);
 
           bool hit = true;
 #pragma unroll
@@ -1124,6 +1128,8 @@ __global__ __launch_bounds__(384, 1) void k_v3_mine_ws_tma(
         for (int i = 0; i < 4; ++i) ldmatrix_x4_u32(b[i][0], b[i][1], b[i][2], b[i][3], sb_cur1 + uint32_t(i * 1024));
 
         // Non-blocking stage release (ZERO __syncthreads() in K-loop -> overlaps k_sub=1 MMAs with TMA!)
+        // CRITICAL Blackwell WAR fence: order generic-proxy ldmatrix reads before async-proxy TMA writes!
+        tma::fence_proxy_async_shared();
         __syncwarp();
         if (lane == 0) v3_mbarrier_arrive(&meta->tma_empty[cons_st]);
 
@@ -1176,10 +1182,11 @@ __global__ __launch_bounds__(384, 1) void k_v3_mine_ws_tma(
     if (iter > 0) {
       tma::mbarrier_wait_parity(&meta->jp_empty, uint32_t(iter - 1) & 1u);
     }
-    sJp[tid * 4 + 0] = make_uint4(jp[0], jp[1], jp[2], jp[3]);
-    sJp[tid * 4 + 1] = make_uint4(jp[4], jp[5], jp[6], jp[7]);
-    sJp[tid * 4 + 2] = make_uint4(jp[8], jp[9], jp[10], jp[11]);
-    sJp[tid * 4 + 3] = make_uint4(jp[12], jp[13], jp[14], jp[15]);
+    {
+      uint32_t* dst_jp = sJp + tid * kJpStride;
+#pragma unroll
+      for (int w = 0; w < 16; ++w) dst_jp[w] = jp[w];
+    }
     if (wid == 0 && lane == 0) {
       meta->tile_bm = bm;
       meta->tile_bn = bn;
@@ -1244,7 +1251,7 @@ void launch_v3_mine_sm121(const int8_t* a_noised, const int8_t* b_noised,
     if (tma::get_tmap_2d_u8_sw64(a_noised, m, k, 64u, 128u, tmap_a) &&
         tma::get_tmap_2d_u8_sw64(b_noised, n, k, 64u, 128u, tmap_b)) {
       if (v3_ws_enabled() && n >= 256 && (n & 255) == 0) {
-        constexpr size_t smem_ws = STAGES * (8192 + 16384) + 16384 + 512;  // 90,624 B (88.5 KB, 1 persistent CTA/SM)
+        constexpr size_t smem_ws = STAGES * (8192 + 16384) + 256 * 17 * 4 + 512;  // 91,648 B (89.5 KB, 1 persistent CTA/SM)
         static bool attr_ws_set = false;
         if (!attr_ws_set) {
           cudaFuncSetAttribute(k_v3_mine_ws_tma<STAGES, 8>,

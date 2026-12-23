@@ -312,8 +312,14 @@ struct InferLayer {
   uint8_t* d_b_prime = nullptr;
   __nv_bfloat16* d_b_peel = nullptr;
   float* d_inv_alpha_b = nullptr;
+  uint32_t* d_dec_bnd = nullptr;  // per-layer 32B decode share bound (zeroed when expired so stale captured graphs cannot claim h_fhit!)
+  // Host-side metadata guard for concurrent commit_staged_b() swap and drain_infer_hit_bg() validation
+  mutable std::mutex meta_mu;
+  uint8_t prev_prepared_ancestor[108] = {};
+  uint32_t prev_seed_b[8] = {};
+  bool has_prev_ancestor = false;
   // Lock-free hot-path ancestor cache: packs (snap_seq << 4) | (anc_idx & 0xF), where 0xF = miss.
-  // Invalidated to 0 when b_ready drops during background ancestor rotation.
+  // Invalidated to 0 when prepared_ancestor rotates in commit_staged_b().
   std::atomic<uint64_t> cached_anc_pack{0};
 };
 
@@ -474,8 +480,14 @@ struct PearlRuntime::Impl {
   uint8_t *d_ia_prime[2] = {}, *d_ib_prime = nullptr, *d_ifa = nullptr, *d_ifb = nullptr;
   uint32_t *d_ika = nullptr, *d_ikb = nullptr, *d_isb = nullptr, *d_inkb = nullptr, *d_ihb = nullptr, *d_ibnd = nullptr;
   uint32_t *d_irac[2] = {}, *d_iras = nullptr, *d_irbc = nullptr, *d_irbs = nullptr, *d_iscr = nullptr;
+  int32_t* d_imerkle_cnt = nullptr;
   DeviceAKeys* d_iak[2] = {};
   HitRecord* h_ihit = nullptr;
+  HitRecord* d_ihit = nullptr;
+  uint32_t* d_ihit_lock = nullptr;
+
+  // Adaptive Cert-V4 small A-tree leaf size selection (PEARL_ADAPTIVE_LEAF=1 default ON)
+  bool adaptive_leaf = true;
 
   // Inference workspace (V4 FP8 — 100% pre-allocated at startup, zero-sync/zero-alloc/zero-lock hot path!)
   static constexpr size_t kMaxInferLayers = 512;
@@ -500,6 +512,9 @@ struct PearlRuntime::Impl {
     uint8_t target32_le[32] = {};
     uint8_t ancestors[4][108] = {};
     uint32_t num_ancestors = 0;
+    uint32_t bnd_1280[8] = {};
+    uint32_t bnd_2048[8] = {};
+    uint32_t bnd_5120[8] = {};
     uint32_t* d_ka = nullptr;
     uint32_t* d_bnd_1280 = nullptr;
     uint32_t* d_bnd_2048 = nullptr;
@@ -516,12 +531,43 @@ struct PearlRuntime::Impl {
   std::atomic<bool> prep_busy{false};
   mutable std::mutex prep_busy_mu;
   mutable std::condition_variable prep_busy_cv;
+  std::atomic<int> capture_gate_depth{0};
   size_t prep_max_n = 0;
   size_t prep_max_nk = 0;
+  size_t prep_rr_cursor = 0;
   int8_t* d_p_bcodes = nullptr;
   uint16_t* d_p_bscales = nullptr;
   float *d_p_bssq = nullptr, *d_p_bamax = nullptr;
   uint32_t *d_p_kb = nullptr, *d_p_rac = nullptr, *d_p_ras = nullptr, *d_p_scr = nullptr;
+
+  // Reusable GPU B-prep staging slot for zero-tear stream-ordered D2D rotation (commit_staged_b)
+  size_t stg_max_n = 0;
+  size_t stg_max_nk = 0;
+  size_t stg_max_k = 0;
+  uint8_t* d_stg_b_prime = nullptr;
+  __nv_bfloat16* d_stg_b_peel = nullptr;
+  float* d_stg_inv_alpha_b = nullptr;
+  uint8_t* d_stg_fa = nullptr;
+  uint8_t* d_stg_fb = nullptr;
+  uint8_t* d_stg_fbt = nullptr;
+  float* d_stg_gram_g32 = nullptr;  // 32x32 FP32 Gram factor G = F_B @ F_A^T for fast B-side peel
+  uint32_t *d_stg_hb = nullptr, *d_stg_sb = nullptr, *d_stg_nkb = nullptr;
+  uint32_t* h_stg_keys = nullptr;   // pinned 3x8 uint32 mirror: [0..7]=hb, [8..15]=sb, [16..23]=nkb
+  uint8_t stg_ancestor[108] = {};
+  uint32_t stg_key_b[8] = {};
+  cudaEvent_t ev_stg_ready = nullptr;
+  cudaEvent_t ev_stg_consumed = nullptr;
+  std::atomic<int> stg_ready_handle{-1};
+  std::atomic<bool> stg_consumed_pending{false};
+  std::atomic<bool> dec_bnd_dirty{false};
+
+  // Pinned 64-slot key ring for truly async 32B H2D uploads (eliminates synchronous driver staging!)
+  static constexpr int kKeyRingSlots = 64;
+  uint32_t* h_keys_ring = nullptr;
+  cudaEvent_t ev_keys_ring[kKeyRingSlots] = {};
+  bool ev_keys_ring_used[kKeyRingSlots] = {};
+  int key_ring_idx = 0;
+  std::mutex keys_ring_mu;
 
   // Fixed-address device buffers for CUDA-graph-safe decode mining (updated asynchronously on prep_st)
   uint32_t *d_dec_ka = nullptr, *d_dec_bnd_1280 = nullptr, *d_dec_bnd_2048 = nullptr, *d_dec_bnd_5120 = nullptr;
@@ -548,17 +594,35 @@ struct PearlRuntime::Impl {
   uint8_t *d_fa_prime[2] = {};
   __nv_bfloat16* d_fa_peel[2] = {};
   uint32_t *d_fbnd = nullptr;
-  uint8_t* h_fbnd_pinned = nullptr;
   uint32_t *d_frac[2] = {}, *d_fras[2] = {}, *d_fscr[2] = {};
+  int32_t* d_fmerkle_cnt[2] = {};
+  float* d_fnq_partials[2] = {};
+  uint32_t* d_fnq_cnt[2] = {};
   DeviceAKeys* d_fak[2] = {};
   HitRecord* h_fhit = nullptr;
+  HitRecord* d_fhit = nullptr;
+  uint32_t* d_fhit_lock = nullptr;
+  // Pre-allocated pinned D2H staging buffers for rare inference/decode hit snapshots
+  int8_t* h_hit_codes_pinned = nullptr;
+  uint16_t* h_hit_scales_pinned = nullptr;
+  size_t hit_pinned_codes_cap = 0;
   uint64_t infer_nonce = 1;
 
-  // Snapshot of active inference job for async hit draining in poll_loop() (updated solely by poll_loop!)
+  // 2-slot recent inference job history ring for exact job-stamp verification in drain_infer_hit_bg()
+  struct RecentInferJobEntry {
+    bool valid = false;
+    bool using_infer_gw = false;
+    uint64_t seq = 0;
+    GatewayJob job;
+    uint32_t bnd_1280[8] = {};
+    uint32_t bnd_2048[8] = {};
+    uint32_t bnd_5120[8] = {};
+  };
   std::mutex inf_snap_mu;
   GatewayJob inf_snap_job;
   bool inf_snap_using_gw = false;
   uint64_t inf_snap_seq = 0;
+  RecentInferJobEntry recent_infer_jobs[2];
 
   // Fallback bound cache for rare non-standard K (not in {1280, 2048, 5120}) & shared-A reuse cache
   uint64_t inf_fallback_bnd_seq = 0;
@@ -567,10 +631,14 @@ struct PearlRuntime::Impl {
   int inf_prev_m = 0;
   int inf_prev_k = 0;
   uint64_t inf_prev_seq = 0;
+  uint8_t inf_prev_hid_a = kHashId1024;
 
   explicit Impl(const RuntimeConfig& c) : cfg(c) {
     set_power_pct(c.idle_power_pct);
     infer_mine_enabled.store(c.infer_mine, std::memory_order_relaxed);
+    if (const char* v = std::getenv("PEARL_ADAPTIVE_LEAF")) {
+      adaptive_leaf = (std::atoi(v) != 0);
+    }
     idle_nonce = 1ull + uint64_t(c.rank) * 0x100000000ull + uint64_t(std::chrono::steady_clock::now().time_since_epoch().count() & 0xFFFFFFull);
   }
 
@@ -655,25 +723,45 @@ struct PearlRuntime::Impl {
     freep(d_ib_ssq); freep(d_ib_amax);
     freep(d_ib_prime); freep(d_ifa); freep(d_ifb);
     freep(d_ika); freep(d_ikb); freep(d_isb); freep(d_inkb); freep(d_ihb); freep(d_ibnd);
-    freep(d_iras); freep(d_irbc); freep(d_irbs); freep(d_iscr);
+    freep(d_iras); freep(d_irbc); freep(d_irbs); freep(d_iscr); freep(d_imerkle_cnt);
     freep(d_v3_perm); freep(d_v3_job_key); freep(d_v3_b_seed);
     freep(d_v3_bound);
-    if (h_ihit) { cudaFreeHost(h_ihit); h_ihit = nullptr; }
+    freep(d_ihit_lock);
+    if (h_ihit) { cudaFreeHost(h_ihit); h_ihit = nullptr; d_ihit = nullptr; }
 
     size_t n_layers = layers_count.load(std::memory_order_acquire);
     for (size_t i = 0; i < n_layers; ++i) {
       if (auto& L = layers[i]) {
         freep(L->d_hb); freep(L->d_seed_b); freep(L->d_nk_b);
         freep(L->d_f_a); freep(L->d_f_b); freep(L->d_f_b_t); freep(L->d_b_prime); freep(L->d_b_peel); freep(L->d_inv_alpha_b);
+        freep(L->d_dec_bnd);
         L.reset();
       }
     }
     layers_count.store(0, std::memory_order_release);
     active_infer_idx.store(-1, std::memory_order_release);
     prep_ws_ready.store(false, std::memory_order_release);
+    stg_ready_handle.store(-1, std::memory_order_release);
+    stg_consumed_pending.store(false, std::memory_order_release);
+    dec_bnd_dirty.store(false, std::memory_order_release);
     if (prep_st) { cudaStreamDestroy(prep_st); prep_st = nullptr; }
     freep(d_p_bcodes); freep(d_p_bscales); freep(d_p_bssq); freep(d_p_bamax);
     freep(d_p_kb); freep(d_p_rac); freep(d_p_ras); freep(d_p_scr);
+    freep(d_stg_b_prime); freep(d_stg_b_peel); freep(d_stg_inv_alpha_b);
+    freep(d_stg_fa); freep(d_stg_fb); freep(d_stg_fbt); freep(d_stg_gram_g32);
+    freep(d_stg_hb); freep(d_stg_sb); freep(d_stg_nkb);
+    if (h_stg_keys) { cudaFreeHost(h_stg_keys); h_stg_keys = nullptr; }
+    if (ev_stg_ready) { cudaEventDestroy(ev_stg_ready); ev_stg_ready = nullptr; }
+    if (ev_stg_consumed) { cudaEventDestroy(ev_stg_consumed); ev_stg_consumed = nullptr; }
+    stg_max_n = 0;
+    stg_max_nk = 0;
+    stg_max_k = 0;
+    for (int i = 0; i < kKeyRingSlots; ++i) {
+      if (ev_keys_ring[i]) { cudaEventDestroy(ev_keys_ring[i]); ev_keys_ring[i] = nullptr; }
+      ev_keys_ring_used[i] = false;
+    }
+    if (h_keys_ring) { cudaFreeHost(h_keys_ring); h_keys_ring = nullptr; }
+    key_ring_idx = 0;
     freep(d_dec_ka); freep(d_dec_bnd_1280); freep(d_dec_bnd_2048); freep(d_dec_bnd_5120);
     for (int i = 0; i < kSnapSlots; ++i) {
       infer_snaps[i].valid = false;
@@ -696,10 +784,13 @@ struct PearlRuntime::Impl {
       freep(d_fa_ssq[s]); freep(d_fa_amax[s]); freep(d_fa_inva[s]);
       freep(d_fa_prime[s]); freep(d_fa_peel[s]);
       freep(d_frac[s]); freep(d_fras[s]); freep(d_fscr[s]); freep(d_fak[s]);
+      freep(d_fmerkle_cnt[s]); freep(d_fnq_partials[s]); freep(d_fnq_cnt[s]);
     }
-    freep(d_fa_snap); freep(d_fa_scales_snap); freep(d_fbnd);
-    if (h_fbnd_pinned) { cudaFreeHost(h_fbnd_pinned); h_fbnd_pinned = nullptr; }
-    if (h_fhit) { cudaFreeHost(h_fhit); h_fhit = nullptr; }
+    freep(d_fa_snap); freep(d_fa_scales_snap); freep(d_fbnd); freep(d_fhit_lock);
+    if (h_fhit) { cudaFreeHost(h_fhit); h_fhit = nullptr; d_fhit = nullptr; }
+    if (h_hit_codes_pinned) { cudaFreeHost(h_hit_codes_pinned); h_hit_codes_pinned = nullptr; }
+    if (h_hit_scales_pinned) { cudaFreeHost(h_hit_scales_pinned); h_hit_scales_pinned = nullptr; }
+    hit_pinned_codes_cap = 0;
     inf_max_m = 0;
     inf_max_mk = 0;
     idle_alloc = false;
@@ -767,13 +858,14 @@ struct PearlRuntime::Impl {
     last_rate_window_s = now_s();
     poll_thr = std::thread([this] { poll_loop(); });
     submit_thr = std::thread([this] { submit_loop(); });
-    std::printf("pearl[rank %d]: started (net=%s gateway=%s infer_gw=%s[%s] idle_pct=%.0f%% [%.1fW/%.0fW] infer=%d min_m=%d fuse_qkv=%d fuse_wqb=%d ov=%d hiprio=%d shape=%dx%dx%d)\n",
+    std::printf("pearl[rank %d]: started (net=%s gateway=%s infer_gw=%s[%s] idle_pct=%.0f%% [%.1fW/%.0fW] infer=%d min_m=%d fuse_qkv=%d fuse_wqb=%d ov=%d hiprio=%d adleaf=%d shape=%dx%dx%d)\n",
                 cfg.rank, cfg.network.c_str(), cfg.gateway_addr.c_str(),
                 cfg.infer_gateway_addr.empty() ? "same" : cfg.infer_gateway_addr.c_str(),
                 cfg.infer_network.c_str(),
                 cfg.idle_power_pct, cfg.idle_watts, cfg.max_power_w,
                 cfg.infer_mine ? 1 : 0, cfg.infer_min_m,
                 cfg.fuse_wq_wkv ? 1 : 0, cfg.fuse_toa_wqb ? 1 : 0, cfg.infer_overlap, cfg.infer_prep_hiprio ? 1 : 0,
+                adaptive_leaf ? 1 : 0,
                 cfg.idle_m, cfg.idle_n, cfg.idle_k);
     return true;
   }
@@ -879,7 +971,7 @@ struct PearlRuntime::Impl {
       }
 
       const bool infer_on = infer_mine_enabled.load(std::memory_order_acquire);
-      if (cfg.infer_mine && infer_on) {
+      if (cfg.infer_mine && infer_on && capture_gate_depth.load(std::memory_order_acquire) == 0) {
         drain_infer_hit_bg();
       }
       poll_one_gateway(fd, cfg.gateway_addr, req_id, cur_job, gw_connected);
@@ -890,7 +982,8 @@ struct PearlRuntime::Impl {
         poll_one_gateway(infer_fd, cfg.infer_gateway_addr, req_id, infer_job, infer_gw_connected);
       }
 
-      if (cfg.infer_mine && infer_mine_enabled.load(std::memory_order_acquire)) {
+      if (cfg.infer_mine && infer_mine_enabled.load(std::memory_order_acquire) &&
+          capture_gate_depth.load(std::memory_order_acquire) == 0) {
         drain_infer_hit_bg();
         sync_active_infer_job_bg();
         prepare_infer_layers_bg();
@@ -902,6 +995,7 @@ struct PearlRuntime::Impl {
         sync_infer_activity_ts(ts_i);
         poll_infer_mine_ctl(ts_i);
         if (cfg.infer_mine && infer_mine_enabled.load(std::memory_order_acquire) &&
+            capture_gate_depth.load(std::memory_order_acquire) == 0 &&
             h_fhit && __atomic_load_n(&h_fhit->found, __ATOMIC_ACQUIRE) != 0) {
           drain_infer_hit_bg();
         }
@@ -967,7 +1061,7 @@ struct PearlRuntime::Impl {
         req.n = ph.hit.n;
         req.k = ph.hit.k;
         req.r = 32;
-        req.hash_id_a = kHashId1024;
+        req.hash_id_a = static_cast<uint8_t>(ph.hit.hash_id_a <= 3u ? ph.hit.hash_id_a : kHashId1024);
         req.hash_id_b = kHashId1024;
         req.tile_rows = ph.hit.ltile_rows;
         req.tile_cols = ph.hit.ltile_cols;
@@ -982,11 +1076,19 @@ struct PearlRuntime::Impl {
       }
 
       if (rc != 0) {
-        proofs_rejected.fetch_add(1, std::memory_order_relaxed);
-        std::fprintf(stderr, "pearl[rank %d]: local v%u verify failed (gpu_h=%08x%08x%08x%08x rb=%u cb=%u): %s\n",
-                     cfg.rank, ph.job.cert_version,
-                     ph.v3_hit.hash[7], ph.v3_hit.hash[6], ph.v3_hit.hash[5], ph.v3_hit.hash[4],
-                     ph.v3_hit.row_base, ph.v3_hit.col_base, err ? err : "unknown");
+        if (ph.is_idle) proofs_rejected.fetch_add(1, std::memory_order_relaxed);
+        else infer_proofs_rejected.fetch_add(1, std::memory_order_relaxed);
+        if (ph.is_v3) {
+          std::fprintf(stderr, "pearl[rank %d]: local v%u verify failed (gpu_h=%08x%08x%08x%08x rb=%u cb=%u): %s\n",
+                       cfg.rank, ph.job.cert_version,
+                       ph.v3_hit.hash[7], ph.v3_hit.hash[6], ph.v3_hit.hash[5], ph.v3_hit.hash[4],
+                       ph.v3_hit.row_base, ph.v3_hit.col_base, err ? err : "unknown");
+        } else {
+          std::fprintf(stderr, "pearl[rank %d]: local v%u verify failed (m=%u n=%u k=%u tr=%u tc=%u hid_a=%u anc=%u): %s\n",
+                       cfg.rank, ph.job.cert_version, ph.hit.m, ph.hit.n, ph.hit.k,
+                       ph.hit.tile_row, ph.hit.tile_col, ph.hit.hash_id_a, ph.ancestor_index,
+                       err ? err : "unknown");
+        }
         if (err) pearl_v4_free_string(err);
         continue;
       }
@@ -1054,8 +1156,43 @@ struct PearlRuntime::Impl {
     return 0;
   }
 
+  void ensure_keys_ring() {
+    if (h_keys_ring) return;
+    std::lock_guard<std::mutex> lk(keys_ring_mu);
+    if (h_keys_ring) return;
+    PEARL_CUDA_CHECK(cudaHostAlloc(&h_keys_ring, kKeyRingSlots * 8 * sizeof(uint32_t), cudaHostAllocDefault));
+    std::memset(h_keys_ring, 0, kKeyRingSlots * 8 * sizeof(uint32_t));
+    for (int i = 0; i < kKeyRingSlots; ++i) {
+      PEARL_CUDA_CHECK(cudaEventCreateWithFlags(&ev_keys_ring[i], cudaEventDisableTiming));
+      ev_keys_ring_used[i] = false;
+    }
+    key_ring_idx = 0;
+  }
+
+  void upload_key32_async(void* d_dst, const void* h_src32, cudaStream_t st) {
+    if (!h_keys_ring) ensure_keys_ring();
+    std::lock_guard<std::mutex> lk(keys_ring_mu);
+    const int slot = key_ring_idx;
+    key_ring_idx = (key_ring_idx + 1) & (kKeyRingSlots - 1);
+    if (ev_keys_ring_used[slot]) {
+      if (cudaEventQuery(ev_keys_ring[slot]) != cudaSuccess) {
+        PEARL_CUDA_CHECK(cudaEventSynchronize(ev_keys_ring[slot]));
+      }
+    }
+    uint32_t* p = h_keys_ring + slot * 8;
+    if (h_src32) {
+      std::memcpy(p, h_src32, 32);
+    } else {
+      std::memset(p, 0, 32);
+    }
+    PEARL_CUDA_CHECK(cudaMemcpyAsync(d_dst, p, 32, cudaMemcpyHostToDevice, st));
+    PEARL_CUDA_CHECK(cudaEventRecord(ev_keys_ring[slot], st));
+    ev_keys_ring_used[slot] = true;
+  }
+
   bool ensure_idle_alloc() {
     if (idle_alloc) return true;
+    ensure_keys_ring();
     int M = cfg.idle_m, N = cfg.idle_n, K = cfg.idle_k;
     size_t ab = (size_t)M * K, bb = (size_t)N * K;
     size_t asc = (size_t)M * (K / 8), bsc = (size_t)N * (K / 8);
@@ -1081,13 +1218,16 @@ struct PearlRuntime::Impl {
               alloc_ok(&d_inkb, 32) && alloc_ok(&d_ihb, 32) && alloc_ok(&d_ibnd, 32) &&
               alloc_ok(&d_irac[0], 32) && alloc_ok(&d_irac[1], 32) && alloc_ok(&d_iras, 32) &&
               alloc_ok(&d_irbc, 32) && alloc_ok(&d_irbs, 32) && alloc_ok(&d_iscr, 2 * ml * 32) &&
+              alloc_ok(&d_imerkle_cnt, sizeof(int32_t)) &&
+              alloc_ok(&d_ihit_lock, sizeof(uint32_t)) &&
               alloc_ok(&d_iak[0], sizeof(DeviceAKeys)) && alloc_ok(&d_iak[1], sizeof(DeviceAKeys)) &&
               alloc_ok(&d_v3_perm, (size_t)K * sizeof(uint16_t)) &&
               alloc_ok(&d_v3_job_key, 32) && alloc_ok(&d_v3_b_seed, 32) &&
               alloc_ok(&d_v3_a_seed[0], 32) && alloc_ok(&d_v3_a_seed[1], 32) &&
               alloc_ok(&d_v3_bound, 32) &&
               alloc_ok(&d_v3_hit[0], sizeof(V3HitRecord)) && alloc_ok(&d_v3_hit[1], sizeof(V3HitRecord));
-    if (ok && cudaMallocHost(&h_ihit, sizeof(HitRecord)) != cudaSuccess) { h_ihit = nullptr; ok = false; }
+    if (ok && cudaHostAlloc(&h_ihit, sizeof(HitRecord), cudaHostAllocMapped) != cudaSuccess) { h_ihit = nullptr; ok = false; }
+    if (ok && cudaHostGetDevicePointer(&d_ihit, h_ihit, 0) != cudaSuccess) { d_ihit = nullptr; ok = false; }
     for (int s = 0; s < 2 && ok; ++s) {
       if (cudaMallocHost(&h_v3_hit[s], sizeof(V3HitRecord)) != cudaSuccess) { h_v3_hit[s] = nullptr; ok = false; }
       if (ok && cudaEventCreateWithFlags(&ev_a_ready[s], cudaEventDisableTiming) != cudaSuccess) ok = false;
@@ -1102,6 +1242,8 @@ struct PearlRuntime::Impl {
       return false;
     }
     std::memset(h_ihit, 0, sizeof(HitRecord));
+    PEARL_CUDA_CHECK(cudaMemset(d_ihit_lock, 0, sizeof(uint32_t)));
+    PEARL_CUDA_CHECK(cudaMemset(d_imerkle_cnt, 0, sizeof(int32_t)));
     std::memset(h_v3_hit[0], 0, sizeof(V3HitRecord));
     std::memset(h_v3_hit[1], 0, sizeof(V3HitRecord));
     launch_fill_unit_scales(d_ia_scales, asc, 0);
@@ -1162,14 +1304,14 @@ struct PearlRuntime::Impl {
     if (target_changed) {
       std::memcpy(v3_last_target, job.target32_le, 32);
       pearl_v3_compute_bound(job.target32_le, kV3TileH, kV3TileW, K, kV3NoiseRank, v3_bound_h);
-      PEARL_CUDA_CHECK(cudaMemcpyAsync(d_v3_bound, v3_bound_h, 32, cudaMemcpyHostToDevice, st));
+      upload_key32_async(d_v3_bound, v3_bound_h, st);
     }
 
     if (header_changed) {
       std::memcpy(v3_last_header, job.header76, 76);
       pearl_v3_job_key(job.header76, K, kV3NoiseRank, kV3RowPattern, kV3TileH,
                        kV3ColPattern, kV3TileW, v3_job_key);
-      PEARL_CUDA_CHECK(cudaMemcpyAsync(d_v3_job_key, v3_job_key, 32, cudaMemcpyHostToDevice, st));
+      upload_key32_async(d_v3_job_key, v3_job_key, st);
 
       uint64_t b_seed_rng = 0xB300000000000000ull ^ (uint64_t(cfg.rank) << 40) ^ idle_nonce++;
       launch_v3_fill_i8_merkle(d_ib_codes, N, K, b_seed_rng, d_v3_job_key, d_iscr, d_irbc, st);
@@ -1180,7 +1322,7 @@ struct PearlRuntime::Impl {
       PEARL_CUDA_CHECK(cudaMemcpy(raw_hb, d_irbc, 32, cudaMemcpyDeviceToHost));
       PEARL_CUDA_CHECK(cudaMemcpy(h_v3_b_codes.data(), d_ib_codes, bb, cudaMemcpyDeviceToHost));
       pearl_v3_derive_seeds(v3_job_key, nullptr, raw_hb, M, N, job.cert_version, v3_b_seed, nullptr);
-      PEARL_CUDA_CHECK(cudaMemcpyAsync(d_v3_b_seed, v3_b_seed, 32, cudaMemcpyHostToDevice, st));
+      upload_key32_async(d_v3_b_seed, v3_b_seed, st);
       launch_v3_noise_add(d_ib_codes, reinterpret_cast<int8_t*>(d_ib_prime), d_v3_perm,
                           d_v3_b_seed, N, K, false, st);
       PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
@@ -1299,6 +1441,10 @@ struct PearlRuntime::Impl {
 
   int run_idle_slice(cudaStream_t st, int max_iters) {
     if (!cfg.enabled) return 50;
+    // Commit any background-staged inference B-layer rotation cleanly on `st` during idle ticks too
+    if (capture_gate_depth.load(std::memory_order_relaxed) == 0) {
+      commit_staged_b(st);
+    }
     const double cap_w = idle_watts_cap.load(std::memory_order_relaxed);
     if (cap_w == 0.0) {
       idle_duty.store(0.0, std::memory_order_relaxed);
@@ -1367,10 +1513,10 @@ struct PearlRuntime::Impl {
       uint8_t kb[32];
       pearl_v4_key_b(idle_pinned_ancestor, kb);
       std::memcpy(idle_key_b, kb, 32);
-      PEARL_CUDA_CHECK(cudaMemcpyAsync(d_ikb, kb, 32, cudaMemcpyHostToDevice, st));
+      upload_key32_async(d_ikb, kb, st);
 
       uint64_t b_seed = 0xB10C000000000000ull ^ (uint64_t(cfg.rank) << 40) ^ idle_nonce++;
-      launch_fill_idle_a_merkle(d_ib_codes, d_ib_ssq, d_ib_amax, N, K, b_seed, d_ikb, d_iscr, d_irbc, st);
+      launch_fill_idle_a_merkle(d_ib_codes, d_ib_ssq, d_ib_amax, N, K, b_seed, d_ikb, d_iscr, d_irbc, st, d_imerkle_cnt);
       launch_merkle_root_1024(d_ib_scales, bsc * 2, d_ikb, d_iscr, d_irbs, st);
       PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
 
@@ -1385,9 +1531,9 @@ struct PearlRuntime::Impl {
       std::memcpy(idle_hb, hb, 32);
       std::memcpy(idle_seed_b, sb, 32);
       std::memcpy(idle_nk_b, nkb, 32);
-      PEARL_CUDA_CHECK(cudaMemcpyAsync(d_ihb, hb, 32, cudaMemcpyHostToDevice, st));
-      PEARL_CUDA_CHECK(cudaMemcpyAsync(d_isb, sb, 32, cudaMemcpyHostToDevice, st));
-      PEARL_CUDA_CHECK(cudaMemcpyAsync(d_inkb, nkb, 32, cudaMemcpyHostToDevice, st));
+      upload_key32_async(d_ihb, hb, st);
+      upload_key32_async(d_isb, sb, st);
+      upload_key32_async(d_inkb, nkb, st);
       launch_generate_noise_lines(d_inkb, 0, 1, d_ifa, K, st);
       launch_generate_noise_lines(d_inkb, 1, 1, d_ifb, K, st);
       launch_noisy_quant(d_ib_codes, nullptr, d_ib_ssq, d_ib_amax, d_inkb, 1, d_ifb, nullptr,
@@ -1401,8 +1547,8 @@ struct PearlRuntime::Impl {
       uint8_t ka[32], bnd[32];
       pearl_v4_key_a(job.header76, ka);
       pearl_v4_compute_bound(job.target32_le, 4, 128, K, bnd);
-      PEARL_CUDA_CHECK(cudaMemcpyAsync(d_ika, ka, 32, cudaMemcpyHostToDevice, st));
-      PEARL_CUDA_CHECK(cudaMemcpyAsync(d_ibnd, bnd, 32, cudaMemcpyHostToDevice, st));
+      upload_key32_async(d_ika, ka, st);
+      upload_key32_async(d_ibnd, bnd, st);
       launch_merkle_root_1024(d_ia_scales, asc * 2, d_ika, d_iscr, d_iras, st);
       PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
       idle_a_scales_ready = true;
@@ -1411,7 +1557,7 @@ struct PearlRuntime::Impl {
     auto prep_v4_a = [&](int slot) {
       uint64_t a_seed = (uint64_t(cfg.rank) << 56) ^ (idle_nonce++ * 0x9e3779b97f4a7c15ull);
       launch_fill_idle_a_merkle(d_ia_codes[slot], d_ia_ssq[slot], d_ia_amax[slot], M, K, a_seed,
-                                d_ika, d_iscr, d_irac[slot], idle_prep_st);
+                                d_ika, d_iscr, d_irac[slot], idle_prep_st, d_imerkle_cnt);
       launch_finalize_a_keys(d_irac[slot], d_iras, d_ika, d_isb, M, kHashId1024, 4, d_iak[slot], idle_prep_st);
       launch_noisy_quant(d_ia_codes[slot], nullptr, d_ia_ssq[slot], d_ia_amax[slot],
                          d_iak[slot]->noise_key_a, 0, d_ifa, nullptr,
@@ -1426,7 +1572,8 @@ struct PearlRuntime::Impl {
       const int nxt = cur ^ 1;
       PEARL_CUDA_CHECK(cudaStreamWaitEvent(st, ev_a_ready[cur], 0));
       launch_mine_gemm_sm121(d_ia_prime[cur], d_ib_prime, M, N, K, d_iak[cur], d_ihb, d_ibnd,
-                             uint32_t(idle_nonce), 0xFFFFFFFFu, h_ihit, d_ia_snap, d_ia_codes[cur], st);
+                             uint32_t(idle_nonce), 0xFFFFFFFFu, d_ihit, d_ia_snap, d_ia_codes[cur], st,
+                             d_ihit_lock);
       PEARL_CUDA_CHECK(cudaEventRecord(ev_gemm_done[cur], st));
       if (it + 1 < effective_iters) {
         if (it >= 1) PEARL_CUDA_CHECK(cudaStreamWaitEvent(idle_prep_st, ev_gemm_done[nxt], 0));
@@ -1462,34 +1609,39 @@ struct PearlRuntime::Impl {
       last_rate_window_s = tnow;
     }
 
-    if (h_ihit->found) {
-      hits_found.fetch_add(1, std::memory_order_relaxed);
-      PendingHit ph;
-      ph.job = job;
-      ph.is_v3 = false;
-      ph.ancestor_index = anc_idx;
-      ph.hit = *h_ihit;
-      ph.is_idle = true;
-      ph.a_codes.resize(ab);
-      ph.a_scales.assign(asc, 0x3F80u);
-      ph.b_codes_copy = h_idle_b_codes;
-      ph.b_scales_copy = h_idle_b_scales;
-      PEARL_CUDA_CHECK(cudaMemcpy(ph.a_codes.data(), d_ia_snap, ab, cudaMemcpyDeviceToHost));
-      h_ihit->found = 0;
-      h_ihit->lock = 0;
-      {
-        std::lock_guard<std::mutex> lk(hit_mu);
-        if (hit_q.size() < 4) hit_q.push_back(std::move(ph));
+    if (__atomic_load_n(&h_ihit->found, __ATOMIC_ACQUIRE) != 0u) {
+      HitRecord ihit = *h_ihit;
+      const bool valid_magic = (ihit.magic[0] == kHitMagic0 && ihit.magic[1] == kHitMagic1 && ihit.hash_id_a <= 3u);
+      if (valid_magic) {
+        hits_found.fetch_add(1, std::memory_order_relaxed);
+        PendingHit ph;
+        ph.job = job;
+        ph.is_v3 = false;
+        ph.ancestor_index = anc_idx;
+        ph.hit = ihit;
+        ph.is_idle = true;
+        ph.a_codes.resize(ab);
+        ph.a_scales.assign(asc, 0x3F80u);
+        ph.b_codes_copy = h_idle_b_codes;
+        ph.b_scales_copy = h_idle_b_scales;
+        PEARL_CUDA_CHECK(cudaMemcpy(ph.a_codes.data(), d_ia_snap, ab, cudaMemcpyDeviceToHost));
+        {
+          std::lock_guard<std::mutex> lk(hit_mu);
+          if (hit_q.size() < 4) hit_q.push_back(std::move(ph));
+        }
+        hit_cv.notify_one();
       }
-      hit_cv.notify_one();
+      launch_reset_hit_signal(d_ihit, d_ihit_lock, st);
+      PEARL_CUDA_CHECK(cudaStreamSynchronize(st));
     }
 
     if (cfg.rank != 0) return 0;
     return apply_power_controller(work_ms, tnow);
   }
 
-  void ensure_infer_ws_startup(size_t need_m, size_t need_mk, size_t need_prep_n, size_t need_prep_nk) {
+  void ensure_infer_ws_startup(size_t need_m, size_t need_mk, size_t need_prep_n, size_t need_prep_nk, size_t need_prep_k = 5120ull) {
     // Called ONLY at startup during register_infer_layer_l1_fp8 — NEVER on the hot inference path!
+    ensure_keys_ring();
     if (!prep_st) {
       warm_ops_smem_attributes();
       warm_gemm_smem_attributes();
@@ -1497,6 +1649,14 @@ struct PearlRuntime::Impl {
       PEARL_CUDA_CHECK(cudaMalloc(&d_p_kb, 32));
       PEARL_CUDA_CHECK(cudaMalloc(&d_p_rac, 32));
       PEARL_CUDA_CHECK(cudaMalloc(&d_p_ras, 32));
+      PEARL_CUDA_CHECK(cudaMalloc(&d_stg_gram_g32, 32ull * 32ull * sizeof(float)));
+      PEARL_CUDA_CHECK(cudaMalloc(&d_stg_hb, 32));
+      PEARL_CUDA_CHECK(cudaMalloc(&d_stg_sb, 32));
+      PEARL_CUDA_CHECK(cudaMalloc(&d_stg_nkb, 32));
+      PEARL_CUDA_CHECK(cudaHostAlloc(&h_stg_keys, 3ull * 8ull * sizeof(uint32_t), cudaHostAllocDefault));
+      std::memset(h_stg_keys, 0, 3ull * 8ull * sizeof(uint32_t));
+      PEARL_CUDA_CHECK(cudaEventCreateWithFlags(&ev_stg_ready, cudaEventDisableTiming));
+      PEARL_CUDA_CHECK(cudaEventCreateWithFlags(&ev_stg_consumed, cudaEventDisableTiming));
       PEARL_CUDA_CHECK(cudaMalloc(&d_dec_ka, 32));
       PEARL_CUDA_CHECK(cudaMalloc(&d_dec_bnd_1280, 32));
       PEARL_CUDA_CHECK(cudaMalloc(&d_dec_bnd_2048, 32));
@@ -1527,15 +1687,18 @@ struct PearlRuntime::Impl {
         PEARL_CUDA_CHECK(cudaEventCreateWithFlags(&ev_inf_gemm_done[s], cudaEventDisableTiming));
       }
     }
-    if (need_prep_n > prep_max_n || need_prep_nk > prep_max_nk) {
+    if (need_prep_n > prep_max_n || need_prep_nk > prep_max_nk || need_prep_k > stg_max_k) {
       std::lock_guard<std::mutex> p_lk(prep_st_mu);
+      auto freep = [](auto*& p) {
+        if (p) { cudaFree(p); p = nullptr; }
+      };
       if (need_prep_n > prep_max_n || need_prep_nk > prep_max_nk) {
-        auto freep = [](auto*& p) {
-          if (p) { cudaFree(p); p = nullptr; }
-        };
         freep(d_p_bcodes); freep(d_p_bscales); freep(d_p_bssq); freep(d_p_bamax); freep(d_p_scr);
+        freep(d_stg_b_prime); freep(d_stg_b_peel); freep(d_stg_inv_alpha_b);
         prep_max_n = std::max<size_t>(need_prep_n, 8192ull);
         prep_max_nk = std::max<size_t>(need_prep_nk, 10485760ull);  // grows cleanly to 32768*1280 (40 MiB) for cat4!
+        stg_max_n = prep_max_n;
+        stg_max_nk = prep_max_nk;
         size_t ml = (prep_max_nk + 1023) / 1024;
         size_t mls = (((prep_max_nk / 8) * 2) + 1023) / 1024;
         PEARL_CUDA_CHECK(cudaMalloc(&d_p_bcodes, prep_max_nk));
@@ -1543,51 +1706,77 @@ struct PearlRuntime::Impl {
         PEARL_CUDA_CHECK(cudaMalloc(&d_p_bssq, prep_max_n * 4));
         PEARL_CUDA_CHECK(cudaMalloc(&d_p_bamax, prep_max_n * 4));
         PEARL_CUDA_CHECK(cudaMalloc(&d_p_scr, 2 * (ml + mls) * 32));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_stg_b_prime, stg_max_nk));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_stg_b_peel, stg_max_n * (size_t)kPeelCols * sizeof(__nv_bfloat16)));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_stg_inv_alpha_b, stg_max_n * sizeof(float)));
+      }
+      if (need_prep_k > stg_max_k) {
+        freep(d_stg_fa); freep(d_stg_fb); freep(d_stg_fbt);
+        stg_max_k = std::max<size_t>(need_prep_k, 5120ull);
+        PEARL_CUDA_CHECK(cudaMalloc(&d_stg_fa, stg_max_k * 32ull));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_stg_fb, stg_max_k * 32ull));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_stg_fbt, stg_max_k * 32ull));
       }
     }
     size_t target_m = std::max<size_t>(need_m, 12288ull);
     size_t target_mk = std::max<size_t>(need_mk, 15728640ull);  // 3072*5120 == 12288*1280 == 15 MiB (covers full --prefill-rows 12288 chunks!)
-    if (d_fa_codes[0] && target_m <= inf_max_m && target_mk <= inf_max_mk) {
-      prep_ws_ready.store(true, std::memory_order_release);
-      return;
-    }
-    auto freep = [](auto*& p) {
-      if (p) { cudaFree(p); p = nullptr; }
-    };
-    for (int s = 0; s < 2; ++s) {
-      freep(d_fa_codes[s]); freep(d_fa_scales[s]);
-      freep(d_fa_ssq[s]); freep(d_fa_amax[s]); freep(d_fa_inva[s]);
-      freep(d_fa_prime[s]); freep(d_fa_peel[s]); freep(d_fscr[s]);
-    }
-    freep(d_fa_snap); freep(d_fa_scales_snap);
-    if (!d_fbnd) {
-      PEARL_CUDA_CHECK(cudaMalloc(&d_fbnd, 32));
-      PEARL_CUDA_CHECK(cudaMallocHost(&h_fbnd_pinned, 32));
-      std::memset(h_fbnd_pinned, 0, 32);
+    if (!d_fa_codes[0] || target_m > inf_max_m || target_mk > inf_max_mk) {
+      auto freep = [](auto*& p) {
+        if (p) { cudaFree(p); p = nullptr; }
+      };
       for (int s = 0; s < 2; ++s) {
-        PEARL_CUDA_CHECK(cudaMalloc(&d_frac[s], 32));
-        PEARL_CUDA_CHECK(cudaMalloc(&d_fras[s], 32));
-        PEARL_CUDA_CHECK(cudaMalloc(&d_fak[s], sizeof(DeviceAKeys)));
+        freep(d_fa_codes[s]); freep(d_fa_scales[s]);
+        freep(d_fa_ssq[s]); freep(d_fa_amax[s]); freep(d_fa_inva[s]);
+        freep(d_fa_prime[s]); freep(d_fa_peel[s]); freep(d_fscr[s]);
       }
-      PEARL_CUDA_CHECK(cudaMallocHost(&h_fhit, sizeof(HitRecord)));
-      std::memset(h_fhit, 0, sizeof(HitRecord));
+      freep(d_fa_snap); freep(d_fa_scales_snap);
+      if (!d_fbnd) {
+        PEARL_CUDA_CHECK(cudaMalloc(&d_fbnd, 32));
+        for (int s = 0; s < 2; ++s) {
+          PEARL_CUDA_CHECK(cudaMalloc(&d_frac[s], 32));
+          PEARL_CUDA_CHECK(cudaMalloc(&d_fras[s], 32));
+          PEARL_CUDA_CHECK(cudaMalloc(&d_fak[s], sizeof(DeviceAKeys)));
+          PEARL_CUDA_CHECK(cudaMalloc(&d_fmerkle_cnt[s], sizeof(int32_t)));
+          PEARL_CUDA_CHECK(cudaMemset(d_fmerkle_cnt[s], 0, sizeof(int32_t)));
+          PEARL_CUDA_CHECK(cudaMalloc(&d_fnq_partials[s], 4ull * 512ull * 32ull * sizeof(float)));
+          PEARL_CUDA_CHECK(cudaMemset(d_fnq_partials[s], 0, 4ull * 512ull * 32ull * sizeof(float)));
+          PEARL_CUDA_CHECK(cudaMalloc(&d_fnq_cnt[s], 64ull * sizeof(uint32_t)));
+          PEARL_CUDA_CHECK(cudaMemset(d_fnq_cnt[s], 0, 64ull * sizeof(uint32_t)));
+        }
+        PEARL_CUDA_CHECK(cudaHostAlloc(&h_fhit, sizeof(HitRecord), cudaHostAllocMapped));
+        std::memset(h_fhit, 0, sizeof(HitRecord));
+        PEARL_CUDA_CHECK(cudaHostGetDevicePointer(&d_fhit, h_fhit, 0));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_fhit_lock, sizeof(uint32_t)));
+        PEARL_CUDA_CHECK(cudaMemset(d_fhit_lock, 0, sizeof(uint32_t)));
+      }
+      inf_max_m = target_m;
+      inf_max_mk = target_mk;
+      size_t ml = (inf_max_mk + 1023) / 1024;
+      size_t mls = (((inf_max_mk / 8) * 2) + 1023) / 1024;
+      for (int s = 0; s < 2; ++s) {
+        PEARL_CUDA_CHECK(cudaMalloc(&d_fa_codes[s], inf_max_mk));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_fa_scales[s], (inf_max_mk / 8) * 2));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_fa_ssq[s], inf_max_m * 4));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_fa_amax[s], inf_max_m * 4));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_fa_inva[s], inf_max_m * 4));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_fa_prime[s], inf_max_mk));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_fa_peel[s], inf_max_m * 64 * 2));
+        PEARL_CUDA_CHECK(cudaMalloc(&d_fscr[s], 2 * (ml + mls) * 32));
+      }
+      PEARL_CUDA_CHECK(cudaMalloc(&d_fa_snap, inf_max_mk));
+      PEARL_CUDA_CHECK(cudaMalloc(&d_fa_scales_snap, (inf_max_mk / 8) * 2));
     }
-    inf_max_m = target_m;
-    inf_max_mk = target_mk;
-    size_t ml = (inf_max_mk + 1023) / 1024;
-    size_t mls = (((inf_max_mk / 8) * 2) + 1023) / 1024;
-    for (int s = 0; s < 2; ++s) {
-      PEARL_CUDA_CHECK(cudaMalloc(&d_fa_codes[s], inf_max_mk));
-      PEARL_CUDA_CHECK(cudaMalloc(&d_fa_scales[s], (inf_max_mk / 8) * 2));
-      PEARL_CUDA_CHECK(cudaMalloc(&d_fa_ssq[s], inf_max_m * 4));
-      PEARL_CUDA_CHECK(cudaMalloc(&d_fa_amax[s], inf_max_m * 4));
-      PEARL_CUDA_CHECK(cudaMalloc(&d_fa_inva[s], inf_max_m * 4));
-      PEARL_CUDA_CHECK(cudaMalloc(&d_fa_prime[s], inf_max_mk));
-      PEARL_CUDA_CHECK(cudaMalloc(&d_fa_peel[s], inf_max_m * 64 * 2));
-      PEARL_CUDA_CHECK(cudaMalloc(&d_fscr[s], 2 * (ml + mls) * 32));
+    const size_t need_hit_codes = inf_max_mk + prep_max_nk;
+    if (need_hit_codes > hit_pinned_codes_cap) {
+      std::lock_guard<std::mutex> p_lk(prep_st_mu);
+      if (need_hit_codes > hit_pinned_codes_cap) {
+        if (h_hit_codes_pinned) { cudaFreeHost(h_hit_codes_pinned); h_hit_codes_pinned = nullptr; }
+        if (h_hit_scales_pinned) { cudaFreeHost(h_hit_scales_pinned); h_hit_scales_pinned = nullptr; }
+        PEARL_CUDA_CHECK(cudaHostAlloc(&h_hit_codes_pinned, need_hit_codes, cudaHostAllocDefault));
+        PEARL_CUDA_CHECK(cudaHostAlloc(&h_hit_scales_pinned, (need_hit_codes / 8ull) * 2ull, cudaHostAllocDefault));
+        hit_pinned_codes_cap = need_hit_codes;
+      }
     }
-    PEARL_CUDA_CHECK(cudaMalloc(&d_fa_snap, inf_max_mk));
-    PEARL_CUDA_CHECK(cudaMalloc(&d_fa_scales_snap, (inf_max_mk / 8) * 2));
     prep_ws_ready.store(true, std::memory_order_release);
   }
 
@@ -1653,7 +1842,7 @@ struct PearlRuntime::Impl {
 
     // Keep A-side ping-pong workspace sized for activations (<= 12288 rows, 15 MiB) while B-side prep scratch
     // grows to accommodate large contiguous B layers (e.g. cat4 TOA wq_b 32768x1280 = 40 MiB)!
-    ensure_infer_ws_startup(12288ull, 15728640ull, (size_t)n, bb);
+    ensure_infer_ws_startup(12288ull, 15728640ull, (size_t)n, bb, (size_t)k);
 
     auto L = std::make_unique<InferLayer>();
     L->layer_id = layer_id;
@@ -1676,6 +1865,8 @@ struct PearlRuntime::Impl {
     PEARL_CUDA_CHECK(cudaMalloc(&L->d_b_prime, bb));
     PEARL_CUDA_CHECK(cudaMalloc(&L->d_b_peel, (size_t)n * 64 * 2));
     PEARL_CUDA_CHECK(cudaMalloc(&L->d_inv_alpha_b, (size_t)n * 4));
+    PEARL_CUDA_CHECK(cudaMalloc(&L->d_dec_bnd, 32));
+    PEARL_CUDA_CHECK(cudaMemset(L->d_dec_bnd, 0, 32));
 
     int handle = (int)cur_cnt;
     layers[cur_cnt] = std::move(L);
@@ -1704,23 +1895,102 @@ struct PearlRuntime::Impl {
                                             n_slice, name);
   }
 
+  // Refresh every registered layer's per-layer d_dec_bnd on `st` using 4 pinned key-ring slots
+  // (zero32, b1280, b2048, b5120) so all layers update async with zero wraparound stall!
+  void refresh_all_dec_bounds_on_stream(const ActiveInferJob* snap, cudaStream_t st) {
+    const size_t n_layers = layers_count.load(std::memory_order_acquire);
+    if (n_layers == 0) return;
+    uint8_t want[kMaxInferLayers];  // 0=zero, 1=b1280, 2=b2048, 3=b5120
+    for (size_t i = 0; i < n_layers; ++i) {
+      want[i] = 0u;
+      InferLayer* L = layers[i].get();
+      if (!L || !L->d_dec_bnd || !L->b_ready.load(std::memory_order_acquire)) continue;
+      if (!snap || !snap->valid) continue;
+      uint8_t anc_copy[108];
+      {
+        std::lock_guard<std::mutex> mlk(L->meta_mu);
+        std::memcpy(anc_copy, L->prepared_ancestor, 108);
+      }
+      bool fresh = false;
+      for (uint32_t a = 0; a < snap->num_ancestors && a < 4u; ++a) {
+        if (std::memcmp(anc_copy, snap->ancestors[a], 108) == 0) {
+          fresh = true;
+          break;
+        }
+      }
+      if (!fresh) continue;
+      if (L->k == 1280) want[i] = 1u;
+      else if (L->k == 2048) want[i] = 2u;
+      else if (L->k == 5120) want[i] = 3u;
+    }
+
+    if (!h_keys_ring) ensure_keys_ring();
+    std::lock_guard<std::mutex> lk(keys_ring_mu);
+    int slots[4];
+    uint32_t* ptrs[4];
+    for (int s = 0; s < 4; ++s) {
+      const int sl = key_ring_idx;
+      key_ring_idx = (key_ring_idx + 1) & (kKeyRingSlots - 1);
+      if (ev_keys_ring_used[sl]) {
+        if (cudaEventQuery(ev_keys_ring[sl]) != cudaSuccess) {
+          PEARL_CUDA_CHECK(cudaEventSynchronize(ev_keys_ring[sl]));
+        }
+      }
+      slots[s] = sl;
+      ptrs[s] = h_keys_ring + sl * 8;
+    }
+    std::memset(ptrs[0], 0, 32);
+    if (snap && snap->valid) {
+      std::memcpy(ptrs[1], snap->bnd_1280, 32);
+      std::memcpy(ptrs[2], snap->bnd_2048, 32);
+      std::memcpy(ptrs[3], snap->bnd_5120, 32);
+    } else {
+      std::memset(ptrs[1], 0, 32);
+      std::memset(ptrs[2], 0, 32);
+      std::memset(ptrs[3], 0, 32);
+    }
+    for (size_t i = 0; i < n_layers; ++i) {
+      InferLayer* L = layers[i].get();
+      if (!L || !L->d_dec_bnd) continue;
+      PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_dec_bnd, ptrs[want[i]], 32, cudaMemcpyHostToDevice, st));
+    }
+    for (int s = 0; s < 4; ++s) {
+      PEARL_CUDA_CHECK(cudaEventRecord(ev_keys_ring[slots[s]], st));
+      ev_keys_ring_used[slots[s]] = true;
+    }
+  }
+
   void sync_active_infer_job_bg() {
     if (!prep_ws_ready.load(std::memory_order_acquire) || !prep_st || !d_dec_ka) return;
+    if (capture_gate_depth.load(std::memory_order_acquire) > 0) return;
     GatewayJob job;
     bool using_infer_gw = false;
+    bool have_job = false;
     {
       std::lock_guard<std::mutex> lk(job_mu);
       if (cur_job.valid && cur_job.cert_version == 4 && cur_job.num_ancestors > 0) {
         job = cur_job;
         using_infer_gw = false;
+        have_job = true;
       } else if (infer_job.valid && infer_job.cert_version == 4 && infer_job.num_ancestors > 0) {
         job = infer_job;
         using_infer_gw = true;
-      } else {
-        active_infer_idx.store(-1, std::memory_order_release);
-        dec_job_ready.store(false, std::memory_order_release);
-        return;
+        have_job = true;
       }
+    }
+    if (!have_job) {
+      active_infer_idx.store(-1, std::memory_order_release);
+      const bool was_dec_ready = dec_job_ready.exchange(false, std::memory_order_acq_rel);
+      if (was_dec_ready) {
+        dec_bnd_dirty.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> p_lk(prep_st_mu);
+        PrepBusyGuard p_guard(prep_busy, prep_busy_mu, prep_busy_cv);
+        if (capture_gate_depth.load(std::memory_order_seq_cst) == 0) {
+          refresh_all_dec_bounds_on_stream(nullptr, prep_st);
+          PEARL_CUDA_CHECK(cudaStreamSynchronize(prep_st));
+        }
+      }
+      return;
     }
 
     const int cur_idx = active_infer_idx.load(std::memory_order_relaxed);
@@ -1744,18 +2014,6 @@ struct PearlRuntime::Impl {
 
     const int next_idx = (cur_idx < 0) ? 0 : ((cur_idx + 1) & (kSnapSlots - 1));
     ActiveInferJob& dst = infer_snaps[next_idx];
-
-    // Upload both fixed-address decode keys (for captured CUDA graphs) and RCU snapshot keys on prep_st.
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(d_dec_ka, ka, 32, cudaMemcpyHostToDevice, prep_st));
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(d_dec_bnd_1280, b1280, 32, cudaMemcpyHostToDevice, prep_st));
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(d_dec_bnd_2048, b2048, 32, cudaMemcpyHostToDevice, prep_st));
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(d_dec_bnd_5120, b5120, 32, cudaMemcpyHostToDevice, prep_st));
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(dst.d_ka, ka, 32, cudaMemcpyHostToDevice, prep_st));
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(dst.d_bnd_1280, b1280, 32, cudaMemcpyHostToDevice, prep_st));
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(dst.d_bnd_2048, b2048, 32, cudaMemcpyHostToDevice, prep_st));
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(dst.d_bnd_5120, b5120, 32, cudaMemcpyHostToDevice, prep_st));
-    PEARL_CUDA_CHECK(cudaStreamSynchronize(prep_st));
-
     dst.valid = true;
     dst.using_infer_gw = using_infer_gw;
     dst.seq = next_active_infer_seq++;
@@ -1765,18 +2023,51 @@ struct PearlRuntime::Impl {
     for (uint32_t a = 0; a < job.num_ancestors && a < 4; ++a) {
       std::memcpy(dst.ancestors[a], job.ancestors[a], 108);
     }
+    std::memcpy(dst.bnd_1280, b1280, 32);
+    std::memcpy(dst.bnd_2048, b2048, 32);
+    std::memcpy(dst.bnd_5120, b5120, 32);
+
+    {
+      std::lock_guard<std::mutex> p_lk(prep_st_mu);
+      PrepBusyGuard p_guard(prep_busy, prep_busy_mu, prep_busy_cv);
+      if (capture_gate_depth.load(std::memory_order_seq_cst) > 0) return;
+
+      // Upload fixed-address decode keys, RCU snapshot keys, and per-layer d_dec_bnd via pinned key ring on prep_st.
+      upload_key32_async(d_dec_ka, ka, prep_st);
+      upload_key32_async(d_dec_bnd_1280, b1280, prep_st);
+      upload_key32_async(d_dec_bnd_2048, b2048, prep_st);
+      upload_key32_async(d_dec_bnd_5120, b5120, prep_st);
+      upload_key32_async(dst.d_ka, ka, prep_st);
+      upload_key32_async(dst.d_bnd_1280, b1280, prep_st);
+      upload_key32_async(dst.d_bnd_2048, b2048, prep_st);
+      upload_key32_async(dst.d_bnd_5120, b5120, prep_st);
+      refresh_all_dec_bounds_on_stream(&dst, prep_st);
+      PEARL_CUDA_CHECK(cudaStreamSynchronize(prep_st));
+    }
+
     std::memcpy(dec_synced_hdr, job.header76, 76);
     std::memcpy(dec_synced_tgt, job.target32_le, 32);
 
     {
       std::lock_guard<std::mutex> lk(inf_snap_mu);
+      if (recent_infer_jobs[0].valid) {
+        recent_infer_jobs[1] = recent_infer_jobs[0];
+      }
+      recent_infer_jobs[0].valid = true;
+      recent_infer_jobs[0].using_infer_gw = using_infer_gw;
+      recent_infer_jobs[0].seq = dst.seq;
+      recent_infer_jobs[0].job = job;
+      std::memcpy(recent_infer_jobs[0].bnd_1280, b1280, 32);
+      std::memcpy(recent_infer_jobs[0].bnd_2048, b2048, 32);
+      std::memcpy(recent_infer_jobs[0].bnd_5120, b5120, 32);
       inf_snap_job = job;
       inf_snap_using_gw = using_infer_gw;
       inf_snap_seq = dst.seq;
     }
-    // Publish atomically: readers on CPU core 15 immediately observe valid keys with ZERO locks/copies!
+    // Publish atomically: readers immediately observe valid keys with ZERO locks/copies!
     active_infer_idx.store(next_idx, std::memory_order_release);
     dec_job_ready.store(true, std::memory_order_release);
+    dec_bnd_dirty.store(true, std::memory_order_release);
   }
 
   struct PrepBusyGuard {
@@ -1785,21 +2076,95 @@ struct PearlRuntime::Impl {
     std::condition_variable& cv;
     PrepBusyGuard(std::atomic<bool>& b, std::mutex& m, std::condition_variable& c) : busy(b), mu(m), cv(c) {
       std::lock_guard<std::mutex> lk(mu);
-      busy.store(true, std::memory_order_release);
+      busy.store(true, std::memory_order_seq_cst);
     }
     ~PrepBusyGuard() {
       {
         std::lock_guard<std::mutex> lk(mu);
-        busy.store(false, std::memory_order_release);
+        busy.store(false, std::memory_order_seq_cst);
       }
       cv.notify_all();
     }
   };
 
   void wait_prep_quiesce() const {
-    if (!prep_busy.load(std::memory_order_acquire)) return;
+    if (!prep_busy.load(std::memory_order_seq_cst)) return;
     std::unique_lock<std::mutex> lk(prep_busy_mu);
-    prep_busy_cv.wait(lk, [&] { return !prep_busy.load(std::memory_order_acquire); });
+    prep_busy_cv.wait(lk, [&] { return !prep_busy.load(std::memory_order_seq_cst); });
+  }
+
+  void begin_capture_quiesce() {
+    capture_gate_depth.fetch_add(1, std::memory_order_seq_cst);
+    wait_prep_quiesce();
+  }
+
+  void end_capture_quiesce() {
+    const int prev = capture_gate_depth.fetch_sub(1, std::memory_order_seq_cst);
+    if (prev <= 0) {
+      capture_gate_depth.store(0, std::memory_order_seq_cst);
+    }
+  }
+
+  void commit_staged_b(cudaStream_t st) {
+    // Fast path (~2 ns): single relaxed atomic check when nothing is staged or dirty.
+    if (stg_ready_handle.load(std::memory_order_relaxed) < 0 &&
+        !dec_bnd_dirty.load(std::memory_order_relaxed)) {
+      return;
+    }
+    if (capture_gate_depth.load(std::memory_order_acquire) > 0) return;
+
+    const int h = stg_ready_handle.load(std::memory_order_acquire);
+    const bool bnd_dirty = dec_bnd_dirty.load(std::memory_order_acquire);
+    const ActiveInferJob* snap = load_active_infer_job();
+    const size_t n_layers = layers_count.load(std::memory_order_acquire);
+
+    if (h >= 0 && (size_t)h < n_layers) {
+      InferLayer* L = layers[h].get();
+      if (L && L->d_b_prime && d_stg_b_prime && ev_stg_ready && ev_stg_consumed) {
+        const size_t n = (size_t)L->n;
+        const size_t k = (size_t)L->k;
+        PEARL_CUDA_CHECK(cudaStreamWaitEvent(st, ev_stg_ready, 0));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_b_prime, d_stg_b_prime, n * k, cudaMemcpyDeviceToDevice, st));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_b_peel, d_stg_b_peel, n * (size_t)kPeelCols * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_inv_alpha_b, d_stg_inv_alpha_b, n * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_f_a, d_stg_fa, k * 32ull, cudaMemcpyDeviceToDevice, st));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_f_b, d_stg_fb, k * 32ull, cudaMemcpyDeviceToDevice, st));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_f_b_t, d_stg_fbt, k * 32ull, cudaMemcpyDeviceToDevice, st));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_hb, d_stg_hb, 32, cudaMemcpyDeviceToDevice, st));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_seed_b, d_stg_sb, 32, cudaMemcpyDeviceToDevice, st));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_nk_b, d_stg_nkb, 32, cudaMemcpyDeviceToDevice, st));
+        PEARL_CUDA_CHECK(cudaEventRecord(ev_stg_consumed, st));
+        stg_consumed_pending.store(true, std::memory_order_release);
+
+        {
+          std::lock_guard<std::mutex> mlk(L->meta_mu);
+          std::memcpy(L->prev_prepared_ancestor, L->prepared_ancestor, 108);
+          std::memcpy(L->prev_seed_b, L->seed_b, 32);
+          L->has_prev_ancestor = true;
+          std::memcpy(L->prepared_ancestor, stg_ancestor, 108);
+          std::memcpy(L->key_b, stg_key_b, 32);
+          std::memcpy(L->hb, h_stg_keys + 0, 32);
+          std::memcpy(L->seed_b, h_stg_keys + 8, 32);
+          std::memcpy(L->nk_b, h_stg_keys + 16, 32);
+        }
+        L->cached_anc_pack.store(0, std::memory_order_release);
+
+        if (L->d_dec_bnd) {
+          const uint32_t* active_bnd = nullptr;
+          if (snap && snap->valid && lookup_anc_idx_fast(L, snap) != UINT32_MAX) {
+            if (L->k == 1280) active_bnd = snap->bnd_1280;
+            else if (L->k == 2048) active_bnd = snap->bnd_2048;
+            else if (L->k == 5120) active_bnd = snap->bnd_5120;
+          }
+          upload_key32_async(L->d_dec_bnd, active_bnd, st);
+        }
+      }
+      stg_ready_handle.store(-1, std::memory_order_release);
+    }
+
+    if (bnd_dirty && dec_bnd_dirty.exchange(false, std::memory_order_acq_rel)) {
+      refresh_all_dec_bounds_on_stream(snap, st);
+    }
   }
 
   bool get_layer_b_ptrs(int handle, const void** b_prime_out, size_t* b_prime_bytes_out,
@@ -1818,118 +2183,221 @@ struct PearlRuntime::Impl {
   }
 
   void drain_infer_hit_bg() {
-    if (!h_fhit || !prep_st || !d_p_bcodes) return;
+    if (!h_fhit || !d_fhit || !d_fhit_lock || !prep_st || !d_p_bcodes) return;
+    if (capture_gate_depth.load(std::memory_order_acquire) > 0) return;
     if (__atomic_load_n(&h_fhit->found, __ATOMIC_ACQUIRE) == 0u) return;
 
     HitRecord hit = *h_fhit;
-    GatewayJob job;
-    bool using_infer_gw = false;
-    uint32_t anc_idx = 0;
+    RecentInferJobEntry jobs_copy[2];
     {
       std::lock_guard<std::mutex> lk(inf_snap_mu);
-      job = inf_snap_job;
-      using_infer_gw = inf_snap_using_gw;
+      jobs_copy[0] = recent_infer_jobs[0];
+      jobs_copy[1] = recent_infer_jobs[1];
     }
 
-    size_t n_layers = layers_count.load(std::memory_order_acquire);
-    int handle = (int)hit.layer_id;
-    bool valid = job.valid && handle >= 0 && (size_t)handle < n_layers && layers[handle] != nullptr;
-    if (valid) {
-      InferLayer* L = layers[handle].get();
-      // Match exact ancestor index for L->prepared_ancestor (critical for CUDA-graph decode hits!)
-      bool anc_found = false;
-      for (uint32_t a = 0; a < job.num_ancestors; ++a) {
-        if (std::memcmp(L->prepared_ancestor, job.ancestors[a], 108) == 0) {
-          anc_idx = a;
-          anc_found = true;
-          break;
+    const size_t n_layers = layers_count.load(std::memory_order_acquire);
+    const int handle = (int)hit.layer_id;
+    const bool magic_ok = (hit.magic[0] == kHitMagic0 && hit.magic[1] == kHitMagic1);
+    const bool geom_ok = (hit.hash_id_a <= 3u && hit.ltile_rows == (uint32_t)kLTileRows &&
+                          hit.ltile_cols == (uint32_t)kLTileCols && hit.m > 0u && (hit.m % 4u) == 0u);
+
+    InferLayer* L = (magic_ok && geom_ok && handle >= 0 && (size_t)handle < n_layers) ? layers[handle].get() : nullptr;
+    bool matched = false;
+    GatewayJob matched_job;
+    bool matched_using_gw = false;
+    uint32_t matched_anc_idx = 0;
+
+    if (L && (int)hit.n == L->n && (int)hit.k == L->k &&
+        hit.tile_row * hit.ltile_rows < hit.m && hit.tile_col * hit.ltile_cols < hit.n &&
+        L->src_l1_fp8 && L->src_ue8m0) {
+      // Match hit.seed_b against current or immediately-previous layer ancestor (handles live rotation races!)
+      uint8_t matched_anc[108];
+      bool seed_b_ok = false;
+      {
+        std::lock_guard<std::mutex> mlk(L->meta_mu);
+        if (std::memcmp(hit.seed_b, L->seed_b, 32) == 0) {
+          std::memcpy(matched_anc, L->prepared_ancestor, 108);
+          seed_b_ok = true;
+        } else if (L->has_prev_ancestor && std::memcmp(hit.seed_b, L->prev_seed_b, 32) == 0) {
+          std::memcpy(matched_anc, L->prev_prepared_ancestor, 108);
+          seed_b_ok = true;
         }
       }
-      size_t ab = (size_t)hit.m * hit.k;
-      size_t asc = (size_t)hit.m * (hit.k / 8);
-      size_t bb = (size_t)L->n * L->k;
-      size_t bsc = (size_t)L->n * (L->k / 8);
-      if (anc_found && ab > 0 && ab <= inf_max_mk &&
-          (int)hit.n == L->n && (int)hit.k == L->k && L->src_l1_fp8 && L->src_ue8m0) {
-        std::lock_guard<std::mutex> p_lk(prep_st_mu);
-        if (bb <= prep_max_nk) {
-          PrepBusyGuard p_guard(prep_busy, prep_busy_mu, prep_busy_cv);
-          hits_found.fetch_add(1, std::memory_order_relaxed);
-          PendingHit ph;
-          ph.job = job;
-          ph.is_v3 = false;
-          ph.ancestor_index = anc_idx;
-          ph.hit = hit;
-          ph.is_idle = false;
-          ph.from_infer_gw = using_infer_gw;
-          ph.submit_gateway_addr = using_infer_gw ? cfg.infer_gateway_addr : cfg.gateway_addr;
-          ph.a_codes.resize(ab);
-          ph.a_scales.resize(asc);
-          ph.b_codes_copy.resize(bb);
-          ph.b_scales_copy.resize(bsc);
-          // Re-derive bit-exact B codes/scales from immutable Mia L1 FP8 weights on prep_st (only on rare hit!)
-          prequant_layer_b(L, prep_st);
-          PEARL_CUDA_CHECK(cudaMemcpyAsync(ph.a_codes.data(), d_fa_snap, ab, cudaMemcpyDeviceToHost, prep_st));
-          PEARL_CUDA_CHECK(cudaMemcpyAsync(ph.a_scales.data(), d_fa_scales_snap, asc * 2, cudaMemcpyDeviceToHost, prep_st));
-          PEARL_CUDA_CHECK(cudaMemcpyAsync(ph.b_codes_copy.data(), d_p_bcodes, bb, cudaMemcpyDeviceToHost, prep_st));
-          PEARL_CUDA_CHECK(cudaMemcpyAsync(ph.b_scales_copy.data(), d_p_bscales, bsc * 2, cudaMemcpyDeviceToHost, prep_st));
-          PEARL_CUDA_CHECK(cudaStreamSynchronize(prep_st));
-          {
-            std::lock_guard<std::mutex> lk(hit_mu);
-            if (hit_q.size() < 4) hit_q.push_back(std::move(ph));
+      if (seed_b_ok) {
+        // Match hit.bound + matched_anc against active or immediately-previous job in 2-slot history ring
+        for (int ji = 0; ji < 2 && !matched; ++ji) {
+          if (!jobs_copy[ji].valid || !jobs_copy[ji].job.valid) continue;
+          uint32_t exp_bnd[8];
+          if (hit.k == 1280u) {
+            std::memcpy(exp_bnd, jobs_copy[ji].bnd_1280, 32);
+          } else if (hit.k == 2048u) {
+            std::memcpy(exp_bnd, jobs_copy[ji].bnd_2048, 32);
+          } else if (hit.k == 5120u) {
+            std::memcpy(exp_bnd, jobs_copy[ji].bnd_5120, 32);
+          } else {
+            pearl_v4_compute_bound(jobs_copy[ji].job.target32_le, 4, 128, hit.k, reinterpret_cast<uint8_t*>(exp_bnd));
           }
-          hit_cv.notify_one();
+          if (std::memcmp(hit.bound, exp_bnd, 32) != 0) continue;
+          for (uint32_t a = 0; a < jobs_copy[ji].job.num_ancestors && a < 4u; ++a) {
+            if (std::memcmp(matched_anc, jobs_copy[ji].job.ancestors[a], 108) == 0) {
+              matched = true;
+              matched_job = jobs_copy[ji].job;
+              matched_using_gw = jobs_copy[ji].using_infer_gw;
+              matched_anc_idx = a;
+              break;
+            }
+          }
         }
       }
     }
-    __atomic_store_n(&h_fhit->found, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&h_fhit->lock, 0u, __ATOMIC_RELEASE);
+
+    const size_t ab = L ? ((size_t)hit.m * (size_t)hit.k) : 0ull;
+    const size_t asc = L ? ((size_t)hit.m * (size_t)(hit.k >> 3)) : 0ull;
+    const size_t bb = L ? ((size_t)L->n * (size_t)L->k) : 0ull;
+    const size_t bsc = L ? ((size_t)L->n * (size_t)(L->k >> 3)) : 0ull;
+
+    PendingHit ph;
+    bool enqueue_ph = false;
+    {
+      std::lock_guard<std::mutex> p_lk(prep_st_mu);
+      PrepBusyGuard p_guard(prep_busy, prep_busy_mu, prep_busy_cv);
+      if (capture_gate_depth.load(std::memory_order_seq_cst) > 0) return;
+
+      if (matched && ab > 0 && ab <= inf_max_mk && bb > 0 && bb <= prep_max_nk &&
+          h_hit_codes_pinned && h_hit_scales_pinned && (inf_max_mk + bb) <= hit_pinned_codes_cap) {
+        int8_t* h_a_codes = h_hit_codes_pinned;
+        int8_t* h_b_codes = h_hit_codes_pinned + inf_max_mk;
+        uint16_t* h_a_scales = h_hit_scales_pinned;
+        uint16_t* h_b_scales = h_hit_scales_pinned + (inf_max_mk >> 3);
+
+        // Re-derive bit-exact B codes/scales from immutable Mia L1 FP8 weights on prep_st (only on rare hit!)
+        // Copy into pre-allocated pinned host buffers while d_fhit_lock stays held so d_fa_snap cannot be overwritten!
+        prequant_layer_b(L, prep_st);
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(h_a_codes, d_fa_snap, ab, cudaMemcpyDeviceToHost, prep_st));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(h_a_scales, d_fa_scales_snap, asc * 2ull, cudaMemcpyDeviceToHost, prep_st));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(h_b_codes, d_p_bcodes, bb, cudaMemcpyDeviceToHost, prep_st));
+        PEARL_CUDA_CHECK(cudaMemcpyAsync(h_b_scales, d_p_bscales, bsc * 2ull, cudaMemcpyDeviceToHost, prep_st));
+        // Release hit lock on GPU only AFTER snapshot D2H DMA completes on prep_st!
+        launch_reset_hit_signal(d_fhit, d_fhit_lock, prep_st);
+        PEARL_CUDA_CHECK(cudaStreamSynchronize(prep_st));
+
+        hits_found.fetch_add(1, std::memory_order_relaxed);
+        ph.job = std::move(matched_job);
+        ph.is_v3 = false;
+        ph.ancestor_index = matched_anc_idx;
+        ph.hit = hit;
+        ph.is_idle = false;
+        ph.from_infer_gw = matched_using_gw;
+        ph.submit_gateway_addr = matched_using_gw ? cfg.infer_gateway_addr : cfg.gateway_addr;
+        ph.a_codes.assign(h_a_codes, h_a_codes + ab);
+        ph.a_scales.assign(h_a_scales, h_a_scales + asc);
+        ph.b_codes_copy.assign(h_b_codes, h_b_codes + bb);
+        ph.b_scales_copy.assign(h_b_scales, h_b_scales + bsc);
+        enqueue_ph = true;
+      } else {
+        launch_reset_hit_signal(d_fhit, d_fhit_lock, prep_st);
+        PEARL_CUDA_CHECK(cudaStreamSynchronize(prep_st));
+      }
+    }
+
+    if (enqueue_ph) {
+      {
+        std::lock_guard<std::mutex> lk(hit_mu);
+        if (hit_q.size() < 4) hit_q.push_back(std::move(ph));
+      }
+      hit_cv.notify_one();
+    }
   }
 
-  bool prepare_one_layer_gpu(InferLayer* L, const GatewayJob& job, bool was_ready) {
+  bool prepare_one_layer_gpu(int handle, InferLayer* L, const GatewayJob& job, bool was_ready) {
+    if (capture_gate_depth.load(std::memory_order_acquire) > 0) return false;
     std::lock_guard<std::mutex> p_lk(prep_st_mu);
     const int n = L->n, k = L->k;
-    if ((size_t)n > prep_max_n || (size_t)n * k > prep_max_nk || !d_p_scr || !d_p_bcodes) return false;
-    PrepBusyGuard p_guard(prep_busy, prep_busy_mu, prep_busy_cv);
-    if (was_ready) {
-      L->b_ready.store(false, std::memory_order_release);
+    if ((size_t)n > prep_max_n || (size_t)n * (size_t)k > prep_max_nk || !d_p_scr || !d_p_bcodes ||
+        !d_stg_gram_g32 || !h_stg_keys) {
+      return false;
     }
-    L->cached_anc_pack.store(0, std::memory_order_relaxed);
-    std::memcpy(L->prepared_ancestor, job.ancestors[0], 108);
+    if (was_ready) {
+      if ((size_t)n > stg_max_n || (size_t)n * (size_t)k > stg_max_nk || (size_t)k > stg_max_k ||
+          !d_stg_b_prime || !ev_stg_ready || !ev_stg_consumed) {
+        return false;
+      }
+      // Wait for previous staged layer to be committed by commit_staged_b(st) before reusing staging slot
+      if (stg_ready_handle.load(std::memory_order_acquire) >= 0) return false;
+    }
+
+    PrepBusyGuard p_guard(prep_busy, prep_busy_mu, prep_busy_cv);
+    if (capture_gate_depth.load(std::memory_order_seq_cst) > 0) return false;
+
+    if (was_ready && stg_consumed_pending.exchange(false, std::memory_order_acq_rel)) {
+      PEARL_CUDA_CHECK(cudaStreamWaitEvent(prep_st, ev_stg_consumed, 0));
+    }
+
     uint8_t kb[32];
-    pearl_v4_key_b(L->prepared_ancestor, kb);
-    std::memcpy(L->key_b, kb, 32);
+    pearl_v4_key_b(job.ancestors[0], kb);
 
-    // Use prep_st exclusively (NEVER default stream 0 or inference stream st!)
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(d_p_kb, kb, 32, cudaMemcpyHostToDevice, prep_st));
+    // Select destination buffers:
+    // - Cold init (!was_ready): write directly into L->d_* (no inference/decode reads L while b_ready == false)
+    // - Live rotation (was_ready): write ONLY into d_stg_* (NEVER clear L->b_ready or overwrite L->d_* in place!)
+    uint32_t* const dst_hb = was_ready ? d_stg_hb : L->d_hb;
+    uint32_t* const dst_sb = was_ready ? d_stg_sb : L->d_seed_b;
+    uint32_t* const dst_nkb = was_ready ? d_stg_nkb : L->d_nk_b;
+    uint8_t* const dst_fa = was_ready ? d_stg_fa : L->d_f_a;
+    uint8_t* const dst_fb = was_ready ? d_stg_fb : L->d_f_b;
+    uint8_t* const dst_fbt = was_ready ? d_stg_fbt : L->d_f_b_t;
+    uint8_t* const dst_b_prime = was_ready ? d_stg_b_prime : L->d_b_prime;
+    __nv_bfloat16* const dst_b_peel = was_ready ? d_stg_b_peel : L->d_b_peel;
+    float* const dst_inv_alpha_b = was_ready ? d_stg_inv_alpha_b : L->d_inv_alpha_b;
+
+    // 100% GPU-chained B-prep on prep_st (zero mid-prep host sync!) + algebraic 32x32 Gram-factor B-side peel!
+    upload_key32_async(d_p_kb, kb, prep_st);
     prequant_layer_b(L, prep_st);
-    launch_merkle_roots_pair_1024(d_p_bcodes, (size_t)n * k, d_p_bscales, (size_t)n * (k / 8) * 2,
+    launch_merkle_roots_pair_1024(d_p_bcodes, (size_t)n * (size_t)k, d_p_bscales, (size_t)n * (size_t)(k >> 3) * 2ull,
                                   d_p_kb, d_p_scr, d_p_rac, d_p_ras, prep_st);
-    uint8_t h_rbc[32], h_rbs[32], hb[32], sb[32], nkb[32];
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(h_rbc, d_p_rac, 32, cudaMemcpyDeviceToHost, prep_st));
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(h_rbs, d_p_ras, 32, cudaMemcpyDeviceToHost, prep_st));
-    PEARL_CUDA_CHECK(cudaStreamSynchronize(prep_st));
+    launch_finalize_b_keys(d_p_rac, d_p_ras, d_p_kb, (uint32_t)k, (uint32_t)kRank, (uint32_t)n,
+                           kHashId1024, (uint32_t)kLTileCols, dst_hb, dst_sb, dst_nkb, prep_st);
+    launch_generate_noise_lines(dst_nkb, 0, 1, dst_fa, k, prep_st);
+    launch_generate_noise_lines(dst_nkb, 1, 1, dst_fb, k, prep_st, dst_fbt);
+    launch_gram_factor_32x32(dst_fb, dst_fa, d_stg_gram_g32, k, prep_st);
+    launch_noisy_quant(d_p_bcodes, d_p_bscales, d_p_bssq, d_p_bamax, dst_nkb, 1,
+                       dst_fb, dst_fa, dst_b_prime, nullptr, dst_inv_alpha_b, dst_b_peel, n, k, prep_st,
+                       /*f_other_tiled_t=*/false, /*d_splitk_partials=*/nullptr, /*d_splitk_cnt=*/nullptr,
+                       /*d_gram_g32=*/d_stg_gram_g32);
+    PEARL_CUDA_CHECK(cudaMemcpyAsync(h_stg_keys + 0, dst_hb, 32, cudaMemcpyDeviceToHost, prep_st));
+    PEARL_CUDA_CHECK(cudaMemcpyAsync(h_stg_keys + 8, dst_sb, 32, cudaMemcpyDeviceToHost, prep_st));
+    PEARL_CUDA_CHECK(cudaMemcpyAsync(h_stg_keys + 16, dst_nkb, 32, cudaMemcpyDeviceToHost, prep_st));
 
-    pearl_v4_operand_digest(h_rbc, h_rbs, kb, hb);
-    pearl_v4_seed_b(hb, kb, k, 32, n, kHashId1024, 128, sb, nkb);
-    std::memcpy(L->hb, hb, 32);
-    std::memcpy(L->seed_b, sb, 32);
-    std::memcpy(L->nk_b, nkb, 32);
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_hb, hb, 32, cudaMemcpyHostToDevice, prep_st));
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_seed_b, sb, 32, cudaMemcpyHostToDevice, prep_st));
-    PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_nk_b, nkb, 32, cudaMemcpyHostToDevice, prep_st));
-    launch_generate_noise_lines(L->d_nk_b, 0, 1, L->d_f_a, k, prep_st);
-    launch_generate_noise_lines(L->d_nk_b, 1, 1, L->d_f_b, k, prep_st, L->d_f_b_t);
-    launch_noisy_quant(d_p_bcodes, d_p_bscales, d_p_bssq, d_p_bamax, L->d_nk_b, 1,
-                       L->d_f_b, L->d_f_a, L->d_b_prime, nullptr, L->d_inv_alpha_b, L->d_b_peel, n, k, prep_st);
-    PEARL_CUDA_CHECK(cudaStreamSynchronize(prep_st));
-    L->b_ready.store(true, std::memory_order_release);
+    if (!was_ready) {
+      if (L->d_dec_bnd && (k == 1280 || k == 2048 || k == 5120)) {
+        uint8_t bnd[32];
+        pearl_v4_compute_bound(job.target32_le, 4, 128, k, bnd);
+        upload_key32_async(L->d_dec_bnd, bnd, prep_st);
+      }
+      PEARL_CUDA_CHECK(cudaStreamSynchronize(prep_st));
+      {
+        std::lock_guard<std::mutex> mlk(L->meta_mu);
+        std::memcpy(L->prepared_ancestor, job.ancestors[0], 108);
+        std::memcpy(L->key_b, kb, 32);
+        std::memcpy(L->hb, h_stg_keys + 0, 32);
+        std::memcpy(L->seed_b, h_stg_keys + 8, 32);
+        std::memcpy(L->nk_b, h_stg_keys + 16, 32);
+      }
+      L->cached_anc_pack.store(0, std::memory_order_release);
+      L->b_ready.store(true, std::memory_order_release);
+    } else {
+      PEARL_CUDA_CHECK(cudaEventRecord(ev_stg_ready, prep_st));
+      PEARL_CUDA_CHECK(cudaStreamSynchronize(prep_st));
+      std::memcpy(stg_ancestor, job.ancestors[0], 108);
+      std::memcpy(stg_key_b, kb, 32);
+      stg_ready_handle.store(handle, std::memory_order_release);
+    }
     return true;
   }
 
   void prepare_infer_layers_bg() {
     size_t n_layers = layers_count.load(std::memory_order_acquire);
     if (n_layers == 0 || !prep_ws_ready.load(std::memory_order_acquire) || !prep_st) return;
+    if (capture_gate_depth.load(std::memory_order_acquire) > 0) return;
 
     GatewayJob job;
     {
@@ -1943,57 +2411,101 @@ struct PearlRuntime::Impl {
       }
     }
 
-    int newly_prepared = 0;
+    int newly_cold = 0;
+    int newly_staged = 0;
+
+    // Pass 1: Cold initial preparation (!was_ready) — writes directly into L->d_* (no staging slot needed)
     for (size_t i = 0; i < n_layers && !stop_flag.load(); ++i) {
+      if (capture_gate_depth.load(std::memory_order_acquire) > 0) return;
       InferLayer* L = layers[i].get();
       if (!L || !L->src_l1_fp8 || !L->src_ue8m0) continue;
-      const bool was_ready = L->b_ready.load(std::memory_order_acquire);
-      uint32_t anc_idx = UINT32_MAX;
-      if (was_ready) {
-        for (uint32_t a = 0; a < job.num_ancestors; ++a) {
-          if (std::memcmp(L->prepared_ancestor, job.ancestors[a], 108) == 0) {
-            anc_idx = a;
-            break;
-          }
-        }
-        // Fresh (anc_idx 0 or 1): still valid for >= 3 blocks, leave untouched.
-        if (anc_idx < 2) continue;
-      }
-      // Yield B-prep whenever live inference is active or recently active:
-      // - Initial startup warmup (!was_ready): yield only during active inference (< 0.25 s).
-      // - Expired layer (was_ready && anc_idx == UINT32_MAX): require >= 0.60 s quiet gap between
-      //   requests and cap to 16 layers/tick (~20 ms on prep_st) so continuous workloads stay mined
-      //   without colliding with active prefill/decode.
-      // - Proactive refresh (was_ready && anc_idx >= 2, still valid for 1-2 blocks): only refresh
-      //   during true quiet idle (>= 3.0 s), capped at 8 layers/tick, so idle gaps keep all 130
-      //   layers ahead of expiry with zero user impact.
-      const bool is_proactive = was_ready && anc_idx != UINT32_MAX;
-      {
-        const double tnow = now_s();
-        sync_infer_activity_ts(tnow);
-        const double idle_s = tnow - last_infer_call_s.load(std::memory_order_acquire);
-        const double min_idle_s = !was_ready ? 0.25 : (is_proactive ? 3.0 : 0.60);
-        if (infer_in_flight.load(std::memory_order_acquire) > 0) break;
-        if (idle_s < min_idle_s) {
-          if (is_proactive) continue;
-          break;
-        }
-        const int max_per_tick = !was_ready ? 1000 : (is_proactive ? 8 : 16);
-        if (newly_prepared >= max_per_tick) {
-          if (is_proactive) continue;
-          break;
-        }
-      }
-      if (prepare_one_layer_gpu(L, job, was_ready)) {
-        ++newly_prepared;
+      if (L->b_ready.load(std::memory_order_acquire)) continue;
+      const double tnow = now_s();
+      sync_infer_activity_ts(tnow);
+      const double idle_s = tnow - last_infer_call_s.load(std::memory_order_acquire);
+      if (infer_in_flight.load(std::memory_order_acquire) > 0 || idle_s < 0.25) break;
+      if (prepare_one_layer_gpu((int)i, L, job, /*was_ready=*/false)) {
+        ++newly_cold;
       }
     }
+
+    // Pass 2: Decoupled live rotation (was_ready == true) via d_stg_* + commit_staged_b(st).
+    // Priority: expired (anc_idx == UINT32_MAX) -> urgent (anc_idx >= 3, allowed during continuous serving at 1/tick!)
+    //           -> proactive (anc_idx == 2 when idle_s >= 0.40s).
+    auto lookup_layer_anc = [&](InferLayer* L) -> uint32_t {
+      uint8_t anc_copy[108];
+      {
+        std::lock_guard<std::mutex> mlk(L->meta_mu);
+        std::memcpy(anc_copy, L->prepared_ancestor, 108);
+      }
+      for (uint32_t a = 0; a < job.num_ancestors && a < 4u; ++a) {
+        if (std::memcmp(anc_copy, job.ancestors[a], 108) == 0) return a;
+      }
+      return UINT32_MAX;
+    };
+
+    const double t_rot = now_s();
+    sync_infer_activity_ts(t_rot);
+    const double idle_s = t_rot - last_infer_call_s.load(std::memory_order_acquire);
+    const bool inf_idle = (infer_in_flight.load(std::memory_order_acquire) == 0);
+    const int max_rot_per_tick = (inf_idle && idle_s >= 1.5) ? 8 : 1;
+
+    for (int r = 0; r < max_rot_per_tick && !stop_flag.load(); ++r) {
+      if (capture_gate_depth.load(std::memory_order_acquire) > 0) break;
+      if (stg_ready_handle.load(std::memory_order_acquire) >= 0) {
+        // Briefly wait (up to 25 ms) for active st commit_staged_b(st) to consume previous slot before exiting tick
+        bool freed = false;
+        for (int w = 0; w < 25 && !stop_flag.load(); ++w) {
+          if (capture_gate_depth.load(std::memory_order_acquire) > 0) break;
+          if (stg_ready_handle.load(std::memory_order_acquire) < 0) {
+            freed = true;
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!freed) break;
+      }
+
+      int pick = -1;
+      int pick_prio = 0;  // 3=expired, 2=anc>=3, 1=anc==2
+      for (size_t off = 0; off < n_layers; ++off) {
+        const size_t idx = (prep_rr_cursor + off) % n_layers;
+        InferLayer* L = layers[idx].get();
+        if (!L || !L->src_l1_fp8 || !L->src_ue8m0 || !L->b_ready.load(std::memory_order_acquire)) continue;
+        const uint32_t anc_idx = lookup_layer_anc(L);
+        if (anc_idx < 2u) continue;
+        int prio = 0;
+        if (anc_idx == UINT32_MAX) {
+          prio = 3;
+        } else if (anc_idx >= 3u) {
+          // Urgent (last valid ancestor before 4-block expiry): allow 1 layer/tick even during continuous serving!
+          prio = 2;
+        } else if (inf_idle && idle_s >= 0.40) {
+          // Proactive refresh at anc_idx == 2 when idle >= 0.40s
+          prio = 1;
+        }
+        if (prio > pick_prio) {
+          pick_prio = prio;
+          pick = (int)idx;
+          if (pick_prio == 3) break;
+        }
+      }
+      if (pick < 0) break;
+      prep_rr_cursor = ((size_t)pick + 1ull) % n_layers;
+      if (prepare_one_layer_gpu(pick, layers[pick].get(), job, /*was_ready=*/true)) {
+        ++newly_staged;
+      } else {
+        break;
+      }
+    }
+
+    const int newly_prepared = newly_cold + newly_staged;
     if (newly_prepared > 0 && cfg.rank == 0) {
       size_t ready_cnt = 0;
       for (size_t i = 0; i < n_layers; ++i) {
         if (layers[i] && layers[i]->b_ready.load(std::memory_order_relaxed)) ++ready_cnt;
       }
-      if (!infer_prep_logged || ready_cnt == n_layers) {
+      if (!infer_prep_logged || (newly_cold > 0 && ready_cnt == n_layers)) {
         infer_prep_logged = true;
         std::printf("pearl[rank 0]: prepared +%d (%zu/%zu) VRAM-slim FP8 infer layers on background stream (prefill + decode ready)\n",
                     newly_prepared, ready_cnt, n_layers);
@@ -2043,8 +2555,9 @@ struct PearlRuntime::Impl {
     if (k == 2048) return snap->d_bnd_2048;
     if (k == 5120) return snap->d_bnd_5120;
     if (inf_fallback_bnd_seq != snap->seq || inf_fallback_bnd_k != k) {
-      pearl_v4_compute_bound(snap->target32_le, 4, 128, k, h_fbnd_pinned);
-      PEARL_CUDA_CHECK(cudaMemcpyAsync(d_fbnd, h_fbnd_pinned, 32, cudaMemcpyHostToDevice, st));
+      uint8_t bnd[32];
+      pearl_v4_compute_bound(snap->target32_le, 4, 128, k, bnd);
+      upload_key32_async(d_fbnd, bnd, st);
       inf_fallback_bnd_seq = snap->seq;
       inf_fallback_bnd_k = k;
     }
@@ -2058,6 +2571,9 @@ struct PearlRuntime::Impl {
                            __nv_bfloat16* d_out_1 = nullptr, int split_n = 0,
                            bool is_prefill = true) {
     // STRICTLY ZERO-SYNC, ZERO-ALLOC, ZERO-LOCK, ZERO-SYSCALL HOT PATH!
+    if (is_prefill && capture_gate_depth.load(std::memory_order_relaxed) == 0) {
+      commit_staged_b(st);
+    }
     if (!cfg.enabled || !cfg.infer_mine || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0]) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
     if (handle < 0 || (size_t)handle >= n_layers) return false;
@@ -2079,6 +2595,9 @@ struct PearlRuntime::Impl {
 
     const uint32_t* const d_ka = snap->d_ka;
     const uint32_t* const d_bnd = resolve_infer_bound(snap, k, st);
+    const uint8_t hid_a = (d_x_bf16 == nullptr && adaptive_leaf)
+                              ? select_a_hash_id(m, k, /*is_decode=*/!is_prefill)
+                              : kHashId1024;
 
     const void* x_key = d_x_bf16 ? static_cast<const void*>(d_x_bf16) : static_cast<const void*>(d_x_fp8);
     const size_t ab = (size_t)m * (size_t)k, asc = (size_t)m * (size_t)(k >> 3);
@@ -2090,28 +2609,31 @@ struct PearlRuntime::Impl {
         launch_merkle_roots_pair_1024(d_fa_codes[0], ab, d_fa_scales[0], asc * 2, d_ka, d_fscr[0],
                                       d_frac[0], d_fras[0], st,
                                       L->d_seed_b, (uint32_t)m, kHashId1024, 4, d_fak[0]);
+        inf_prev_hid_a = kHashId1024;
       } else {
-        // Track C1 + Track 2: Fused row-FP8 prequant + SMEM Blake3 leaves + multi-level Merkle + fused finalize_a_keys!
+        // Track C1 + Track 2: Fused row-FP8 prequant + SMEM Blake3 leaves + single-launch atomic Merkle + fused finalize_a_keys!
         launch_prequant_row_fp8_merkle(d_x_fp8, d_x_ue8m0, d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0],
                                        d_ka, d_fscr[0], d_frac[0], d_fras[0], m, k, st,
-                                       L->d_seed_b, kHashId1024, 4, d_fak[0]);
+                                       L->d_seed_b, hid_a, 4, d_fak[0], d_fmerkle_cnt[0]);
+        inf_prev_hid_a = hid_a;
       }
       inf_prev_x = x_key;
       inf_prev_m = m;
       inf_prev_k = k;
       inf_prev_seq = snap->seq;
     } else {
-      launch_finalize_a_keys(d_frac[0], d_fras[0], d_ka, L->d_seed_b, m, kHashId1024, 4, d_fak[0], st);
+      launch_finalize_a_keys(d_frac[0], d_fras[0], d_ka, L->d_seed_b, m, inf_prev_hid_a, 4, d_fak[0], st);
     }
     launch_noisy_quant(d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0], d_fak[0]->noise_key_a, 0,
                        L->d_f_a, L->d_f_b_t, d_fa_prime[0], nullptr, d_fa_inva[0], d_fa_peel[0], m, k, st,
-                       /*f_other_tiled_t=*/true);
+                       /*f_other_tiled_t=*/true, d_fnq_partials[0], d_fnq_cnt[0]);
     // Pass handle (not L->layer_id) so drain_infer_hit_bg() resolves exact layer!
     launch_infer_gemm_sm121(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel, d_fa_inva[0], L->d_inv_alpha_b,
                             d_out_bf16, m, n, k, d_fak[0], L->d_hb, d_bnd,
-                            uint32_t(infer_nonce++), uint32_t(handle), h_fhit,
+                            uint32_t(infer_nonce++), uint32_t(handle), d_fhit,
                             d_fa_snap, d_fa_codes[0], d_fa_scales_snap, d_fa_scales[0], st,
-                            d_sum3_part, sum3_slot, nullptr, d_out_1, split_n);
+                            d_sum3_part, sum3_slot, nullptr, d_out_1, split_n,
+                            d_fhit_lock, L->d_seed_b);
 
     infer_calls.fetch_add(1, std::memory_order_relaxed);
     const double inf_tf = 2.0 * double(m) * double(n) * double(k) * 1e-12;
@@ -2127,6 +2649,9 @@ struct PearlRuntime::Impl {
     if (count <= 0 || count > kMaxBatch || !handles || !d_outs || !d_x_fp8 || !d_x_ue8m0) return false;
     if (count == 1) {
       return try_infer_gemm_impl(handles[0], nullptr, d_x_fp8, d_x_ue8m0, d_outs[0], m, st, false);
+    }
+    if (capture_gate_depth.load(std::memory_order_relaxed) == 0) {
+      commit_staged_b(st);
     }
     if (!cfg.enabled || !cfg.infer_mine || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0]) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
@@ -2153,15 +2678,17 @@ struct PearlRuntime::Impl {
 
     const uint32_t* const d_ka = snap->d_ka;
     const uint32_t* const d_bnd = resolve_infer_bound(snap, k0, st);
+    const uint8_t hid_a = adaptive_leaf ? select_a_hash_id(m, k0, /*is_decode=*/false) : kHashId1024;
 
     // Compute prequant + dual Merkle roots + slice-0 finalize_a_keys ONCE into slot 0 on `st`
     launch_prequant_row_fp8_merkle(d_x_fp8, d_x_ue8m0, d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0],
                                    d_ka, d_fscr[0], d_frac[0], d_fras[0], m, k0, st,
-                                   ls[0]->d_seed_b, kHashId1024, 4, d_fak[0]);
+                                   ls[0]->d_seed_b, hid_a, 4, d_fak[0], d_fmerkle_cnt[0]);
     inf_prev_x = static_cast<const void*>(d_x_fp8);
     inf_prev_m = m;
     inf_prev_k = k0;
     inf_prev_seq = snap->seq;
+    inf_prev_hid_a = hid_a;
 
     double batch_tf = 0.0;
     // Shape-aware 2-stream overlap policy (PEARL_INFER_OVERLAP: 0=off, 1=smart, 2=force all):
@@ -2184,7 +2711,7 @@ struct PearlRuntime::Impl {
       // Slice 0 noisy_quant runs directly on `st` into slot 0 (finalize_a_keys already fused above!)
       launch_noisy_quant(d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0], d_fak[0]->noise_key_a, 0,
                          ls[0]->d_f_a, ls[0]->d_f_b_t, d_fa_prime[0], nullptr, d_fa_inva[0], d_fa_peel[0], m, k0, st,
-                         /*f_other_tiled_t=*/true);
+                         /*f_other_tiled_t=*/true, d_fnq_partials[0], d_fnq_cnt[0]);
 
       for (int s = 0; s < count; ++s) {
         const int cur = s & 1;
@@ -2196,9 +2723,9 @@ struct PearlRuntime::Impl {
         launch_infer_gemm_sm121(d_fa_prime[cur], L->d_b_prime, d_fa_peel[cur], L->d_b_peel,
                                 d_fa_inva[cur], L->d_inv_alpha_b, d_outs[s], m, L->n, k0,
                                 d_fak[cur], L->d_hb, d_bnd,
-                                uint32_t(infer_nonce++), uint32_t(handles[s]), h_fhit,
+                                uint32_t(infer_nonce++), uint32_t(handles[s]), d_fhit,
                                 d_fa_snap, d_fa_codes[0], d_fa_scales_snap, d_fa_scales[0], st,
-                                nullptr, 0, nullptr);
+                                nullptr, 0, nullptr, nullptr, 0, d_fhit_lock, L->d_seed_b);
         batch_tf += 2.0 * double(m) * double(L->n) * double(k0) * 1e-12;
         if (s + 2 < count) {
           PEARL_CUDA_CHECK(cudaEventRecord(ev_inf_gemm_done[cur], st));
@@ -2210,10 +2737,10 @@ struct PearlRuntime::Impl {
           } else {
             PEARL_CUDA_CHECK(cudaStreamWaitEvent(p_st, ev_inf_gemm_done[nxt], 0));
           }
-          launch_finalize_a_keys(d_frac[0], d_fras[0], d_ka, Ln->d_seed_b, m, kHashId1024, 4, d_fak[nxt], p_st);
+          launch_finalize_a_keys(d_frac[0], d_fras[0], d_ka, Ln->d_seed_b, m, hid_a, 4, d_fak[nxt], p_st);
           launch_noisy_quant(d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0], d_fak[nxt]->noise_key_a, 0,
                              Ln->d_f_a, Ln->d_f_b_t, d_fa_prime[nxt], nullptr, d_fa_inva[nxt], d_fa_peel[nxt],
-                             m, k0, p_st, /*f_other_tiled_t=*/true);
+                             m, k0, p_st, /*f_other_tiled_t=*/true, d_fnq_partials[nxt], d_fnq_cnt[nxt]);
           PEARL_CUDA_CHECK(cudaEventRecord(ev_inf_a_ready[nxt], p_st));
         }
       }
@@ -2222,17 +2749,17 @@ struct PearlRuntime::Impl {
       for (int s = 0; s < count; ++s) {
         InferLayer* L = ls[s];
         if (s > 0) {
-          launch_finalize_a_keys(d_frac[0], d_fras[0], d_ka, L->d_seed_b, m, kHashId1024, 4, d_fak[0], st);
+          launch_finalize_a_keys(d_frac[0], d_fras[0], d_ka, L->d_seed_b, m, hid_a, 4, d_fak[0], st);
         }
         launch_noisy_quant(d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0], d_fak[0]->noise_key_a, 0,
                            L->d_f_a, L->d_f_b_t, d_fa_prime[0], nullptr, d_fa_inva[0], d_fa_peel[0], m, k0, st,
-                           /*f_other_tiled_t=*/true);
+                           /*f_other_tiled_t=*/true, d_fnq_partials[0], d_fnq_cnt[0]);
         launch_infer_gemm_sm121(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel,
                                 d_fa_inva[0], L->d_inv_alpha_b, d_outs[s], m, L->n, k0,
                                 d_fak[0], L->d_hb, d_bnd,
-                                uint32_t(infer_nonce++), uint32_t(handles[s]), h_fhit,
+                                uint32_t(infer_nonce++), uint32_t(handles[s]), d_fhit,
                                 d_fa_snap, d_fa_codes[0], d_fa_scales_snap, d_fa_scales[0], st,
-                                nullptr, 0, nullptr);
+                                nullptr, 0, nullptr, nullptr, 0, d_fhit_lock, L->d_seed_b);
         batch_tf += 2.0 * double(m) * double(L->n) * double(k0) * 1e-12;
       }
     }
@@ -2249,6 +2776,9 @@ struct PearlRuntime::Impl {
     if (count == 1) {
       return try_infer_gemm_impl(slices[0].handle, nullptr, slices[0].d_x_fp8, slices[0].d_x_ue8m0,
                                  slices[0].d_out_bf16, m, st, false, slices[0].d_sum3_part, slices[0].sum3_slot);
+    }
+    if (capture_gate_depth.load(std::memory_order_relaxed) == 0) {
+      commit_staged_b(st);
     }
     if (!cfg.enabled || !cfg.infer_mine || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0]) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
@@ -2303,13 +2833,14 @@ struct PearlRuntime::Impl {
       // Slice 0 full A-prep on `st` into slot 0 (fused Merkle+finalize_a_keys + zero-gather d_f_b_t!)
       {
         InferLayer* L0 = ls[0];
+        const uint8_t hid_a0 = adaptive_leaf ? select_a_hash_id(m, L0->k, /*is_decode=*/false) : kHashId1024;
         launch_prequant_row_fp8_merkle(slices[0].d_x_fp8, slices[0].d_x_ue8m0,
                                        d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0],
                                        d_ka, d_fscr[0], d_frac[0], d_fras[0], m, L0->k, st,
-                                       L0->d_seed_b, kHashId1024, 4, d_fak[0]);
+                                       L0->d_seed_b, hid_a0, 4, d_fak[0], d_fmerkle_cnt[0]);
         launch_noisy_quant(d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0], d_fak[0]->noise_key_a, 0,
                            L0->d_f_a, L0->d_f_b_t, d_fa_prime[0], nullptr, d_fa_inva[0], d_fa_peel[0], m, L0->k, st,
-                           /*f_other_tiled_t=*/true);
+                           /*f_other_tiled_t=*/true, d_fnq_partials[0], d_fnq_cnt[0]);
       }
 
       for (int s = 0; s < count; ++s) {
@@ -2323,9 +2854,10 @@ struct PearlRuntime::Impl {
         launch_infer_gemm_sm121(d_fa_prime[cur], L->d_b_prime, d_fa_peel[cur], L->d_b_peel,
                                 d_fa_inva[cur], L->d_inv_alpha_b, sl.d_out_bf16, m, L->n, L->k,
                                 d_fak[cur], L->d_hb, d_bnds[s],
-                                uint32_t(infer_nonce++), uint32_t(sl.handle), h_fhit,
+                                uint32_t(infer_nonce++), uint32_t(sl.handle), d_fhit,
                                 d_fa_snap, d_fa_codes[cur], d_fa_scales_snap, d_fa_scales[cur], st,
-                                sl.d_sum3_part, sl.sum3_slot, nullptr);
+                                sl.d_sum3_part, sl.sum3_slot, nullptr, nullptr, 0,
+                                d_fhit_lock, L->d_seed_b);
         batch_tf += 2.0 * double(m) * double(L->n) * double(L->k) * 1e-12;
         if (s + 2 < count) {
           PEARL_CUDA_CHECK(cudaEventRecord(ev_inf_gemm_done[cur], st));
@@ -2333,6 +2865,7 @@ struct PearlRuntime::Impl {
         if (s + 1 < count) {
           InferLayer* Ln = ls[s + 1];
           const auto& sln = slices[s + 1];
+          const uint8_t hid_an = adaptive_leaf ? select_a_hash_id(m, Ln->k, /*is_decode=*/false) : kHashId1024;
           if (s == 0) {
             PEARL_CUDA_CHECK(cudaStreamWaitEvent(infer_prep_st, ev_inf_a_base, 0));
           } else {
@@ -2341,11 +2874,11 @@ struct PearlRuntime::Impl {
           launch_prequant_row_fp8_merkle(sln.d_x_fp8, sln.d_x_ue8m0,
                                          d_fa_codes[nxt], d_fa_scales[nxt], d_fa_ssq[nxt], d_fa_amax[nxt],
                                          d_ka, d_fscr[nxt], d_frac[nxt], d_fras[nxt], m, Ln->k, infer_prep_st,
-                                         Ln->d_seed_b, kHashId1024, 4, d_fak[nxt]);
+                                         Ln->d_seed_b, hid_an, 4, d_fak[nxt], d_fmerkle_cnt[nxt]);
           launch_noisy_quant(d_fa_codes[nxt], d_fa_scales[nxt], d_fa_ssq[nxt], d_fa_amax[nxt],
                              d_fak[nxt]->noise_key_a, 0, Ln->d_f_a, Ln->d_f_b_t,
                              d_fa_prime[nxt], nullptr, d_fa_inva[nxt], d_fa_peel[nxt], m, Ln->k, infer_prep_st,
-                             /*f_other_tiled_t=*/true);
+                             /*f_other_tiled_t=*/true, d_fnq_partials[nxt], d_fnq_cnt[nxt]);
           PEARL_CUDA_CHECK(cudaEventRecord(ev_inf_a_ready[nxt], infer_prep_st));
         }
       }
@@ -2355,19 +2888,21 @@ struct PearlRuntime::Impl {
         InferLayer* L = ls[s];
         const auto& sl = slices[s];
         const uint32_t* const d_bnd = resolve_infer_bound(snap, L->k, st);
+        const uint8_t hid_a = adaptive_leaf ? select_a_hash_id(m, L->k, /*is_decode=*/false) : kHashId1024;
         launch_prequant_row_fp8_merkle(sl.d_x_fp8, sl.d_x_ue8m0,
                                        d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0],
                                        d_ka, d_fscr[0], d_frac[0], d_fras[0], m, L->k, st,
-                                       L->d_seed_b, kHashId1024, 4, d_fak[0]);
+                                       L->d_seed_b, hid_a, 4, d_fak[0], d_fmerkle_cnt[0]);
         launch_noisy_quant(d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0], d_fak[0]->noise_key_a, 0,
                            L->d_f_a, L->d_f_b_t, d_fa_prime[0], nullptr, d_fa_inva[0], d_fa_peel[0], m, L->k, st,
-                           /*f_other_tiled_t=*/true);
+                           /*f_other_tiled_t=*/true, d_fnq_partials[0], d_fnq_cnt[0]);
         launch_infer_gemm_sm121(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel,
                                 d_fa_inva[0], L->d_inv_alpha_b, sl.d_out_bf16, m, L->n, L->k,
                                 d_fak[0], L->d_hb, d_bnd,
-                                uint32_t(infer_nonce++), uint32_t(sl.handle), h_fhit,
+                                uint32_t(infer_nonce++), uint32_t(sl.handle), d_fhit,
                                 d_fa_snap, d_fa_codes[0], d_fa_scales_snap, d_fa_scales[0], st,
-                                sl.d_sum3_part, sl.sum3_slot, nullptr);
+                                sl.d_sum3_part, sl.sum3_slot, nullptr, nullptr, 0,
+                                d_fhit_lock, L->d_seed_b);
         batch_tf += 2.0 * double(m) * double(L->n) * double(L->k) * 1e-12;
       }
     }
@@ -2423,6 +2958,9 @@ struct PearlRuntime::Impl {
                                   int split_stride, int out_ld_per_slice,
                                   int m, cudaStream_t st, bool is_prefill = true) {
     // STRICTLY ZERO-SYNC, ZERO-ALLOC, ZERO-LOCK, ZERO-SYSCALL HOT PATH (1 A-prep + 1 NQ + 1 TMA split4 GEMM)!
+    if (is_prefill && capture_gate_depth.load(std::memory_order_relaxed) == 0) {
+      commit_staged_b(st);
+    }
     if (!cfg.enabled || !cfg.infer_mine || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0]) return false;
     if ((!d_x_bf16 && (!d_x_fp8 || !d_x_ue8m0)) || !d_out_0 || !d_out_1 || !d_out_2 || !d_out_3) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
@@ -2449,6 +2987,9 @@ struct PearlRuntime::Impl {
 
     const uint32_t* const d_ka = snap->d_ka;
     const uint32_t* const d_bnd = resolve_infer_bound(snap, k, st);
+    const uint8_t hid_a = (d_x_bf16 == nullptr && adaptive_leaf)
+                              ? select_a_hash_id(m, k, /*is_decode=*/!is_prefill)
+                              : kHashId1024;
 
     const void* x_key = d_x_bf16 ? static_cast<const void*>(d_x_bf16) : static_cast<const void*>(d_x_fp8);
     const size_t ab = (size_t)m * (size_t)k, asc = (size_t)m * (size_t)(k >> 3);
@@ -2457,10 +2998,12 @@ struct PearlRuntime::Impl {
       launch_merkle_roots_pair_1024(d_fa_codes[0], ab, d_fa_scales[0], asc * 2, d_ka, d_fscr[0],
                                     d_frac[0], d_fras[0], st,
                                     L->d_seed_b, (uint32_t)m, kHashId1024, 4, d_fak[0]);
+      inf_prev_hid_a = kHashId1024;
     } else {
       launch_prequant_row_fp8_merkle(d_x_fp8, d_x_ue8m0, d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0],
                                      d_ka, d_fscr[0], d_frac[0], d_fras[0], m, k, st,
-                                     L->d_seed_b, kHashId1024, 4, d_fak[0]);
+                                     L->d_seed_b, hid_a, 4, d_fak[0], d_fmerkle_cnt[0]);
+      inf_prev_hid_a = hid_a;
     }
     inf_prev_x = x_key;
     inf_prev_m = m;
@@ -2469,14 +3012,15 @@ struct PearlRuntime::Impl {
 
     launch_noisy_quant(d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0], d_fak[0]->noise_key_a, 0,
                        L->d_f_a, L->d_f_b_t, d_fa_prime[0], nullptr, d_fa_inva[0], d_fa_peel[0], m, k, st,
-                       /*f_other_tiled_t=*/true);
+                       /*f_other_tiled_t=*/true, d_fnq_partials[0], d_fnq_cnt[0]);
     launch_infer_gemm_sm121_split4(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel,
                                    d_fa_inva[0], L->d_inv_alpha_b,
                                    d_out_0, d_out_1, d_out_2, d_out_3,
                                    stride, ld, m, n, k,
                                    d_fak[0], L->d_hb, d_bnd,
-                                   uint32_t(infer_nonce++), uint32_t(handle), h_fhit,
-                                   d_fa_snap, d_fa_codes[0], d_fa_scales_snap, d_fa_scales[0], st, nullptr);
+                                   uint32_t(infer_nonce++), uint32_t(handle), d_fhit,
+                                   d_fa_snap, d_fa_codes[0], d_fa_scales_snap, d_fa_scales[0], st, nullptr,
+                                   d_fhit_lock, L->d_seed_b);
 
     infer_calls.fetch_add(1, std::memory_order_relaxed);
     const double inf_tf = 2.0 * double(m) * double(n) * double(k) * 1e-12;
@@ -2489,6 +3033,9 @@ struct PearlRuntime::Impl {
                                  int m, cudaStream_t st) {
     // STRICTLY ZERO-SYNC, ZERO-ALLOC, ZERO-LOCK HOT PATH: runs concatenated [w1; w3] Pearl V4 GEMM + SwiGLU + act_quant!
     // When m > max_chunk (nchunks >= 2), pipelines chunk ci+1 A-prep on infer_prep_st with chunk ci GEMM+SwiGLU on st!
+    if (capture_gate_depth.load(std::memory_order_relaxed) == 0) {
+      commit_staged_b(st);
+    }
     if (!cfg.enabled || !cfg.infer_mine || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0]) return false;
     if (!d_x_fp8 || !d_x_ue8m0 || !d_tmp_bf16 || !d_hq || !d_hs) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
@@ -2539,14 +3086,15 @@ struct PearlRuntime::Impl {
       PEARL_CUDA_CHECK(cudaEventRecord(ev_inf_a_base, st));
       int off0 = 0, cm0 = 0;
       chunk_bounds(0, off0, cm0);
+      const uint8_t hid_a0 = adaptive_leaf ? select_a_hash_id(cm0, k, /*is_decode=*/false) : kHashId1024;
       launch_prequant_row_fp8_merkle(d_x_fp8 + (size_t)off0 * (size_t)k,
                                      d_x_ue8m0 + (size_t)off0 * (size_t)(k >> 5),
                                      d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0],
                                      d_ka, d_fscr[0], d_frac[0], d_fras[0], cm0, k, st,
-                                     L->d_seed_b, kHashId1024, 4, d_fak[0]);
+                                     L->d_seed_b, hid_a0, 4, d_fak[0], d_fmerkle_cnt[0]);
       launch_noisy_quant(d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0], d_fak[0]->noise_key_a, 0,
                          L->d_f_a, L->d_f_b_t, d_fa_prime[0], nullptr, d_fa_inva[0], d_fa_peel[0], cm0, k, st,
-                         /*f_other_tiled_t=*/true);
+                         /*f_other_tiled_t=*/true, d_fnq_partials[0], d_fnq_cnt[0]);
 
       for (int ci = 0; ci < nchunks; ++ci) {
         const int cur = ci & 1;
@@ -2559,9 +3107,9 @@ struct PearlRuntime::Impl {
         launch_infer_gemm_sm121(d_fa_prime[cur], L->d_b_prime, d_fa_peel[cur], L->d_b_peel,
                                 d_fa_inva[cur], L->d_inv_alpha_b, d_tmp_bf16, cm, n, k,
                                 d_fak[cur], L->d_hb, d_bnd,
-                                uint32_t(infer_nonce++), uint32_t(handle), h_fhit,
+                                uint32_t(infer_nonce++), uint32_t(handle), d_fhit,
                                 d_fa_snap, d_fa_codes[cur], d_fa_scales_snap, d_fa_scales[cur], st,
-                                nullptr, 0, nullptr);
+                                nullptr, 0, nullptr, nullptr, 0, d_fhit_lock, L->d_seed_b);
         if (ci + 2 < nchunks) {
           PEARL_CUDA_CHECK(cudaEventRecord(ev_inf_gemm_done[cur], st));
         }
@@ -2572,6 +3120,7 @@ struct PearlRuntime::Impl {
         if (ci + 1 < nchunks) {
           int offn = 0, cmn = 0;
           chunk_bounds(ci + 1, offn, cmn);
+          const uint8_t hid_an = adaptive_leaf ? select_a_hash_id(cmn, k, /*is_decode=*/false) : kHashId1024;
           if (ci == 0) {
             PEARL_CUDA_CHECK(cudaStreamWaitEvent(infer_prep_st, ev_inf_a_base, 0));
           } else {
@@ -2581,11 +3130,11 @@ struct PearlRuntime::Impl {
                                          d_x_ue8m0 + (size_t)offn * (size_t)(k >> 5),
                                          d_fa_codes[nxt], d_fa_scales[nxt], d_fa_ssq[nxt], d_fa_amax[nxt],
                                          d_ka, d_fscr[nxt], d_frac[nxt], d_fras[nxt], cmn, k, infer_prep_st,
-                                         L->d_seed_b, kHashId1024, 4, d_fak[nxt]);
+                                         L->d_seed_b, hid_an, 4, d_fak[nxt], d_fmerkle_cnt[nxt]);
           launch_noisy_quant(d_fa_codes[nxt], d_fa_scales[nxt], d_fa_ssq[nxt], d_fa_amax[nxt],
                              d_fak[nxt]->noise_key_a, 0, L->d_f_a, L->d_f_b_t,
                              d_fa_prime[nxt], nullptr, d_fa_inva[nxt], d_fa_peel[nxt], cmn, k, infer_prep_st,
-                             /*f_other_tiled_t=*/true);
+                             /*f_other_tiled_t=*/true, d_fnq_partials[nxt], d_fnq_cnt[nxt]);
           PEARL_CUDA_CHECK(cudaEventRecord(ev_inf_a_ready[nxt], infer_prep_st));
         }
       }
@@ -2593,20 +3142,21 @@ struct PearlRuntime::Impl {
       for (int ci = 0; ci < nchunks; ++ci) {
         int off = 0, cm = 0;
         chunk_bounds(ci, off, cm);
+        const uint8_t hid_a = adaptive_leaf ? select_a_hash_id(cm, k, /*is_decode=*/false) : kHashId1024;
         launch_prequant_row_fp8_merkle(d_x_fp8 + (size_t)off * (size_t)k,
                                        d_x_ue8m0 + (size_t)off * (size_t)(k >> 5),
                                        d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0],
                                        d_ka, d_fscr[0], d_frac[0], d_fras[0], cm, k, st,
-                                       L->d_seed_b, kHashId1024, 4, d_fak[0]);
+                                       L->d_seed_b, hid_a, 4, d_fak[0], d_fmerkle_cnt[0]);
         launch_noisy_quant(d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0], d_fak[0]->noise_key_a, 0,
                            L->d_f_a, L->d_f_b_t, d_fa_prime[0], nullptr, d_fa_inva[0], d_fa_peel[0], cm, k, st,
-                           /*f_other_tiled_t=*/true);
+                           /*f_other_tiled_t=*/true, d_fnq_partials[0], d_fnq_cnt[0]);
         launch_infer_gemm_sm121(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel,
                                 d_fa_inva[0], L->d_inv_alpha_b, d_tmp_bf16, cm, n, k,
                                 d_fak[0], L->d_hb, d_bnd,
-                                uint32_t(infer_nonce++), uint32_t(handle), h_fhit,
+                                uint32_t(infer_nonce++), uint32_t(handle), d_fhit,
                                 d_fa_snap, d_fa_codes[0], d_fa_scales_snap, d_fa_scales[0], st,
-                                nullptr, 0, nullptr);
+                                nullptr, 0, nullptr, nullptr, 0, d_fhit_lock, L->d_seed_b);
         launch_swiglu_act_quant_bf16_to_fp8(d_tmp_bf16,
                                             d_hq + (size_t)off * (size_t)n_inter,
                                             d_hs + (size_t)off * (size_t)(n_inter >> 5),
@@ -2635,14 +3185,12 @@ struct PearlRuntime::Impl {
 
     const int n = L->n, k = L->k;
     if ((size_t)m > inf_max_m || (size_t)m * (size_t)k > inf_max_mk) return false;
-    const uint32_t* d_bnd = (k == 1280) ? d_dec_bnd_1280
-                          : (k == 2048) ? d_dec_bnd_2048
-                          : (k == 5120) ? d_dec_bnd_5120
-                                        : nullptr;
-    if (!d_bnd) return false;
+    if (!L->d_dec_bnd || (k != 1280 && k != 2048 && k != 5120)) return false;
+    const uint32_t* d_bnd = L->d_dec_bnd;
 
     inf_prev_x = nullptr;
     infer_activity_gen.fetch_add(1, std::memory_order_release);
+    const uint8_t hid_a = adaptive_leaf ? select_a_hash_id(m, k, /*is_decode=*/true) : kHashId1024;
 
     if (m <= 16 && (size_t)m * (size_t)k <= 32768ull) {
       // Track B: fused decode path (slim-L1I 256T / PDL multi-CTA A-prep with d_f_b_t + BM=16 BN=128 BK=64 decode GEMM!)
@@ -2650,25 +3198,25 @@ struct PearlRuntime::Impl {
       launch_decode_prep_a_fp8(d_x_fp8, d_x_ue8m0, d_fa_codes[0], d_fa_scales[0],
                                d_dec_ka, L->d_seed_b, L->d_f_a, use_fb_t ? L->d_f_b_t : L->d_f_b,
                                d_fak[0], d_fa_prime[0], d_fa_inva[0], d_fa_peel[0], m, k, st,
-                               use_fb_t, d_fscr[0], d_dec_stats);
+                               use_fb_t, d_fscr[0], d_dec_stats, hid_a);
       launch_decode_gemm_sm121(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel,
                                d_fa_inva[0], L->d_inv_alpha_b, d_out_bf16, m, n, k,
-                               d_fak[0], L->d_hb, d_bnd, uint32_t(handle), h_fhit,
+                               d_fak[0], L->d_hb, d_bnd, uint32_t(handle), d_fhit,
                                d_fa_snap, d_fa_codes[0], d_fa_scales_snap, d_fa_scales[0],
-                               d_dec_stats, st);
+                               d_dec_stats, st, d_fhit_lock, L->d_seed_b);
     } else {
       // Wide/batch decode (m = 20..64): fused prequant-Merkle-finalize + zero-gather noisy_quant + BM=64 TMA GEMM!
       launch_prequant_row_fp8_merkle(d_x_fp8, d_x_ue8m0, d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0],
                                      d_dec_ka, d_fscr[0], d_frac[0], d_fras[0], m, k, st,
-                                     L->d_seed_b, kHashId1024, 4, d_fak[0]);
+                                     L->d_seed_b, hid_a, 4, d_fak[0], d_fmerkle_cnt[0]);
       launch_noisy_quant(d_fa_codes[0], d_fa_scales[0], d_fa_ssq[0], d_fa_amax[0], d_fak[0]->noise_key_a, 0,
                          L->d_f_a, L->d_f_b_t, d_fa_prime[0], nullptr, d_fa_inva[0], d_fa_peel[0], m, k, st,
-                         /*f_other_tiled_t=*/true);
+                         /*f_other_tiled_t=*/true, d_fnq_partials[0], d_fnq_cnt[0]);
       launch_infer_gemm_sm121(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel,
                               d_fa_inva[0], L->d_inv_alpha_b, d_out_bf16, m, n, k,
-                              d_fak[0], L->d_hb, d_bnd, 0u, uint32_t(handle), h_fhit,
+                              d_fak[0], L->d_hb, d_bnd, 0u, uint32_t(handle), d_fhit,
                               d_fa_snap, d_fa_codes[0], d_fa_scales_snap, d_fa_scales[0], st,
-                              nullptr, 0, d_dec_stats);
+                              nullptr, 0, d_dec_stats, nullptr, 0, d_fhit_lock, L->d_seed_b);
     }
     return true;
   }
@@ -2688,24 +3236,22 @@ struct PearlRuntime::Impl {
 
     const int n = L->n, k = L->k;
     if ((size_t)m > inf_max_m || (size_t)m * (size_t)k > 32768ull || (size_t)m * (size_t)k > inf_max_mk) return false;
-    const uint32_t* d_bnd = (k == 1280) ? d_dec_bnd_1280
-                          : (k == 2048) ? d_dec_bnd_2048
-                          : (k == 5120) ? d_dec_bnd_5120
-                                        : nullptr;
-    if (!d_bnd) return false;
+    if (!L->d_dec_bnd || (k != 1280 && k != 2048 && k != 5120)) return false;
+    const uint32_t* d_bnd = L->d_dec_bnd;
 
     inf_prev_x = nullptr;
     infer_activity_gen.fetch_add(1, std::memory_order_release);
     const bool use_fb_t = (L->d_f_b_t != nullptr);
+    const uint8_t hid_a = adaptive_leaf ? select_a_hash_id(m, k, /*is_decode=*/true) : kHashId1024;
     launch_decode_prep_a_rmsnorm(d_x_bf16, d_norm_w, eps, d_fa_codes[0], d_fa_scales[0],
                                  d_dec_ka, L->d_seed_b, L->d_f_a, use_fb_t ? L->d_f_b_t : L->d_f_b,
                                  d_fak[0], d_fa_prime[0], d_fa_inva[0], d_fa_peel[0], m, k, st,
-                                 use_fb_t, d_fscr[0], d_dec_stats);
+                                 use_fb_t, d_fscr[0], d_dec_stats, hid_a);
     launch_decode_gemm_sm121(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel,
                              d_fa_inva[0], L->d_inv_alpha_b, d_out_bf16, m, n, k,
-                             d_fak[0], L->d_hb, d_bnd, uint32_t(handle), h_fhit,
+                             d_fak[0], L->d_hb, d_bnd, uint32_t(handle), d_fhit,
                              d_fa_snap, d_fa_codes[0], d_fa_scales_snap, d_fa_scales[0],
-                             d_dec_stats, st);
+                             d_dec_stats, st, d_fhit_lock, L->d_seed_b);
     return true;
   }
 
@@ -2884,6 +3430,9 @@ bool PearlRuntime::get_layer_b_ptrs(int handle, const void** b_prime_out, size_t
   return impl_->get_layer_b_ptrs(handle, b_prime_out, b_prime_bytes_out, b_peel_out, b_peel_bytes_out);
 }
 void PearlRuntime::wait_prep_quiesce() const { impl_->wait_prep_quiesce(); }
+void PearlRuntime::begin_capture_quiesce() { impl_->begin_capture_quiesce(); }
+void PearlRuntime::end_capture_quiesce() { impl_->end_capture_quiesce(); }
+void PearlRuntime::commit_staged_b(cudaStream_t st) { impl_->commit_staged_b(st); }
 bool PearlRuntime::decode_enabled() const {
   return impl_->cfg.enabled && impl_->cfg.infer_mine && impl_->cfg.infer_decode &&
          impl_->infer_mine_enabled.load(std::memory_order_relaxed);

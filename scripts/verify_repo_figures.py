@@ -1856,6 +1856,157 @@ def audit_v070_release(doc_text: str, readme_text: str, v070: Dict[str, Any], au
         auditor.check_regex_float(f"README.md:{ln}", "readme.v070.c8_pf_pct", line, r"c8_prefill_64k_1:\s*\+(\d+\.\d+)%", v070["concurrent"]["c8_prefill_64k_1"]["delta_wall_pct"], auditor.pct_tol, ".1f")
 
 
+def compute_v090_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
+    """Compute canonical v0.9.0 figures across Mode B V3 WS idle, Pure-Pearl v0.9.0, and ds41-fast Tier A."""
+    bdir = repo_root / "benchmarks"
+    mb = load_json_strict(bdir / "v090_mode_b_v3_ws_75w.json")
+    sd_base = load_json_strict(bdir / "v090_sparkdash_mia_v17_off.json")
+    sd_p = load_json_strict(bdir / "v090_sparkdash_pearl_on.json")
+    sd_ai_off = load_json_strict(bdir / "v090_ds41fast_sparkdash_ai_off.json")
+    sd_ai_on = load_json_strict(bdir / "v090_ds41fast_sparkdash_pearl_on.json")
+    c_base = load_json_strict(bdir / "v090_c1c8_mia_v17_off.json")
+    c_p = load_json_strict(bdir / "v090_c1c8_pearl_on.json")
+    c_ai_off = load_json_strict(bdir / "v090_ds41fast_c1c8_ai_off.json")
+    c_ai_on = load_json_strict(bdir / "v090_ds41fast_c1c8_pearl_on.json")
+
+    def _c1_92k(d: Dict[str, Any]) -> Dict[str, Any]:
+        g = require_dict(require_dict(d, "c1", "v090"), "64k_code_frozen", "v090.c1")
+        return {
+            "ttft_ms": require_median(g, "ttft_ms", "v090.92k", allow_zero=False),
+            "ttlt_ms": require_median(g, "ttlt_ms", "v090.92k", allow_zero=False),
+            "ms_step": require_median(g, "ms_per_step", "v090.92k", allow_zero=False),
+            "tf_total": require_median(g, "cluster_tf_total", "v090.92k", allow_zero=True),
+            "shas": list(g.get("unique_output_sha256s", [])),
+        }
+
+    base92 = _c1_92k(c_base)
+    p92 = _c1_92k(c_p)
+    aioff92 = _c1_92k(c_ai_off)
+    aion92 = _c1_92k(c_ai_on)
+
+    if base92["shas"] != aioff92["shas"] or len(base92["shas"]) != 1:
+        raise ValueError(f"v0.9.0 greedy SHA parity mismatch: {base92['shas']} vs {aioff92['shas']}")
+
+    prefill: Dict[str, Dict[str, float]] = {}
+    for a, b, c, d in zip(
+        require_list(sd_base, "prefill", "v090.sd_base"),
+        require_list(sd_p, "prefill", "v090.sd_p"),
+        require_list(sd_ai_off, "prefill", "v090.sd_ai_off"),
+        require_list(sd_ai_on, "prefill", "v090.sd_ai_on"),
+    ):
+        ctx = str(a["context_label"]).lower()
+        b_tps = require_pos_float(a, "prefill_tok_s", f"v090.pf.{ctx}.base")
+        p_tps = require_pos_float(b, "prefill_tok_s", f"v090.pf.{ctx}.p")
+        aio_tps = require_pos_float(c, "prefill_tok_s", f"v090.pf.{ctx}.aioff")
+        ain_tps = require_pos_float(d, "prefill_tok_s", f"v090.pf.{ctx}.aion")
+        ain_tf = require_pos_float(d, "cluster_tf_per_req", f"v090.pf.{ctx}.aion_tf")
+        prefill[ctx] = {
+            "base_tps": b_tps,
+            "p_tps": p_tps,
+            "p_delta_pct": (p_tps / b_tps - 1.0) * 100.0,
+            "aioff_tps": aio_tps,
+            "aioff_delta_pct": (aio_tps / b_tps - 1.0) * 100.0,
+            "aion_tps": ain_tps,
+            "aion_delta_pct": (ain_tps / b_tps - 1.0) * 100.0,
+            "aion_tf": ain_tf,
+        }
+
+    conc: Dict[str, Dict[str, float]] = {}
+    for wk in ("c1_mixed_32k_512", "c8_mixed_16k_512", "c8_prefill_64k_1", "c8_distinct_code"):
+        bw = require_median(c_base["concurrent"][wk], "wall_s", f"v090.base.{wk}", allow_zero=False)
+        pw = require_median(c_p["concurrent"][wk], "wall_s", f"v090.p.{wk}", allow_zero=False)
+        aow = require_median(c_ai_off["concurrent"][wk], "wall_s", f"v090.aioff.{wk}", allow_zero=False)
+        anw = require_median(c_ai_on["concurrent"][wk], "wall_s", f"v090.aion.{wk}", allow_zero=False)
+        conc[wk] = {
+            "base_wall": bw,
+            "p_wall": pw,
+            "p_delta_pct": (pw / bw - 1.0) * 100.0,
+            "aioff_wall": aow,
+            "aioff_delta_pct": (aow / bw - 1.0) * 100.0,
+            "aion_wall": anw,
+            "aion_delta_pct": (anw / bw - 1.0) * 100.0,
+            "aion_tfs": require_median(c_ai_on["concurrent"][wk], "useful_fp8_tfs_4x", f"v090.aion.{wk}", allow_zero=True),
+        }
+
+    return {
+        "mode_b": {
+            "tmac_s": require_median(mb, "tmac_s", "v090.mode_b", allow_zero=False),
+            "tops_s": require_median(mb, "tops_s", "v090.mode_b", allow_zero=False),
+            "cluster_w": require_median(mb, "cluster_w", "v090.mode_b", allow_zero=False),
+            "max_temp_c": require_median(mb, "max_temp_c", "v090.mode_b", allow_zero=False),
+            "tops_per_w": require_median(mb, "tops_per_w", "v090.mode_b", allow_zero=False),
+        },
+        "c1_92k": {
+            "base_ttft": base92["ttft_ms"],
+            "p_ttft": p92["ttft_ms"],
+            "p_ttft_pct": (p92["ttft_ms"] / base92["ttft_ms"] - 1.0) * 100.0,
+            "aioff_ttft": aioff92["ttft_ms"],
+            "aioff_ttft_pct": (aioff92["ttft_ms"] / base92["ttft_ms"] - 1.0) * 100.0,
+            "aion_ttft": aion92["ttft_ms"],
+            "aion_ttft_pct": (aion92["ttft_ms"] / base92["ttft_ms"] - 1.0) * 100.0,
+            "aion_ttlt": aion92["ttlt_ms"],
+            "aion_ttlt_pct": (aion92["ttlt_ms"] / base92["ttlt_ms"] - 1.0) * 100.0,
+            "aion_tf": aion92["tf_total"],
+            "greedy_sha": base92["shas"][0][:16],
+        },
+        "prefill": prefill,
+        "concurrent": conc,
+    }
+
+
+def audit_v090_release(doc_text: str, readme_text: str, v090: Dict[str, Any], auditor: _Auditor) -> None:
+    lines = doc_text.splitlines()
+    # Verify Mode B table
+    mb = v090["mode_b"]
+    mb_rows = _parse_table_rows(lines, "Build / Kernel")
+    for ln, cols in mb_rows:
+        if "PEARL_V3_WS=1" in cols[0]:
+            auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", "v090.mode_b.tmac", cols[1], r"(\d+\.\d+)", mb["tmac_s"], 0.1, ".2f")
+            auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", "v090.mode_b.tops", cols[2], r"(\d+\.\d+)", mb["tops_s"], 0.2, ".1f")
+            auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", "v090.mode_b.w", cols[3], r"(\d+\.\d+)\s*W", mb["cluster_w"], 0.2, ".1f")
+            auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", "v090.mode_b.topsw", cols[5], r"(\d+\.\d+)", mb["tops_per_w"], 0.01, ".3f")
+
+    # Verify Table 2A (92K & C=8)
+    g = v090["c1_92k"]
+    c_rows = _parse_table_rows(lines, "Useful FP8 Mined (ON)")
+    for ln, cols in c_rows:
+        lbl = _clean_md(cols[0])
+        if "92K Cold Prefill TTFT" in lbl:
+            auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", "v090.92k.base_ttft", cols[1], r"([\d,]+\.\d+)\s*ms", g["base_ttft"], 0.5, ".1f")
+            auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", "v090.92k.p_ttft", cols[2], r"([\d,]+\.\d+)\s*ms", g["p_ttft"], 0.5, ".1f")
+            auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", "v090.92k.aioff_ttft", cols[3], r"([\d,]+\.\d+)\s*ms", g["aioff_ttft"], 0.5, ".1f")
+            auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", "v090.92k.aion_ttft", cols[4], r"([\d,]+\.\d+)\s*ms", g["aion_ttft"], 0.5, ".1f")
+            auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", "v090.92k.aion_pct", cols[4], r"\+(\d+\.\d+)%", g["aion_ttft_pct"], 0.05, ".2f")
+        elif "92K C=1 TTLT" in lbl:
+            auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", "v090.92k.aion_ttlt_pct", cols[4], r"\+(\d+\.\d+)%", g["aion_ttlt_pct"], 0.05, ".2f")
+        else:
+            for wk in ("c1_mixed_32k_512", "c8_mixed_16k_512", "c8_prefill_64k_1", "c8_distinct_code"):
+                if wk in lbl:
+                    w = v090["concurrent"][wk]
+                    auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", f"v090.{wk}.aion_wall", cols[4], r"(\d+\.\d+)\s*s", w["aion_wall"], 0.05, ".2f")
+                    auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", f"v090.{wk}.aion_pct", cols[4], r"([+-]\d+\.\d+)%", w["aion_delta_pct"], 0.1, ".2f")
+
+    # Verify Table 2B (sparkDash prefill 4K..256K)
+    pf_rows = _parse_table_rows(lines, "Stock Mia `v1.7` OFF (`ptok/s` / `TTFT`)")
+    for ln, cols in pf_rows:
+        ctx = _clean_md(cols[0]).lower()
+        if ctx not in v090["prefill"]:
+            continue
+        exp = v090["prefill"][ctx]
+        auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", f"v090.pf.{ctx}.base_tps", cols[1], r"([\d,]+\.\d+)", exp["base_tps"], 0.2, ".1f")
+        auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", f"v090.pf.{ctx}.aion_tps", cols[4], r"([\d,]+\.\d+)", exp["aion_tps"], 0.2, ".1f")
+        auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", f"v090.pf.{ctx}.aion_pct", cols[4], r"([+-]\d+\.\d+)%", exp["aion_delta_pct"], 0.1, ".2f")
+        auditor.check_regex_float(f"docs/releases/v0.9.0.md:{ln}", f"v090.pf.{ctx}.aion_tf", cols[4], r"([\d,]+\.\d+)\s*TF", exp["aion_tf"], 0.2, ".1f")
+
+    # Verify README.md Latest Release — v0.9.0 callout
+    rlines = readme_text.splitlines()
+    ln, line = _find_line(rlines, "Latest Release — [`v0.9.0`]")
+    if line:
+        auditor.check_regex_float(f"README.md:{ln}", "readme.v090.mode_b_tmac", line, r"(\d+\.\d+)\s*T-MAC/s", mb["tmac_s"], 0.1, ".2f")
+        auditor.check_regex_float(f"README.md:{ln}", "readme.v090.92k_ttft_pct", line, r"92K TTFT \+(\d+\.\d+)%", g["aion_ttft_pct"], 0.05, ".2f")
+        auditor.check_regex_float(f"README.md:{ln}", "readme.v090.256k_pct", line, r"256K ([+-]\d+\.\d+)%", v090["prefill"]["256k"]["aion_delta_pct"], 0.1, ".2f")
+
+
 def audit_changelog_and_v060(repo_root: Path, auditor: _Auditor) -> None:
     cl_path = repo_root / "CHANGELOG.md"
     if cl_path.exists():
@@ -1884,6 +2035,7 @@ def audit_repo(
     v051_path = repo_root / "docs" / "releases" / "v0.5.1.md"
     v070_path = repo_root / "docs" / "releases" / "v0.7.0.md"
     v080_path = repo_root / "docs" / "releases" / "v0.8.0.md"
+    v090_path = repo_root / "docs" / "releases" / "v0.9.0.md"
     if not readme_path.exists():
         raise FileNotFoundError(f"Missing {readme_path}")
     if not v051_path.exists():
@@ -1900,6 +2052,10 @@ def audit_repo(
         v080 = compute_v080_figures(repo_root=repo_root)
         figs["v080"] = v080
         audit_v080_release(v080_path.read_text(encoding="utf-8"), readme_text, v080, auditor)
+    if v090_path.exists():
+        v090 = compute_v090_figures(repo_root=repo_root)
+        figs["v090"] = v090
+        audit_v090_release(v090_path.read_text(encoding="utf-8"), readme_text, v090, auditor)
     audit_changelog_and_v060(repo_root, auditor)
 
     return AuditReport(checked=auditor.checked, discrepancies=auditor.discrepancies), figs

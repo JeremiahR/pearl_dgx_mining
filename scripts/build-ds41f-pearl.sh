@@ -39,6 +39,10 @@ rsync -a --delete --exclude='engine/build' --exclude='frontend/target' --exclude
   "${MIA_SRC}/" "${DERIVED}/"
 python3 "${ROOT}/scripts/patch_ds41f.py" "${DERIVED}" "${ROOT}/pearl"
 python3 "${ROOT}/scripts/patch_ds41f_e8_spill.py" "${DERIVED}"
+if [[ "${APPLY_DS41_FAST_TIER_A:-1}" == "1" && -f "${ROOT}/patches/ds41-fast-tier-a.patch" ]]; then
+  echo "  Applying [AI] ds41-fast Tier A zero-repack patch (set APPLY_DS41_FAST_TIER_A=0 for Pure-Pearl on Stock Mia)"
+  patch -p1 --forward -d "${DERIVED}" < "${ROOT}/patches/ds41-fast-tier-a.patch"
+fi
 
 # Pip nvidia-cu13 wheels omit cuda_profiler_api.h; install a minimal stub if missing
 if [[ ! -f "${CUDA_HOME}/include/cuda_profiler_api.h" && ! -f "${DERIVED}/engine/cuda_profiler_api.h" ]]; then

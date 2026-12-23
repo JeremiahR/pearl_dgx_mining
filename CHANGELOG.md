@@ -7,6 +7,22 @@ For standalone shareable release pages with embedded charts and interpretation g
 
 ---
 
+## [0.9.0] — 2026-12-24
+
+### Added & Improved — Upstream Pearl `miner-optimizations` SM121 Port (`289.6 T-MAC/s` 75 W Idle) + `ds41-fast` Tier A Synergy & `sparkDash` Cost Compare TEE + Mining Revenue ([`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md))
+- **`[PEARL]` Upstream `pearl-research-labs/pearl` (`origin/miner-optimizations@14db064a`, PR `#597`/`#598`) SM121 Port (`pearl/`):**
+  - **Mode B 4-Spark `75 W` `mainnet` V3 Idle (`PEARL_V3_WS=1`, 5 repeats):** **`289.59 T-MAC/s [289.07..290.26, sd=0.46]` (`579.2 TOP/s`, `290.6 W`, `77.2°C`, `2.00 TOP/s/W`)** — **`+11.6%`** over `v0.5.0`'s `259.6 T-MAC/s`, with **10/10 + Plonky2 ZK-STARK PASS**. V4 idle `k_pearl_mine_ws_tma_128x256` reached **`203.7 TFLOP/s` GEMM+Lot / `663.0 TFLOP/s` 4× E2E**.
+  - Added [`pearl/include/pearl_nq_ptx.cuh`](pearl/include/pearl_nq_ptx.cuh) and ported `fence.proxy.async.shared::cta` WAR barrier, `prefetch.tensormap`, stride-17 `sExt`, pair-interleaved `F_self` + branchless 4-way SWAR strip, Split-K `BK=128` NoisyQuant, algebraic `32×32` Gram-factor B-side peel, 1-step Newton `rcp` + magic-bias `f32x2` PreQuant, adaptive `128/256/512/1024 B` A-tree leaves (`PEARL_ADAPTIVE_LEAF=1`), Duo & rolled BLAKE3 (`PEARL_DUO_B3=1`), single-pass aligned-subtree Merkle + self-resetting last-CTA closer, decoupled GPU B-prep staging (`commit_staged_b(st)` — eliminated `v0.8.0`'s `4K–32K` rotation stall), Dekker `seq_cst` capture quiesce gate, and hardened `HitSignal` + GPU atomic reset.
+  - Cut quiet-GPU `decode_prep` another **`-12% to -16%`** (`18.1/19.0/22.0 µs` `wq_b`, `18.3/19.5/23.3 µs` `wo_b`) and `fused [wq_a; wkv] (3072)` to **`700.0 µs`** (`-7.6%` vs `v0.8.0`); Pure-`[PEARL]` `92K` TTLT improved to **`+4.88%`**, `c8_prefill_64k_1` to **`+5.93%`**, and `c8_distinct_code` to **`-0.05%`**.
+- **`[AI]+[PEARL]` `knapcio/ds41-fast` (`v0.17.0`) Tier A Zero-Repack Patch ([`patches/ds41-fast-tier-a.patch`](patches/ds41-fast-tier-a.patch), `scripts/build-ds41f-pearl.sh`):**
+  - Cleanly isolated 15-file patch (`APPLY_DS41_FAST_TIER_A=1` default, `0` for Pure-Pearl on unmodified Stock Mia `v1.7`): Pearl CPU affinity isolation off RDMA core 5 (`DSGB10_PEARL_CPU_ISOLATE=1`), dual-rail split `ring4` relay (`kNumWait=8`, `kSendLag=3`, `__nanosleep` backoff, `skip_self` AG/RS, 8-wide `__stcg`, per-peer unpack, 8 MiB `AG_PIECE`), contiguous `attn_p64_kernel` + L2 prefetch, `GROUP_M=8` prefill GEMM swizzle, `discard.global.L2` dead mHC scratch, coalesced `k_moe_up_96x192`, `DSGB10_BURST_CAP_US=12000`, `cert_head` PDL, `K7_PROTECT_MASK`, and decode-boundary `commit_staged_b(st)` + `PearlCaptureQuiesceGuard`.
+  - **3/3 greedy `temp=0` SHA-256 bit-exact parity (`5f56f195a896b7e8`)** with Stock Mia `v1.7` OFF; Pure `[AI]` OFF beats Stock Mia on `92K` TTFT (`-1.13%`), TTLT (`-0.89%`), `ms/step` (`-0.47%`), `c8_prefill` (`-0.51%`, medTTFT `-13.8%`), and `c8_distinct_code` (`-0.23%`).
+  - **Cuts Pearl-ON prefill overhead in half (full TF mined on every row):** `sparkDash` cold prefill `4K -2.87%` (`16.1 TF`), `8K -3.46%` (`20.4 TF`), `16K -3.92%` (`50.9 TF`), `32K -3.64%` (`117.0 TF`), `64K -3.77%` (`274.6 TF`), `128K -3.99%` (`480.4 TF`), **`256K +0.03%` (`977.7 TF`)**; frozen `92K` TTFT **`+4.48%`** (`-491 ms` / `-59%` wait vs Pure-Pearl's `+10.84%`, `345.8 TF`), TTLT **`+3.64%`**, `c8_prefill_64k_1` **`+5.65%`** (`45.35 TF/s`, medTTFT **`-8.5%`** faster than unmined Stock Mia!), and `c8_distinct_code` **`-0.14%`** (`240.25 tok/s`).
+- **`[OPS]` `sparkDash` Cost Compare TEE + Live Pearl Mining Revenue (`patches/sparkdash-pearl/files/`):**
+  - Added 13 live TEE/ZDR pricing models in `server/prices/ModelPrices.js` (including Phala RedPill GPU TEE `DeepSeek-V4.1-Flash-1214` `$0.30/$1.20/$0.006`), defaulted `CostPage` to **Auto — Best TEE** per-local-model attribution with a Per-Model TEE Attribution table, and wired live **Pearl Mining Revenue So Far** (`paid + unpaid @ 30d avg USD`) + Combined Fleet Value (`20/20` Vitest, `11/11` Node tests, `i18n:check`, `tsc` PASS).
+
+---
+
 ## [0.8.0] — 2026-12-23
 
 ### Added & Improved — Upstream Pearl `simplify-miner` SM121 Silicon Port ([`docs/releases/v0.8.0.md`](docs/releases/v0.8.0.md))

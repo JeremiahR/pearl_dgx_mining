@@ -1,0 +1,186 @@
+{
+  "mode": "B_standalone_idle_v3",
+  "label": "v090_mode_b_v3_ws_75w",
+  "timestamp": "2026-12-24T04:15:20+0700",
+  "git_commit": "unknown",
+  "binary_path": "/tmp/v090_build_check/build/server/dsgb10_rank",
+  "binary_sha256": "d8f5de0da461f7f8",
+  "power_cap_w": 75,
+  "idle_pct": 75,
+  "quiet_base_w": 39.5,
+  "reps": 5,
+  "window_s": 15,
+  "hw_start": {
+    "enabled": true,
+    "timestamp": "2026-12-24T04:13:36+0700",
+    "cluster_power_w": 274.78,
+    "max_temp_c": 64.2,
+    "clocks_max_mhz": {
+      "spark-1": 3003.0,
+      "spark-2": 3003.0,
+      "spark-3": 3003.0,
+      "spark-4": 3003.0
+    },
+    "clocks_cur_mhz": {
+      "spark-1": 2184.0,
+      "spark-2": 2177.0,
+      "spark-3": 2184.0,
+      "spark-4": 2177.0
+    },
+    "temps_c": {
+      "spark-1": 58.51,
+      "spark-2": 64.16,
+      "spark-3": 62.51,
+      "spark-4": 62.48
+    },
+    "powers_w": {
+      "spark-1": 67.18,
+      "spark-2": 68.03,
+      "spark-3": 70.42,
+      "spark-4": 69.15
+    }
+  },
+  "tmac_s": {
+    "n": 5,
+    "median": 289.59,
+    "mean": 289.656,
+    "min": 289.07,
+    "max": 290.26,
+    "stddev": 0.4636,
+    "values": [
+      289.95,
+      289.59,
+      290.26,
+      289.41,
+      289.07
+    ]
+  },
+  "tops_s": {
+    "n": 5,
+    "median": 579.18,
+    "mean": 579.318,
+    "min": 578.15,
+    "max": 580.53,
+    "stddev": 0.9259,
+    "values": [
+      579.9,
+      579.18,
+      580.53,
+      578.83,
+      578.15
+    ]
+  },
+  "cluster_w": {
+    "n": 5,
+    "median": 290.6,
+    "mean": 289.36,
+    "min": 282.42,
+    "max": 293.49,
+    "stddev": 4.3351,
+    "values": [
+      282.42,
+      288.25,
+      290.6,
+      292.04,
+      293.49
+    ]
+  },
+  "max_temp_c": {
+    "n": 5,
+    "median": 77.2,
+    "mean": 76.78,
+    "min": 73.1,
+    "max": 79.5,
+    "stddev": 2.5528,
+    "values": [
+      73.1,
+      75.5,
+      77.2,
+      78.6,
+      79.5
+    ]
+  },
+  "tops_per_w": {
+    "n": 5,
+    "median": 1.9977,
+    "mean": 2.0024,
+    "min": 1.9699,
+    "max": 2.0533,
+    "stddev": 0.0321,
+    "values": [
+      2.0533,
+      2.0093,
+      1.9977,
+      1.982,
+      1.9699
+    ]
+  },
+  "tops_per_dw": {
+    "n": 5,
+    "median": 2.3119,
+    "mean": 2.3191,
+    "min": 2.2762,
+    "max": 2.3872,
+    "stddev": 0.0429,
+    "values": [
+      2.3872,
+      2.3284,
+      2.3119,
+      2.292,
+      2.2762
+    ]
+  },
+  "trials": [
+    {
+      "rep": 1,
+      "samples": 15,
+      "tmac_s": 289.95,
+      "tops_s": 579.9,
+      "cluster_w": 282.42,
+      "max_temp_c": 73.1,
+      "tops_per_w": 2.0533,
+      "tops_per_dw": 2.3872
+    },
+    {
+      "rep": 2,
+      "samples": 15,
+      "tmac_s": 289.59,
+      "tops_s": 579.18,
+      "cluster_w": 288.25,
+      "max_temp_c": 75.5,
+      "tops_per_w": 2.0093,
+      "tops_per_dw": 2.3284
+    },
+    {
+      "rep": 3,
+      "samples": 15,
+      "tmac_s": 290.26,
+      "tops_s": 580.53,
+      "cluster_w": 290.6,
+      "max_temp_c": 77.2,
+      "tops_per_w": 1.9977,
+      "tops_per_dw": 2.3119
+    },
+    {
+      "rep": 4,
+      "samples": 15,
+      "tmac_s": 289.41,
+      "tops_s": 578.83,
+      "cluster_w": 292.04,
+      "max_temp_c": 78.6,
+      "tops_per_w": 1.982,
+      "tops_per_dw": 2.292
+    },
+    {
+      "rep": 5,
+      "samples": 15,
+      "tmac_s": 289.07,
+      "tops_s": 578.15,
+      "cluster_w": 293.49,
+      "max_temp_c": 79.5,
+      "tops_per_w": 1.9699,
+      "tops_per_dw": 2.2762
+    }
+  ],
+  "category": "[PEARL] v0.9.0 V3 WS Idle"
+}

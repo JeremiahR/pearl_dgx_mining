@@ -8,10 +8,43 @@ namespace pearl {
 constexpr int kRank = 32;
 constexpr int kPeelCols = 2 * kRank;  // 64
 constexpr int kBlockScaleGroup = 8;
+constexpr int kChunkLen128 = 128;
+constexpr int kChunkLen256 = 256;
+constexpr int kChunkLen512 = 512;
 constexpr int kChunkLen1024 = 1024;
+constexpr uint8_t kHashId128 = 0;
+constexpr uint8_t kHashId256 = 1;
+constexpr uint8_t kHashId512 = 2;
 constexpr uint8_t kHashId1024 = 3;
 constexpr int kLTileRows = 4;
 constexpr int kLTileCols = 128;
+constexpr uint32_t kHitMagic0 = 0x49473031u;  // "IG01"
+constexpr uint32_t kHitMagic1 = 0x48495453u;  // "HITS"
+
+__host__ __device__ inline int leaf_bytes_from_hash_id(uint8_t hash_id) {
+  switch (hash_id) {
+    case kHashId128: return kChunkLen128;
+    case kHashId256: return kChunkLen256;
+    case kHashId512: return kChunkLen512;
+    default:         return kChunkLen1024;
+  }
+}
+
+// Adaptive Cert-V4 A-tree leaf size selection (matches upstream vllm-miner _LEAF_PLANS):
+// smaller leaves unlock full warp/CTA occupancy and cut serial BLAKE3 chain depth by 2-4x on decode & small prefill.
+inline uint8_t select_a_hash_id(int m, int k, bool is_decode = false) {
+  const size_t bytes = size_t(m) * size_t(k);
+  if (is_decode) {
+    if (bytes <= 8192)  return kHashId128;   // e.g. wq_b M=4 (5 KB), wo_b M=4 (8 KB)
+    if (bytes <= 16384) return kHashId256;   // e.g. wq_b M=8 (10 KB), wo_b M=8 (16 KB)
+    if (bytes <= 32768) return kHashId512;   // e.g. wq_b M=12/16, wo_b M=12/16
+    return kHashId1024;
+  }
+  if (bytes <= 65536)  return kHashId128;
+  if (bytes <= 131072) return kHashId256;
+  if (bytes <= 524288) return kHashId512;
+  return kHashId1024;
+}
 
 // Device-resident A-side keys computed on GPU without host round-trip.
 struct DeviceAKeys {
@@ -19,25 +52,32 @@ struct DeviceAKeys {
   uint32_t seed_a[8];       // H_"seed-A"(HA || seed_B || key_A || pA)
   uint32_t noise_key_a[8];  // Subkey("noise-line", seed_A)
   uint32_t jackpot_key[8];  // Subkey("jackpot", seed_A)
+  uint32_t hash_id_a;       // Cert-V4 HashId used for A-tree Merkle (0=128B, 1=256B, 2=512B, 3=1024B)
+  uint32_t pad_meta[3];
 };
 
 // First-winner hit record written by the GEMM kernel into pinned/device memory.
 struct alignas(64) HitRecord {
-  uint32_t found;       // 0 = none, 1 = winning tile recorded
-  uint32_t lock;        // atomicCAS claim lock
+  uint32_t found;          // 0 = none, 1 = winning tile recorded (written with st.release.sys.global.u32)
+  uint32_t lock;           // legacy fallback claim lock (prefer dedicated device d_hit_lock)
   uint32_t m;
   uint32_t n;
   uint32_t k;
-  uint32_t tile_row;    // lottery tile row index (row_start = tile_row * 4)
-  uint32_t tile_col;    // lottery tile col index (col_start = tile_col * 128)
-  uint32_t ltile_rows;  // 4
-  uint32_t ltile_cols;  // 128
-  uint32_t nonce_id;    // caller's iteration/nonce counter
-  uint32_t layer_id;    // layer tag (0xFFFFFFFF for idle)
-  uint32_t pad0;
-  uint32_t jackpot[8];  // 256-bit winning jackpot digest (LE words)
-  uint32_t hash_a[8];   // HA at time of hit
-  uint32_t hash_b[8];   // HB at time of hit
+  uint32_t tile_row;       // lottery tile row index (row_start = tile_row * 4)
+  uint32_t tile_col;       // lottery tile col index (col_start = tile_col * 128)
+  uint32_t ltile_rows;     // 4
+  uint32_t ltile_cols;     // 128
+  uint32_t nonce_id;       // caller's iteration/nonce counter
+  uint32_t layer_id;       // layer tag (0xFFFFFFFF for idle)
+  uint32_t hash_id_a;      // A-tree HashId (0..3) stamped by GEMM from d_a_keys->hash_id_a
+  uint32_t magic[2];       // kHitMagic0, kHitMagic1 integrity sentinel
+  uint32_t pad1[2];
+  uint32_t jackpot[8];     // 256-bit winning jackpot digest (LE words)
+  uint32_t hash_a[8];      // HA at time of hit
+  uint32_t hash_b[8];      // HB at time of hit
+  uint32_t bound[8];       // active share bound at time of hit (job-rotation stamp)
+  uint32_t jackpot_key[8]; // active jackpot_key at time of hit (job-rotation stamp)
+  uint32_t seed_b[8];      // active layer seed_b at time of hit (ancestor-rotation stamp)
 };
 
 // GPU-updated decode mining counters (pinned mapped memory, safe inside captured CUDA graphs).
@@ -89,7 +129,8 @@ void launch_fill_idle_a(int8_t* d_a_codes, float* d_sumsq, float* d_amax,
 void launch_fill_idle_a_merkle(int8_t* d_a_codes, float* d_sumsq, float* d_amax,
                                int m, int k, uint64_t seed,
                                const uint32_t* d_key8, uint32_t* d_scratch_u32,
-                               uint32_t* d_root8, cudaStream_t st);
+                               uint32_t* d_root8, cudaStream_t st,
+                               int32_t* d_merkle_cnt = nullptr);
 
 // 2. Fill constant BF16 unit scales (0x3f80) of length count.
 void launch_fill_unit_scales(uint16_t* d_scales, size_t count, cudaStream_t st);
@@ -159,7 +200,8 @@ void launch_prequant_row_fp8_merkle(const uint8_t* d_row_fp8, const uint8_t* d_u
                                     int rows, int k, cudaStream_t st,
                                     const uint32_t* d_seed_b8 = nullptr,
                                     uint8_t hash_id_a = kHashId1024, uint32_t h = 4,
-                                    DeviceAKeys* d_a_keys_out = nullptr);
+                                    DeviceAKeys* d_a_keys_out = nullptr,
+                                    int32_t* d_merkle_cnt = nullptr);
 
 // 6d. Fused decode A-prep: prequant_row_fp8 + dual Merkle + finalize_a_keys + noisy_quant_a.
 //     Supports m <= 16 (m % 4 == 0) and (m * k) <= 32768 (covers all decode wq_b/wo_b M=4..16 and wq_a M=4).
@@ -176,7 +218,8 @@ void launch_decode_prep_a_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_r
                               int m, int k, cudaStream_t st,
                               bool f_b_tiled_t = false,
                               uint32_t* d_scratch_u32 = nullptr,
-                              const DecodeStats* d_dec_stats = nullptr);
+                              const DecodeStats* d_dec_stats = nullptr,
+                              uint8_t hash_id_a = kHashId1024);
 
 // 6e. Fused RMSNorm + decode A-prep directly from BF16 input & norm weight (eliminates
 //     separate dsk::rmsnorm launch and o/oq/os DRAM round-trip on wq_b decode projections).
@@ -189,13 +232,28 @@ void launch_decode_prep_a_rmsnorm(const __nv_bfloat16* d_x_bf16, const __nv_bflo
                                   int m, int k, cudaStream_t st,
                                   bool f_b_tiled_t = false,
                                   uint32_t* d_scratch_u32 = nullptr,
-                                  const DecodeStats* d_dec_stats = nullptr);
+                                  const DecodeStats* d_dec_stats = nullptr,
+                                  uint8_t hash_id_a = kHashId1024);
 
 // 7. Derive HA, seed_A, noise_key_A, jackpot_key on GPU (1-thread kernel, zero host sync).
 void launch_finalize_a_keys(const uint32_t* d_root_codes8, const uint32_t* d_root_scales8,
                             const uint32_t* d_key_a8, const uint32_t* d_seed_b8,
                             uint32_t m, uint8_t hash_id_a, uint32_t h,
                             DeviceAKeys* d_out, cudaStream_t st);
+
+// 7b. Derive HB, seed_B, noise_key_B on GPU (1-thread kernel, eliminates mid-B-prep host sync).
+void launch_finalize_b_keys(const uint32_t* d_root_codes8, const uint32_t* d_root_scales8,
+                            const uint32_t* d_key_b8, uint32_t k, uint32_t r, uint32_t n,
+                            uint8_t hash_id_b, uint32_t w,
+                            uint32_t* d_hb8, uint32_t* d_seed_b8, uint32_t* d_noise_key_b8,
+                            cudaStream_t st);
+
+// 7c. GPU-side atomic HitSignal reset (replaces host lock clear; eliminates Grace ARM64 memory-order race).
+void launch_reset_hit_signal(HitRecord* d_hit, uint32_t* d_hit_lock, cudaStream_t st);
+
+// 7d. Algebraic 32x32 Gram factor G = F_B @ F_A^T (FP32) for fast Tensor-Core B-side noisy_quant peel.
+void launch_gram_factor_32x32(const uint8_t* d_f_b, const uint8_t* d_f_a,
+                              float* d_gram_out, int k, cudaStream_t st);
 
 // 8. Generate noise lines (num_lines x 32 FP8 E4M3, row-major) on GPU.
 //    If d_out_tiled_t != nullptr (and num_lines % 64 == 0), also writes [num_lines/64][32][64] tiled-transposed layout.
@@ -220,7 +278,10 @@ void launch_noisy_quant(const int8_t* d_codes, const uint16_t* d_scales,
                         float* d_inv_alpha_out,    // rows (nullable)
                         __nv_bfloat16* d_peel_out, // rows x 64 bf16 (nullable)
                         int rows, int k, cudaStream_t st,
-                        bool f_other_tiled_t = false);
+                        bool f_other_tiled_t = false,
+                        float* d_splitk_partials = nullptr,
+                        uint32_t* d_splitk_cnt = nullptr,
+                        const float* d_gram_g32 = nullptr);
 
 // 10. High-throughput SM121 FP8 Mining GEMM (idle mode — NO peel, NO output store!).
 //     Computes A' @ B'^T with Blackwell unit-scale kind::mxf8f6f4 (2x FP8 Tensor Core rate),
@@ -234,7 +295,8 @@ void launch_mine_gemm_sm121_variant(int variant, const uint8_t* d_a_prime, const
                                     uint32_t nonce_id, uint32_t layer_id,
                                     HitRecord* d_hit,
                                     int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
-                                    cudaStream_t st);
+                                    cudaStream_t st,
+                                    uint32_t* d_hit_lock = nullptr);
 
 void launch_mine_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                             int m, int n, int k,
@@ -243,7 +305,8 @@ void launch_mine_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                             uint32_t nonce_id, uint32_t layer_id,
                             HitRecord* d_hit,
                             int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
-                            cudaStream_t st);
+                            cudaStream_t st,
+                            uint32_t* d_hit_lock = nullptr);
 
 // 11. Inference-fused SM121 FP8 NoisyGEMM (computes lottery + BF16 peel + unscale -> BF16 D!).
 //     D[m, n] = bf16((A' @ B'^T + A_peel @ B_peel^T) * inv_alpha_a[m] * inv_alpha_b[n])
@@ -266,7 +329,9 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                              size_t sum3_slot = 0,
                              DecodeStats* d_dec_stats = nullptr,
                              __nv_bfloat16* d_out_1 = nullptr,
-                             int split_n = 0);
+                             int split_n = 0,
+                             uint32_t* d_hit_lock = nullptr,
+                             const uint32_t* d_seed_b8 = nullptr);
 
 // 11b. Fused 4-output Inference SM121 FP8 NoisyGEMM (e.g. cat4 TOA wq_b 32768x1280 with split_stride=8192).
 //      Routes cols [s * split_stride, (s + 1) * split_stride) -> d_out_s [m, out_ld_per_slice] CTA-uniformly
@@ -285,7 +350,9 @@ void launch_infer_gemm_sm121_split4(const uint8_t* d_a_prime, const uint8_t* d_b
                                     int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
                                     uint16_t* d_snapshot_a_scales, const uint16_t* d_a_scales_src,
                                     cudaStream_t st,
-                                    DecodeStats* d_dec_stats = nullptr);
+                                    DecodeStats* d_dec_stats = nullptr,
+                                    uint32_t* d_hit_lock = nullptr,
+                                    const uint32_t* d_seed_b8 = nullptr);
 
 // 12. Dedicated small-M (m = 4, 8, 12, 16) SM121 Decode Mining GEMM (BM=16, BN=128, BK=64, 1x4 warps).
 //     Saturates GB10 SMs & DRAM bandwidth with zero wasted M-tiles, exact 4x128 lottery, BF16 peel, CUDA-graph-safe!
@@ -301,7 +368,9 @@ void launch_decode_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime
                               int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
                               uint16_t* d_snapshot_a_scales, const uint16_t* d_a_scales_src,
                               DecodeStats* d_dec_stats,
-                              cudaStream_t st);
+                              cudaStream_t st,
+                              uint32_t* d_hit_lock = nullptr,
+                              const uint32_t* d_seed_b8 = nullptr);
 
 // Warm one-time cudaFuncSetAttribute calls at startup so CUDA graph capture never touches them.
 void warm_ops_smem_attributes();

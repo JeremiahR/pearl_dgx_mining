@@ -321,6 +321,246 @@ __device__ __forceinline__ void blake3_hash_1024_leaf_quad(
   out_hi = cv_hi;
 }
 
+// ============================================================================
+// v0.9.0 Compact & Cooperative BLAKE3 Primitives (Blackwell sm_121a)
+//   - blake3_compress_rolled: 7-round rolled loop (~1.5 KB SASS vs ~11 KB unrolled)
+//   - blake3_compress_quad_rolled: 4-lane cooperative rolled 7-round compression
+//   - blake3_compress_quad_zero15: 4-lane cooperative specialized for m[1..15] == 0
+//   - blake3_compress_duo_r12: 2-lane cooperative Duo BLAKE3 (4 words/lane)
+// ============================================================================
+
+// Rolled 7-round single-thread BLAKE3 compression (alias-safe for cv == out and m == out).
+__device__ __forceinline__ void blake3_compress_rolled(
+    const uint32_t cv[8], const uint32_t m[16],
+    uint32_t counter_lo, uint32_t counter_hi,
+    uint32_t block_len, uint32_t flags, uint32_t out[8]) {
+  uint32_t v[16] = {
+      cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+      kBlake3IV[0], kBlake3IV[1], kBlake3IV[2], kBlake3IV[3],
+      counter_lo, counter_hi, block_len, flags};
+  uint32_t pm[16] = {
+      m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+      m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]};
+  const uint32_t rot12 = b3_opaque_rot12();
+
+#pragma unroll 1
+  for (int r = 0; r < 7; ++r) {
+    v[12] = b3_prmt_rotr8(b3_g_core_dev(v[0], v[4], v[8],  v[12], pm[0],  pm[1],  rot12));
+    v[13] = b3_prmt_rotr8(b3_g_core_dev(v[1], v[5], v[9],  v[13], pm[2],  pm[3],  rot12));
+    v[14] = b3_prmt_rotr8(b3_g_core_dev(v[2], v[6], v[10], v[14], pm[4],  pm[5],  rot12));
+    v[15] = b3_prmt_rotr8(b3_g_core_dev(v[3], v[7], v[11], v[15], pm[6],  pm[7],  rot12));
+    v[15] = b3_prmt_rotr8(b3_g_core_dev(v[0], v[5], v[10], v[15], pm[8],  pm[9],  rot12));
+    v[12] = b3_prmt_rotr8(b3_g_core_dev(v[1], v[6], v[11], v[12], pm[10], pm[11], rot12));
+    v[13] = b3_prmt_rotr8(b3_g_core_dev(v[2], v[7], v[8],  v[13], pm[12], pm[13], rot12));
+    v[14] = b3_prmt_rotr8(b3_g_core_dev(v[3], v[4], v[9],  v[14], pm[14], pm[15], rot12));
+    if (r == 6) break;
+    uint32_t n0  = pm[2],  n1  = pm[6],  n2  = pm[3],  n3  = pm[10];
+    uint32_t n4  = pm[7],  n5  = pm[0],  n6  = pm[4],  n7  = pm[13];
+    uint32_t n8  = pm[1],  n9  = pm[11], n10 = pm[12], n11 = pm[5];
+    uint32_t n12 = pm[9],  n13 = pm[14], n14 = pm[15], n15 = pm[8];
+    pm[0]  = n0;  pm[1]  = n1;  pm[2]  = n2;  pm[3]  = n3;
+    pm[4]  = n4;  pm[5]  = n5;  pm[6]  = n6;  pm[7]  = n7;
+    pm[8]  = n8;  pm[9]  = n9;  pm[10] = n10; pm[11] = n11;
+    pm[12] = n12; pm[13] = n13; pm[14] = n14; pm[15] = n15;
+  }
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) out[i] = v[i] ^ v[i + 8];
+}
+
+// Rolled 4-lane cooperative 7-round BLAKE3 compression.
+// Caller MUST ensure all 32 lanes of the warp enter converged (0xFFFFFFFFu mask).
+// Inputs:  cv0 = cv[lane4], cv1 = cv[lane4 + 4]; m[0..15] identical across the 4 lanes.
+// Outputs: out0 = out[lane4], out1 = out[lane4 + 4] (alias-safe with cv0/cv1).
+__device__ __forceinline__ void blake3_compress_quad_rolled(
+    uint32_t cv0, uint32_t cv1, const uint32_t m[16],
+    uint32_t counter_lo, uint32_t counter_hi,
+    uint32_t block_len, uint32_t flags,
+    uint32_t& out0, uint32_t& out1) {
+  const uint32_t lane4 = uint32_t(threadIdx.x) & 3u;
+  const uint32_t k0 = 0u - (lane4 & 1u);
+  const uint32_t k1 = 0u - (lane4 >> 1);
+  const uint32_t src_m1 = (lane4 + 3u) & 3u;
+  const uint32_t src_p1 = (lane4 + 1u) & 3u;
+  const uint32_t rot12 = b3_opaque_rot12();
+
+  uint32_t a = cv0;
+  uint32_t b = cv1;
+  uint32_t c = b3_quad_pick(kBlake3IV[0], kBlake3IV[1], kBlake3IV[2], kBlake3IV[3], k0, k1);
+  uint32_t d = b3_quad_pick(counter_lo, counter_hi, block_len, flags, k0, k1);
+
+  uint32_t pm[16] = {
+      m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+      m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]};
+
+#pragma unroll 1
+  for (int r = 0; r < 7; ++r) {
+    b3_quad_round<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>(
+        a, b, c, d, pm, k0, k1, src_m1, src_p1, rot12);
+    if (r == 6) break;
+    uint32_t n0  = pm[2],  n1  = pm[6],  n2  = pm[3],  n3  = pm[10];
+    uint32_t n4  = pm[7],  n5  = pm[0],  n6  = pm[4],  n7  = pm[13];
+    uint32_t n8  = pm[1],  n9  = pm[11], n10 = pm[12], n11 = pm[5];
+    uint32_t n12 = pm[9],  n13 = pm[14], n14 = pm[15], n15 = pm[8];
+    pm[0]  = n0;  pm[1]  = n1;  pm[2]  = n2;  pm[3]  = n3;
+    pm[4]  = n4;  pm[5]  = n5;  pm[6]  = n6;  pm[7]  = n7;
+    pm[8]  = n8;  pm[9]  = n9;  pm[10] = n10; pm[11] = n11;
+    pm[12] = n12; pm[13] = n13; pm[14] = n14; pm[15] = n15;
+  }
+
+  out0 = a ^ c;
+  out1 = b ^ d;
+}
+
+__device__ __forceinline__ void b3_quad_round_direct(
+    uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d,
+    uint32_t cx, uint32_t cy, uint32_t dx, uint32_t dy,
+    uint32_t src_m1, uint32_t src_p1, uint32_t rot12) {
+  uint32_t t = b3_g_core_dev(a, b, c, d, cx, cy, rot12);
+  a = __shfl_sync(0xFFFFFFFFu, a, src_m1, 4);
+  c = __shfl_sync(0xFFFFFFFFu, c, src_p1, 4);
+  d = b3_prmt_rotr8(__shfl_xor_sync(0xFFFFFFFFu, t, 2, 4));
+
+  t = b3_g_core_dev(a, b, c, d, dx, dy, rot12);
+  a = __shfl_sync(0xFFFFFFFFu, a, src_p1, 4);
+  c = __shfl_sync(0xFFFFFFFFu, c, src_m1, 4);
+  d = b3_prmt_rotr8(__shfl_xor_sync(0xFFFFFFFFu, t, 2, 4));
+}
+
+// Specialized 4-lane cooperative BLAKE3 when m[1..15] == 0 (e.g. Stage 4a E_A noise lines).
+// Exact MSG_SCHEDULE[r] positions of word 0 across rounds 0..6:
+//   r0: pos 0  (cx, lane 0)   r1: pos 5  (cy, lane 2)   r2: pos 11 (dy, lane 2)
+//   r3: pos 9  (dy, lane 1)   r4: pos 12 (dx, lane 3)   r5: pos 10 (dx, lane 2)
+//   r6: pos 3  (cy, lane 1)
+// All 15 zero message words fold away at compile time; zero SMEM staging needed.
+__device__ __forceinline__ void blake3_compress_quad_zero15(
+    uint32_t cv0, uint32_t cv1, uint32_t m0,
+    uint32_t counter_lo, uint32_t counter_hi,
+    uint32_t block_len, uint32_t flags,
+    uint32_t& out0, uint32_t& out1) {
+  const uint32_t lane4 = uint32_t(threadIdx.x) & 3u;
+  const uint32_t k0 = 0u - (lane4 & 1u);
+  const uint32_t k1 = 0u - (lane4 >> 1);
+  const uint32_t src_m1 = (lane4 + 3u) & 3u;
+  const uint32_t src_p1 = (lane4 + 1u) & 3u;
+  const uint32_t rot12 = b3_opaque_rot12();
+
+  uint32_t a = cv0;
+  uint32_t b = cv1;
+  uint32_t c = b3_quad_pick(kBlake3IV[0], kBlake3IV[1], kBlake3IV[2], kBlake3IV[3], k0, k1);
+  uint32_t d = b3_quad_pick(counter_lo, counter_hi, block_len, flags, k0, k1);
+
+  const uint32_t m0_l0 = m0 & (~k0 & ~k1);
+  const uint32_t m0_l1 = m0 & ( k0 & ~k1);
+  const uint32_t m0_l2 = m0 & (~k0 &  k1);
+  const uint32_t m0_l3 = m0 & ( k0 &  k1);
+
+  b3_quad_round_direct(a, b, c, d, m0_l0, 0u,    0u,    0u,    src_m1, src_p1, rot12);  // r0: pos 0
+  b3_quad_round_direct(a, b, c, d, 0u,    m0_l2, 0u,    0u,    src_m1, src_p1, rot12);  // r1: pos 5
+  b3_quad_round_direct(a, b, c, d, 0u,    0u,    0u,    m0_l2, src_m1, src_p1, rot12);  // r2: pos 11
+  b3_quad_round_direct(a, b, c, d, 0u,    0u,    0u,    m0_l1, src_m1, src_p1, rot12);  // r3: pos 9
+  b3_quad_round_direct(a, b, c, d, 0u,    0u,    m0_l3, 0u,    src_m1, src_p1, rot12);  // r4: pos 12
+  b3_quad_round_direct(a, b, c, d, 0u,    0u,    m0_l2, 0u,    src_m1, src_p1, rot12);  // r5: pos 10
+  b3_quad_round_direct(a, b, c, d, 0u,    m0_l1, 0u,    0u,    src_m1, src_p1, rot12);  // r6: pos 3
+
+  out0 = a ^ c;
+  out1 = b ^ d;
+}
+
+// 2-lane cooperative Duo BLAKE3 (ported from Pearl _blake3_lanes.py:148-190):
+//   - k0 = 0u - (threadIdx.x & 1u): lane 0 selects v0, lane 1 selects v1 (1 LOP3.LUT)
+//   - Lane 0 (even) holds columns 0, 1: cv0..3 = words {0, 1, 4, 5}, out0..3 = words {0, 1, 4, 5}
+//   - Lane 1 (odd)  holds columns 2, 3: cv0..3 = words {2, 3, 6, 7}, out0..3 = words {2, 3, 6, 7}
+//   - 2 independent G calls per half-round; 4 __shfl_xor_sync(..., 1) per half-round
+__device__ __forceinline__ uint32_t b3_duo_pick(uint32_t v0, uint32_t v1, uint32_t k0) {
+  return v0 ^ ((v0 ^ v1) & k0);
+}
+
+template <int I0, int I1, int I2, int I3, int I4, int I5, int I6, int I7,
+          int I8, int I9, int I10, int I11, int I12, int I13, int I14, int I15>
+__device__ __forceinline__ void b3_duo_round(
+    uint32_t& a0, uint32_t& a1, uint32_t& b0, uint32_t& b1,
+    uint32_t& c0, uint32_t& c1, uint32_t& d0, uint32_t& d1,
+    const uint32_t w[16], uint32_t k0, uint32_t rot12) {
+  const uint32_t cx0 = b3_duo_pick(w[I0],  w[I4],  k0);
+  const uint32_t cy0 = b3_duo_pick(w[I1],  w[I5],  k0);
+  const uint32_t cx1 = b3_duo_pick(w[I2],  w[I6],  k0);
+  const uint32_t cy1 = b3_duo_pick(w[I3],  w[I7],  k0);
+
+  uint32_t t0 = b3_g_core_dev(a0, b0, c0, d0, cx0, cy0, rot12);
+  uint32_t t1 = b3_g_core_dev(a1, b1, c1, d1, cx1, cy1, rot12);
+
+  // Column -> Diagonal (b0, b1 stay in place):
+  //   Lane 0 -> Diag 3 (v3, v4, v9, v14) and Diag 0 (v0, v5, v10, v15)
+  //   Lane 1 -> Diag 1 (v1, v6, v11, v12) and Diag 2 (v2, v7, v8, v13)
+  uint32_t a_lo = __shfl_xor_sync(0xFFFFFFFFu, a1, 1);
+  a1 = a0;
+  a0 = a_lo;
+  uint32_t c_hi = __shfl_xor_sync(0xFFFFFFFFu, c0, 1);
+  c0 = c1;
+  c1 = c_hi;
+  d0 = b3_prmt_rotr8(__shfl_xor_sync(0xFFFFFFFFu, t0, 1));
+  d1 = b3_prmt_rotr8(__shfl_xor_sync(0xFFFFFFFFu, t1, 1));
+
+  const uint32_t dx0 = b3_duo_pick(w[I14], w[I10], k0);
+  const uint32_t dy0 = b3_duo_pick(w[I15], w[I11], k0);
+  const uint32_t dx1 = b3_duo_pick(w[I8],  w[I12], k0);
+  const uint32_t dy1 = b3_duo_pick(w[I9],  w[I13], k0);
+
+  t0 = b3_g_core_dev(a0, b0, c0, d0, dx0, dy0, rot12);
+  t1 = b3_g_core_dev(a1, b1, c1, d1, dx1, dy1, rot12);
+
+  // Diagonal -> Column (b0, b1 stay in place)
+  uint32_t a_hi = __shfl_xor_sync(0xFFFFFFFFu, a0, 1);
+  a0 = a1;
+  a1 = a_hi;
+  uint32_t c_lo = __shfl_xor_sync(0xFFFFFFFFu, c1, 1);
+  c1 = c0;
+  c0 = c_lo;
+  d0 = b3_prmt_rotr8(__shfl_xor_sync(0xFFFFFFFFu, t0, 1));
+  d1 = b3_prmt_rotr8(__shfl_xor_sync(0xFFFFFFFFu, t1, 1));
+}
+
+// 2-lane cooperative 7-round BLAKE3 compression with caller-hoisted opaque `rot12`.
+// Caller MUST ensure all 32 lanes of the warp enter converged (0xFFFFFFFFu mask).
+__device__ __forceinline__ void blake3_compress_duo_r12(
+    uint32_t cv0, uint32_t cv1, uint32_t cv2, uint32_t cv3,
+    const uint32_t m[16],
+    uint32_t counter_lo, uint32_t counter_hi,
+    uint32_t block_len, uint32_t flags, uint32_t rot12,
+    uint32_t& out0, uint32_t& out1, uint32_t& out2, uint32_t& out3) {
+  const uint32_t k0 = 0u - (uint32_t(threadIdx.x) & 1u);
+  uint32_t a0 = cv0, a1 = cv1, b0 = cv2, b1 = cv3;
+  uint32_t c0 = b3_duo_pick(kBlake3IV[0], kBlake3IV[2], k0);
+  uint32_t c1 = b3_duo_pick(kBlake3IV[1], kBlake3IV[3], k0);
+  uint32_t d0 = b3_duo_pick(counter_lo, block_len, k0);
+  uint32_t d1 = b3_duo_pick(counter_hi, flags, k0);
+
+  b3_duo_round< 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15>(a0, a1, b0, b1, c0, c1, d0, d1, m, k0, rot12);
+  b3_duo_round< 2,  6,  3, 10,  7,  0,  4, 13,  1, 11, 12,  5,  9, 14, 15,  8>(a0, a1, b0, b1, c0, c1, d0, d1, m, k0, rot12);
+  b3_duo_round< 3,  4, 10, 12, 13,  2,  7, 14,  6,  5,  9,  0, 11, 15,  8,  1>(a0, a1, b0, b1, c0, c1, d0, d1, m, k0, rot12);
+  b3_duo_round<10,  7, 12,  9, 14,  3, 13, 15,  4,  0, 11,  2,  5,  8,  1,  6>(a0, a1, b0, b1, c0, c1, d0, d1, m, k0, rot12);
+  b3_duo_round<12, 13,  9, 11, 15, 10, 14,  8,  7,  2,  5,  3,  0,  1,  6,  4>(a0, a1, b0, b1, c0, c1, d0, d1, m, k0, rot12);
+  b3_duo_round< 9, 14, 11,  5,  8, 12, 15,  1, 13,  3,  0, 10,  2,  6,  4,  7>(a0, a1, b0, b1, c0, c1, d0, d1, m, k0, rot12);
+  b3_duo_round<11, 15,  5,  0,  1,  9,  8,  6, 14, 10,  2, 12,  3,  4,  7, 13>(a0, a1, b0, b1, c0, c1, d0, d1, m, k0, rot12);
+
+  out0 = a0 ^ c0;
+  out1 = a1 ^ c1;
+  out2 = b0 ^ d0;
+  out3 = b1 ^ d1;
+}
+
+__device__ __forceinline__ void blake3_compress_duo_r12(
+    uint32_t cv0, uint32_t cv1, uint32_t cv2, uint32_t cv3,
+    const uint32_t m[16],
+    uint32_t counter_lo, uint32_t counter_hi,
+    uint32_t block_len, uint32_t flags,
+    uint32_t& out0, uint32_t& out1, uint32_t& out2, uint32_t& out3) {
+  blake3_compress_duo_r12(cv0, cv1, cv2, cv3, m, counter_lo, counter_hi,
+                          block_len, flags, b3_opaque_rot12(),
+                          out0, out1, out2, out3);
+}
+
 #endif  // defined(__CUDACC__)
 
 // Hash a short message (<= 64 bytes) with BLAKE3 (unkeyed if key == nullptr, else keyed).

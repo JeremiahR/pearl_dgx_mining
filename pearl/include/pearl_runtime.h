@@ -227,6 +227,14 @@ class PearlRuntime {
   // Block until any in-flight single-layer background B-prep on prep_st finishes (1 relaxed atomic load fast path).
   void wait_prep_quiesce() const;
 
+  // Process-wide CUDA graph capture admission gate: pauses background prep_st launches for the capture window.
+  void begin_capture_quiesce();
+  void end_capture_quiesce();
+
+  // Stream-ordered commit of any background-staged B-side layer rotation onto `st` (1 relaxed atomic load fast path).
+  // Eliminates in-place weight overwrite races against captured CUDA decode graphs and refreshes expired per-layer bounds.
+  void commit_staged_b(cudaStream_t st);
+
   // True if decode mining is enabled and configured.
   bool decode_enabled() const;
   int decode_layer_stride() const;
