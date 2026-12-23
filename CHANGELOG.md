@@ -7,6 +7,23 @@ For standalone shareable release pages with embedded charts and interpretation g
 
 ---
 
+## [0.6.0] — 2026-12-23
+
+### Added & Improved — Blackwell `sm_121a` Pure-Pearl Silicon Pass & Tested Figure Verification ([`docs/releases/v0.6.0.md`](docs/releases/v0.6.0.md))
+- **`[PEARL]` Prefill & Decode Overhead Cut (Unmodified Stock Mia `v1.7`, Isolated `:8899`, `DSGB10_SPILL_E8=0`):**
+  - Cut cold prefill mining wait by **`29%–47%`** across `4K`, `16K`, `32K`, `64K`, and `256K` (`64K`: `+1.05 s / -15.7%` → **`+0.61 s / -10.2%`**, `251.7 TF/req`; `256K`: `+1.92 s / -7.1%` → **`+1.36 s / -5.3%`**, `991.2 TF/req`).
+  - Cut `92K` `C=1` greedy decode GPU step overhead by **`~35%`** (`+3.3%–3.7%` → **`+2.24%`**, `27.811 → 28.435 ms/step`, exact `--rank0-log`) and isolated decode mining kernels by **`-18% to -31%`** (`51.1 → 35.6 µs` on `wq_b M=4`, `63.6 → 44.1 µs` on `wo_b M=12`).
+  - **Fused `[wq_a; wkv]` `cat2 split2` layer (`N=1792, K=5120`):** Eliminates `wkv`'s entire `263 µs` NoisyQuant + finalize + 2nd GEMM launch (`-271 µs` / `-25.9%` per layer-chunk; saves `~9.6 MiB` VRAM; 180 registered layers).
+  - **Blackwell `sm_121a` Prefill GEMM & Epilogue:** `BM=64` TMA, disjoint 2-deep TMA `wr_st` ring (eliminates L2 async-proxy race), 4-lane parallel lottery fold (`6.6×` fewer `SHFL`), SMEM-staged `STG.E.128` + `LDG.E.128.EF` `DO_SUM4` coalesced epilogue, and adaptive `GROUP=8` L2 CTA swizzle.
+  - **Roofline Prefill A-Prep & Dual-Tree Merkle:** Streaming 256B-chunk `K=5120` Merkle (`4×` BLAKE3 parallelism), warp-independent `BK=128` NoisyQuant (`4×` fewer barriers: `160 → 40`), shape-aware small-`M` fallback, pre-transposed `d_f_b_t`, and Merkle+finalize collapsed from `12–16` launches → `2`.
+  - **Blackwell PDL + 2-Kernel Multi-CTA Split-K Slim-L1I Decode Prep:** Shared `__noinline__` BLAKE3 (`7,376 → ~2,100` insns), fused BF16 RMSNorm A-prep, `94`-reg `k_pearl_decode_16x128x64` (`0` spills), and fixed hidden bug keeping 10 non-mined odd `wq_b` layers off Mia's fused `gemv_fp8_norm`.
+  - **Lock-Free 4-Slot RCU Dispatch, 2-Stream Overlap & Zero-Interference `B-prep`:** Eliminated 300×/prompt `inf_cached_k` H2D/FFI thrash, added 2-stream `infer_prep_st` ping-pong overlap, ARMv9 `-mcpu=native` LSE atomics, and gated background `B-prep` behind active inference (eliminating `+2.60 s` mid-prefill block-rotation stalls).
+  - **V3 Idle Zero-Spill (`pearl_v3_sm121.cu`):** Dropped register spills from `432 B` / `60 B` → **`0 B`** across every V3 & V4 kernel (`89.74 T-MAC/s` GEMM / `72.91 T-MAC/s` E2E, 10/10 + Plonky2 ZK-STARK PASS).
+- **`[AUDIT]` Tested Repo-Wide Figure Verification (`scripts/verify_repo_figures.py`, `scripts/gen_economics_chart.py`, `scripts/test_*.py`):**
+  - Fixed `91% → 78%` electricity margin (dynamically computed from `0.447 J/TF`) and `prl_per_day_per_tmac` JSON key lookup (`-$185.29/mo` bulk `15B/mo` batched-TEE rebate), replaced stale hand-written `daily-yield-economics-4x-spark.svg` with JSON-backed `gen_economics_chart.py`, removed silent fallbacks across pricing & chart scripts, fixed `sparkDash` `fleet.maxTempC` + watchdog enum bugs, auto-enabled `--rank0-log` in `bench_mia_vs_latest.py`, and verified **`526/526`** published figures + **`67/67`** Python tests + **`9/9`** `sparkDash` tests.
+
+---
+
 ## [0.5.1] — 2026-12-23
 
 ### Added & Improved — Native Rust `pearl-watchdog`, 30-Day Average `PRL` Price Pipeline & Live Batched-TEE Economics ([`docs/releases/v0.5.1.md`](docs/releases/v0.5.1.md))

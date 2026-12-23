@@ -2,8 +2,8 @@
 
 **Mine Pearl at home on your 4× NVIDIA DGX Spark AI cluster — turning idle GPU hours into live `mainnet` V3 shares and fusing Blackwell `sm_121a` V4 FP8 Proof-of-Useful-Work (PoUW) directly into [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) TP=4 inference.**
 
-[![Version](https://img.shields.io/badge/Release-v0.5.1-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.5.1)
-[![Release Pages](https://img.shields.io/badge/Release%20Pages-v0.1.0%20%E2%86%92%20v0.5.1-34d399?style=flat-square)](docs/releases/README.md)
+[![Version](https://img.shields.io/badge/Release-v0.6.0-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.6.0)
+[![Release Pages](https://img.shields.io/badge/Release%20Pages-v0.1.0%20%E2%86%92%20v0.6.0-34d399?style=flat-square)](docs/releases/README.md)
 [![Changelog](https://img.shields.io/badge/Changelog-CHANGELOG.md-38bdf8?style=flat-square)](CHANGELOG.md)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash--1214-ffd21e?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 [![Hardware](https://img.shields.io/badge/GPU-4x%20NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76b900?style=flat-square&logo=nvidia&logoColor=white)](#verified-benchmarks--methodology)
@@ -17,6 +17,8 @@ If you already run a 4× NVIDIA DGX Spark desk cluster for local coding and chat
 - **Fused V4 FP8 inference mining (`testnet2` today, mainnet-ready):** Covers **100% of dense FP8 attention** during prefill (including Mia `v1.7` / `TP=4 lossless v19`'s new `grouped_pq` path) plus CUDA-graph-native decode PoUW — proving **`236–1,005 TF`** per 64K–256K prompt (**`~$0.019–$0.082` per 1,000 prompts**; `345.8 TF` / **`~$0.028` per 1,000** on our 92K frozen coding prompt) and **`44.1 TF/s` sustained** (`$0.31/day` / `$9.37/mo` gross, **`+$7.31/mo` net** @ `78%` electricity margin; mainnet-equiv. @ 30d avg `$1.61/PRL`), verified end-to-end with **Plonky2/Starky ZK-STARK proofs**.
 - **Measured inference mining cost (single binary, toggleable at runtime):** Multi-agent coding (`×2..×16`) is **`1.4%–3.2%` slower** than Stock Mia `v1.7`, single-stream `C=1` Prose decode drops from **`87.6 → 81.8 tok/s` (`-6.6%`, `+12 ms` TTFT)**, `4K–8K` prompts add **`+0.07 s`**, and `64K–256K` cold prompts add **`+1.05 s` to `+1.92 s`**. The patched engine adds **`0.0%` binary overhead** vs Stock Mia when toggled off (`PEARL_ENABLE=0`, 10/10 bit-exact SHA-256).
 - **Cluster upgrades over vanilla Stock Mia `v1.7` (even with mining OFF):** Bundles upstream **Mia `v1.7` (`TP=4 lossless v19`)** with uniform `2190 MHz` clocks (**`-24%` cluster power**), **`2.13×` smaller cold NVMe session spills (`E8-3bit`)**, **Tailscale SSH `LimitMEMLOCK=infinity` auto-fix**, a **native zero-dependency Rust [`pearl-watchdog`](pearl-watchdog/)** thermal/OOM daemon (`low ≤62°C`, `med ≤70°C`, `high ≤78°C`), and bundled [`sparkDash`](patches/sparkdash-pearl/) live slider + auto-refreshed 30-day average `PRL` profit dashboard. *(Note: `v0.5.0` with inference mining ON does **not** beat Stock Mia `v1.7` on raw tok/s or prefill speed — use Path 1 `PEARL_INFER_MINE=0` for zero speed loss + live `mainnet` idle mining.)*
+
+> **Latest Release — [`v0.6.0`](docs/releases/v0.6.0.md) (Pure-`[PEARL]` Blackwell `sm_121a` Silicon Pass & Tested Figure Audit):** Cuts cold prefill mining wait **29%–47%** vs `v0.5.1` on unmodified Stock Mia `v1.7` (`64K: +1.05 s → +0.61 s`, `-10.2%`; `256K: +1.92 s → +1.36 s`, `-5.3%`), trims `92K` greedy decode `ms/step` overhead to **`+2.24%`** (`~35%` less per-step GPU cost), eliminates `+2.60 s` mid-prefill `B-prep` spikes and all GPU register spills (`0 B` across V3/V4), and adds [`scripts/verify_repo_figures.py`](scripts/verify_repo_figures.py) (`526/526` verified figures). *(Note: `c8_distinct_code`'s `~0.0%` overhead reflects `PEARL_DECODE_MAX_M=12` intentionally skipping wide `15.6 rows/step` batches — `0.056 TF` mined — proving `0.0%` binary tax rather than free C=8 mining; see full tables & caveats in [`docs/releases/v0.6.0.md`](docs/releases/v0.6.0.md).)*
 
 ---
 
@@ -533,10 +535,11 @@ python3 scripts/bench_economic_crossover.py --help
 
 ---
 
-## Release History (`v0.1.0` → `v0.5.1`)
+## Release History (`v0.1.0` → `v0.6.0`)
 
 Full shareable release notes with charts and traces live in the **[Release Hub (`docs/releases/README.md`)](docs/releases/README.md)** and **[`CHANGELOG.md`](CHANGELOG.md)**:
 
+- **[`v0.6.0`](docs/releases/v0.6.0.md)** — **Blackwell `sm_121a` Pure-`[PEARL]` Silicon Pass & Tested Figure Verification:** Fused `[wq_a; wkv]` `cat2 split2` (`-25.9%`), `BM=64` TMA + coalesced `STG.E.128` epilogue, `K=5120` roofline A-prep/Merkle, PDL Multi-CTA split-K decode prep (`-18% to -31%`), lock-free 4-slot RCU dispatch + zero-interference `B-prep`, `0 B` spills across all V3/V4 kernels (**`-29% to -47%` cold prefill wait**, **`+2.24%` `92K` `ms/step`**), and repo-wide figure verification (`526/526` checks, `67/67` Python tests, `9/9` `sparkDash` tests).
 - **[`v0.5.1`](docs/releases/v0.5.1.md)** — **Native Zero-Dependency Rust [`pearl-watchdog`](pearl-watchdog/)**, automated **30-day average `PRL` pricing** (`fetch_prl_price.py` + `sparkDash` UI), live `DeepSeek-V4.1-Flash` **batched-TEE `15B tok/mo` discount model** (`fetch_tee_prices.py`), and `$/hr` wait-pay + Mia `v1.7` attribution cleanup.
 
 - **[`v0.5.0`](docs/releases/v0.5.0.md)** — **Upstream Mia `v1.7` (`TP=4 lossless v19` + `ds41-fast` v0.9.0) Integration**, `grouped_pq` V4 FP8 mining hook, PR #21 `state_unspill` E8 compatibility, native `DSGB10_COPY_SAM=1`, native zero-dependency Rust [`pearl-watchdog`](pearl-watchdog/), auto-refreshed 30d avg `PRL` pricing, and 10-repeat 6-build benchmark & honesty sweep.
