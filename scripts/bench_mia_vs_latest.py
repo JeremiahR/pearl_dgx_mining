@@ -1427,6 +1427,8 @@ def main() -> None:
     ap.add_argument("--mode-c-json", type=Path, default=None)
     ap.add_argument("--out-md", type=Path, default=None)
     args = ap.parse_args()
+    if args.url and not args.url.rstrip("/").endswith("/chat/completions"):
+        args.url = args.url.rstrip("/") + "/v1/chat/completions"
 
     if args.self_test:
         run_self_test()

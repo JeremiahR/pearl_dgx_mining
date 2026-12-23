@@ -1782,14 +1782,20 @@ struct PearlRuntime::Impl {
           }
         }
         if (matched) continue;
-        // Ancestor window rotated (~every 12 min): wait for brief idle gap before mutating B-buffers!
-        L->b_ready.store(false, std::memory_order_release);
+      }
+      // Yield B-prep whenever live inference is active (or within 250 ms turn gap) —
+      // applies to BOTH initial warmup and ancestor rotation so background prep_st
+      // never causes a ~2.6 s latency spike during an active prefill/decode request!
+      {
         const double tnow = now_s();
         sync_infer_activity_ts(tnow);
         if (infer_in_flight.load(std::memory_order_acquire) > 0 ||
             (tnow - last_infer_call_s.load(std::memory_order_acquire)) < 0.25) {
-          continue;
+          break;
         }
+      }
+      if (was_ready) {
+        L->b_ready.store(false, std::memory_order_release);
       }
 
       const int n = L->n, k = L->k;
