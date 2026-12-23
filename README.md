@@ -38,6 +38,7 @@ If you already run a 4× NVIDIA DGX Spark desk cluster for local coding and chat
 | **Duplex Energy Survival vs. Standalone Idle** | **`0.447 J/TF` (`$0.349/PRL`)** duplex vs. `0.582 J/TF` (`$0.455/PRL`) idle (**23% cheaper/TF**) | 36-trial 2×2 factorial V4 FP8 crossover |
 | **Daily AI Overhead (Unconfounded `[PEARL]`, `[AI]` OFF)** | **`-6.6%`** `×1` (`87.6→81.8`) · **`-1.4% to -3.2%`** `×2..×16` · **`+0.07 s`** `4K–8K` · **`+1.05–1.92 s`** `64K–256K` | Patched binary w/ `PEARL_ENABLE=0`: `0.0%` binary tax vs Stock Mia (10/10 bit-exact) |
 | **Path 3 — General DeepSeek `[AI]` & Cluster Wins** | Mia `v1.7` (`v19`) · **`-24%` power** (`2190 MHz`) · **`2.13×`** SSD spill (`E8-3bit`) · **`+21.8%`** `C=8` coding (Wide-64) · Tailscale `LimitMEMLOCK` + Rust [`pearl-watchdog`](pearl-watchdog/) | **Beats Stock Mia even with mining turned off** |
+| **Batched TEE Fee Reduction (at `$1.61/PRL` 30d avg)** | **`-0.08% to -0.16%`** pure per-token V4 (100% busy) · **`-35% to -55%`** @ `500M tok/mo` · **`-17% to -28%`** @ `1B tok/mo` · **`-100%`** ≤ `170M tok/mo` | [See full TEE & batched-TEE breakdown ↓](#4-how-much-can-inference-providers-reduce-batched-tee-fees-using-pearl-mining) |
 
 ---
 
@@ -157,9 +158,13 @@ On 4× DGX Sparks, standalone Pearl V4 FP8 reaches `~590 TFLOP/s` peak (`2048×1
 
 </details>
 
-### 4. How Much Pearl Mining Cuts Live Cloud TEE & Batched-TEE Prices
+### 4. How Much Can Inference Providers Reduce Batched TEE Fees Using Pearl Mining?
 
-Private local inference on your own LAN provides an equivalent data-privacy boundary to cloud **Trusted Execution Environments (TEEs)**. Pulling live keyless API prices via [`scripts/fetch_tee_prices.py`](scripts/fetch_tee_prices.py) ([`benchmarks/tee_prices_live.json`](benchmarks/tee_prices_live.json), `2026-12-23`) shows where `DeepSeek-V4.1-Flash` TEE and batched background TEE prices sit today — and exactly how much Pearl mining reduces them at **`$1.6104/PRL` (30d avg, `2026-11-23..2026-12-23`)**, `106.79 E-MAC/s`, `$0.145/kWh`:
+> **Takeaway for Inference Providers & Private TEE Operators (`$1.61/PRL` 30d avg, `2026-11-23..2026-12-23`, `106.79 E-MAC/s`):**
+> - **Saturated 24/7 TEE node (per-token V4 FP8 PoUW alone, 0 idle hours):** Reduces **batched background TEE input fees (`$0.15–$0.30/M`) by only `-0.08% to -0.16%`** (`-$0.00023/M` net on sparse `DeepSeek-V4.1-Flash`, or `~-0.8% to -1.6%` on a dense 70B FP8 model). Pure per-token PoUW does **not** materially subsidize 100%-utilized cloud TEE pricing at today's `$1.61/PRL`.
+> - **Bursty / off-peak TEE node (monetizing idle hours via `mainnet` V3 + hybrid V4, `+$46.86–$66.49/mo` net per 4× Spark node):** Cuts **batched background TEE blended fees (`$0.240–$0.385/M` 80/20 in/out)** by **`-100%` (free / net cash positive) up to `~170–275M tok/mo`** per node, **`-34.5% to -55.4%` (`-$0.133/M`) at `500M tok/mo`**, **`-17.3% to -27.7%` (`-$0.067/M`) at `1B tok/mo`**, and **`-1.2% to -1.8%` (`-$0.0044/M`) at `15B tok/mo`** (`500M/day`, 25% active).
+
+Live keyless API prices pulled via [`scripts/fetch_tee_prices.py`](scripts/fetch_tee_prices.py) ([`benchmarks/tee_prices_live.json`](benchmarks/tee_prices_live.json), `2026-12-23`, `$0.145/kWh`):
 
 | Live TEE Provider (`DeepSeek-V4.1-Flash`) | Model / Endpoint | Sync In / Out (per 1M) | Sync 80/20 Blend | Batched Background (50% Est.)* | Batched 80/20 Blend |
 |---|---|---:|---:|---:|---:|
