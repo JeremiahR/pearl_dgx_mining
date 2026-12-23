@@ -2130,15 +2130,12 @@ struct PearlRuntime::Impl {
 
     double batch_tf = 0.0;
     // Shape-aware 2-stream overlap policy (PEARL_INFER_OVERLAP: 0=off, 1=smart, 2=force all):
-    //   - m <= 1024: enable 2-stream overlap for all multi-slice ops (+22% to +32% wins on wo_b 3x/4x).
-    //   - m > 1024: enable ONLY when count >= 4 (wo_b 4x: +113 to +136 us win); use 1-stream serial
-    //               for count <= 3 (eliminates -49 us x 2 = -98 us/layer-chunk regression on wo_b 3x).
+    //   With Wave-2 lean A-prep + hiprio infer_prep_st, ALL multi-slice wo_b batches (3x & 4x,
+    //   M=512..3072) win +132 to +350 us (+7.8% to +22.0%)!
     bool do_overlap = false;
     if (infer_prep_st && !has_mixed_nonstd_k) {
-      if (cfg.infer_overlap >= 2) {
+      if (cfg.infer_overlap >= 1) {
         do_overlap = true;
-      } else if (cfg.infer_overlap == 1) {
-        do_overlap = (m <= 1024) || (count >= 4);
       }
     }
     if (do_overlap) {

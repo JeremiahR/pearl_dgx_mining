@@ -3832,8 +3832,9 @@ inline void launch_decode_prep_dispatch(
   if (m <= 0 || k <= 0) return;
   const int n_k64 = k >> 6;
   const int mode = dec_prep_mode();
-  const bool use_splitk = (d_scratch_u32 != nullptr && n_k64 >= 4) &&
-                          (mode == 1 || (mode < 0 && n_k64 >= 32 && m > 8));
+  // Measured on GB10 sm_121a: 2-kernel PDL Multi-CTA split-K (mode 1) beats 1-CTA on ALL decode
+  // shapes M=4..16 (-3.5 to -8.2 us/call vs mode 0, -12 to -20 us/call vs Wave 1).
+  const bool use_splitk = (d_scratch_u32 != nullptr && n_k64 >= 4) && (mode != 0);
   if (use_splitk) {
     auto* scratch = reinterpret_cast<DecPrepScratch*>(d_scratch_u32);
     launch_pdl_ops(k_decode_prep_stage123_impl<FUSE_RMSNORM>, dim3(1), dim3(256), kDecPrepSmemStage123, st,
@@ -4086,22 +4087,43 @@ void launch_prequant_row_fp8_merkle(const uint8_t* d_row_fp8, const uint8_t* d_u
 
   bool fused = false;
   if (rows > 0 && k == 1280) {
-    // RTILE=32 -> 40 code leaves (Warps 0..1) + 10 scale leaves (Warp 2 coherent L1/L2), 40 KB SMEM -> 2 CTAs/SM (1 exact wave on M=3072)
-    int blocks = (rows + 31) / 32;
-    k_prequant_row_fp8_merkle_leaves<32, 1280><<<blocks, 128, 0, st>>>(
-        d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+    if (rows >= 2048) {
+      // RTILE=32 -> 40 code leaves + 10 scale leaves, 40 KB SMEM -> 2 CTAs/SM (1 exact wave on M=3072)
+      int blocks = (rows + 31) / 32;
+      k_prequant_row_fp8_merkle_leaves<32, 1280><<<blocks, 128, 0, st>>>(
+          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+    } else {
+      // Small/medium M (e.g. M=512, Qh=1536): RTILE=16 doubles CTA count & occupancy (20 KB SMEM, 4 CTAs/SM)
+      int blocks = (rows + 15) / 16;
+      k_prequant_row_fp8_merkle_leaves<16, 1280><<<blocks, 128, 0, st>>>(
+          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+    }
     fused = true;
   } else if (rows > 0 && k == 2048) {
-    // Streaming 256B-chunk RTILE=32 -> 64 code leaves (Warps 0..1, 100% full!) + 16 scale leaves (Warp 3), 16 KB SMEM -> 6 CTAs/SM!
-    int blocks = (rows + 31) / 32;
-    k_prequant_row_fp8_merkle_stream<32, 2048><<<blocks, 128, 0, st>>>(
-        d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+    if (rows >= 2048) {
+      // Streaming 256B-chunk RTILE=32 -> 64 code leaves + 16 scale leaves, 16 KB SMEM -> 6 CTAs/SM
+      int blocks = (rows + 31) / 32;
+      k_prequant_row_fp8_merkle_stream<32, 2048><<<blocks, 128, 0, st>>>(
+          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+    } else {
+      // Small/medium M (e.g. M=512, Qh=1536): RTILE=8 -> 64..192 CTAs (saturates all 48 SMs, 16 KB SMEM)
+      int blocks = (rows + 7) / 8;
+      k_prequant_row_fp8_merkle_leaves<8, 2048><<<blocks, 128, 0, st>>>(
+          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+    }
     fused = true;
   } else if (rows > 0 && k == 5120) {
-    // Streaming 256B-chunk RTILE=16 -> 80 code leaves (Warps 0..2) + 20 scale leaves (Warp 3), 20 KB SMEM -> 4 CTAs/SM (1 exact wave on M=3072)!
-    int blocks = (rows + 15) / 16;
-    k_prequant_row_fp8_merkle_stream<16, 5120><<<blocks, 128, 0, st>>>(
-        d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+    if (rows >= 2048) {
+      // Streaming 256B-chunk RTILE=16 -> 80 code leaves + 20 scale leaves, 20 KB SMEM -> 4 CTAs/SM (1 exact wave on M=3072)
+      int blocks = (rows + 15) / 16;
+      k_prequant_row_fp8_merkle_stream<16, 5120><<<blocks, 128, 0, st>>>(
+          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+    } else {
+      // Small/medium M (e.g. M=512): RTILE=8 -> 64 CTAs (fills all 48 SMs instead of 32 CTAs!)
+      int blocks = (rows + 7) / 8;
+      k_prequant_row_fp8_merkle_leaves<8, 5120><<<blocks, 128, 0, st>>>(
+          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+    }
     fused = true;
   }
 
@@ -4181,40 +4203,18 @@ void launch_noisy_quant(const int8_t* d_codes, const uint16_t* d_scales,
   const bool tc_peel_a = (d_peel_out != nullptr && d_f_other != nullptr && side == 0);
   const bool scalar_peel_b = (d_peel_out != nullptr && d_f_other != nullptr && side != 0);
   if (tc_peel_a) {
-    if ((k & 127) == 0 && k > 0) {
-      if (rows >= 2304) {
-        int blocks = (rows + 63) / 64;
-        if (f_other_tiled_t) {
-          k_noisy_quant_tc_peel_a_bk128<4, true><<<blocks, 128, 0, st>>>(
-              d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
-              d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
-        } else {
-          k_noisy_quant_tc_peel_a_bk128<4, false><<<blocks, 128, 0, st>>>(
-              d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
-              d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
-        }
-      } else if (rows >= 768) {
-        int blocks = (rows + 31) / 32;
-        if (f_other_tiled_t) {
-          k_noisy_quant_tc_peel_a_bk128<2, true><<<blocks, 64, 0, st>>>(
-              d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
-              d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
-        } else {
-          k_noisy_quant_tc_peel_a_bk128<2, false><<<blocks, 64, 0, st>>>(
-              d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
-              d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
-        }
+    // Measured on GB10 sm_121a: BK=128 WARPS=4 wins -67 to -75 us on Q=3072 K=5120 and -20 us on K=1280,
+    // whereas WARPS=1/2 on rows < 2304 under-fills 48 SMs vs legacy 8-CTA/SM k_noisy_quant_sm121_impl.
+    if ((k & 127) == 0 && k > 0 && rows >= 2304) {
+      int blocks = (rows + 63) / 64;
+      if (f_other_tiled_t) {
+        k_noisy_quant_tc_peel_a_bk128<4, true><<<blocks, 128, 0, st>>>(
+            d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
+            d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
       } else {
-        int blocks = (rows + 15) / 16;
-        if (f_other_tiled_t) {
-          k_noisy_quant_tc_peel_a_bk128<1, true><<<blocks, 32, 0, st>>>(
-              d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
-              d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
-        } else {
-          k_noisy_quant_tc_peel_a_bk128<1, false><<<blocks, 32, 0, st>>>(
-              d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
-              d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
-        }
+        k_noisy_quant_tc_peel_a_bk128<4, false><<<blocks, 128, 0, st>>>(
+            d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
+            d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
       }
       return;
     }

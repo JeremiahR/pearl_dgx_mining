@@ -55,7 +55,7 @@ struct RuntimeConfig {
   int infer_decode_max_m = 12;        // skip c=4+ batched R>=16 decode to avoid latency dilation
   bool register_late_layers = false;  // L=20..39 skipped by CED during prefill (~1.05 GiB VRAM saved!)
   int infer_overlap = 1;              // 2-stream overlap policy: 0=off, 1=shape-aware (default), 2=force all (PEARL_INFER_OVERLAP)
-  bool infer_prep_hiprio = false;     // normal-priority infer_prep_st avoids L2/SM starvation on GB10 (PEARL_INFER_PREP_HIPRIO)
+  bool infer_prep_hiprio = true;      // high-priority infer_prep_st hides lean Wave-2 A-prep behind GEMMs (+131..+350 us/batch)
 };
 
 struct MiningStats {
