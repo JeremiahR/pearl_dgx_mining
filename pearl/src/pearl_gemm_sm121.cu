@@ -372,10 +372,11 @@ __device__ __forceinline__ bool digest_le_bound(const uint32_t digest[8], const 
   return true;
 }
 
-__device__ __forceinline__ void warp_copy_bytes(void* dst, const void* src, size_t nbytes, int lane) {
+__device__ __noinline__ void warp_copy_bytes(void* dst, const void* src, size_t nbytes, int lane) {
   size_t n16 = nbytes >> 4;
   uint4* d4 = reinterpret_cast<uint4*>(dst);
   const uint4* s4 = reinterpret_cast<const uint4*>(src);
+#pragma unroll 1
   for (size_t i = lane; i < n16; i += 32) {
     d4[i] = s4[i];
   }

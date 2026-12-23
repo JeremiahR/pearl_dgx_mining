@@ -53,6 +53,8 @@ struct RuntimeConfig {
   int infer_decode_stride = 2;
   int infer_decode_max_m = 12;        // skip c=4+ batched R>=16 decode to avoid latency dilation
   bool register_late_layers = false;  // L=20..39 skipped by CED during prefill (~1.05 GiB VRAM saved!)
+  bool infer_overlap = true;          // 2-stream ping-pong A-prep/GEMM overlap on infer_prep_st (PEARL_INFER_OVERLAP)
+  bool infer_prep_hiprio = true;      // high-priority infer_prep_st for zero inter-GEMM bubble (PEARL_INFER_PREP_HIPRIO)
 };
 
 struct MiningStats {
@@ -133,6 +135,32 @@ class PearlRuntime {
   bool try_infer_gemm_fp8_sum4(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
                                __nv_bfloat16* d_out_bf16, int m,
                                const __nv_bfloat16* d_sum3_part, size_t sum3_slot, cudaStream_t st);
+
+  // Descriptor for one slice in a pipelined independent-A FP8 inference batch (e.g., wo_b grouped_pq 3-4 slices).
+  struct InferFp8Slice {
+    int handle = -1;
+    const uint8_t* d_x_fp8 = nullptr;
+    const uint8_t* d_x_ue8m0 = nullptr;
+    __nv_bfloat16* d_out_bf16 = nullptr;
+    const __nv_bfloat16* d_sum3_part = nullptr;  // optional fused + part[0..2] (for wo_b final slice)
+    size_t sum3_slot = 0;
+  };
+
+  // Run a batch of `count` Pearl-mined V4 FP8 inference GEMMs sharing the exact same FP8 input
+  // (d_x_fp8, d_x_ue8m0) of shape [m, K] (e.g. wq_a+wkv [count=2] and TOA wq_b [count=4]).
+  // Runs prequant+Merkle once on `st`, then overlaps finalize+noisy_quant(slice s+1) on `infer_prep_st`
+  // with infer_gemm(slice s) on `st` via 2-slot ping-pong buffers & lightweight CUDA events (zero host sync!).
+  // Returns true iff ALL `count` slices were executed (atomic all-or-nothing pre-validation).
+  bool try_infer_gemm_fp8_shared_a_batch(const int* handles, __nv_bfloat16* const* d_outs, int count,
+                                         const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
+                                         int m, cudaStream_t st);
+
+  // Run a batch of `count` Pearl-mined V4 FP8 inference GEMMs whose FP8 inputs are already materialized
+  // in distinct buffers (e.g. wo_b grouped_pq 3-4 slices, with optional sum4 on the final slice).
+  // Overlaps prequant+Merkle+finalize+noisy_quant(slice s+1) on `infer_prep_st` with infer_gemm(slice s)
+  // on `st` via 2-slot ping-pong buffers & lightweight CUDA events (zero host sync!).
+  // Returns true iff ALL `count` slices were executed (atomic all-or-nothing pre-validation).
+  bool try_infer_gemm_fp8_pipelined(const InferFp8Slice* slices, int count, int m, cudaStream_t st);
 
   // Run Pearl-mined concatenated [w1; w3] FP8 GEMM into caller-provided BF16 scratch `d_tmp_bf16`
   // (size >= min(m, max_chunk) * (2 * n_inter) bf16 elements, e.g. MoePWs::shout), followed by

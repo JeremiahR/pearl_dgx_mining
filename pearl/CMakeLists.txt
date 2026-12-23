@@ -63,3 +63,6 @@ target_link_libraries(test_pearl_v3_e2e PRIVATE pearl_miner)
 
 add_executable(test_pearl_v4_e2e tests/test_pearl_v4_e2e.cu)
 target_link_libraries(test_pearl_v4_e2e PRIVATE pearl_miner)
+
+add_executable(bench_infer_breakdown tests/bench_infer_breakdown.cu)
+target_link_libraries(bench_infer_breakdown PRIVATE pearl_miner)

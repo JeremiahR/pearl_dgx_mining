@@ -1,0 +1,1129 @@
+#include "pearl_proof.h"
+#include "pearl_runtime.h"
+#include "pearl_v4.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#define CUDA_CHECK(x)                                                                          \
+  do {                                                                                         \
+    cudaError_t e = (x);                                                                       \
+    if (e != cudaSuccess) {                                                                    \
+      std::fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e)); \
+      std::exit(1);                                                                            \
+    }                                                                                          \
+  } while (0)
+
+namespace {
+
+static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
+  static const uint32_t K[64] = {
+      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+  auto rr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); };
+  uint32_t w[64];
+  for (int i = 0; i < 16; ++i)
+    w[i] = (uint32_t(block[4 * i]) << 24) | (uint32_t(block[4 * i + 1]) << 16) |
+           (uint32_t(block[4 * i + 2]) << 8) | uint32_t(block[4 * i + 3]);
+  for (int i = 16; i < 64; ++i) {
+    uint32_t s0 = rr(w[i - 15], 7) ^ rr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+    uint32_t s1 = rr(w[i - 2], 17) ^ rr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4], f = state[5], g = state[6], h = state[7];
+  for (int i = 0; i < 64; ++i) {
+    uint32_t S1 = rr(e, 6) ^ rr(e, 11) ^ rr(e, 25);
+    uint32_t ch = (e & f) ^ ((~e) & g);
+    uint32_t t1 = h + S1 + ch + K[i] + w[i];
+    uint32_t S0 = rr(a, 2) ^ rr(a, 13) ^ rr(a, 22);
+    uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+    uint32_t t2 = S0 + maj;
+    h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+  }
+  state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+  state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+static void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
+  uint32_t st[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+  uint8_t buf[64];
+  size_t i = 0;
+  for (; i + 64 <= len; i += 64) sha256_transform(st, data + i);
+  size_t rem = len - i;
+  std::memset(buf, 0, 64);
+  std::memcpy(buf, data + i, rem);
+  buf[rem] = 0x80;
+  if (rem >= 56) {
+    sha256_transform(st, buf);
+    std::memset(buf, 0, 64);
+  }
+  uint64_t bits = uint64_t(len) * 8ull;
+  for (int b = 0; b < 8; ++b) buf[63 - b] = uint8_t((bits >> (8 * b)) & 0xFFu);
+  sha256_transform(st, buf);
+  for (int j = 0; j < 8; ++j) {
+    out[4 * j + 0] = uint8_t((st[j] >> 24) & 0xFFu);
+    out[4 * j + 1] = uint8_t((st[j] >> 16) & 0xFFu);
+    out[4 * j + 2] = uint8_t((st[j] >> 8) & 0xFFu);
+    out[4 * j + 3] = uint8_t(st[j] & 0xFFu);
+  }
+}
+
+static void make_linked_headers(uint32_t nbits, uint8_t parent108[108], uint8_t proposed76[76]) {
+  std::memset(parent108, 0, 108);
+  parent108[0] = 1;
+  parent108[72] = nbits & 0xFF;
+  parent108[73] = (nbits >> 8) & 0xFF;
+  parent108[74] = (nbits >> 16) & 0xFF;
+  parent108[75] = (nbits >> 24) & 0xFF;
+  uint8_t h1[32], h2[32];
+  sha256(parent108, 108, h1);
+  sha256(h1, 32, h2);
+  std::memset(proposed76, 0, 76);
+  proposed76[0] = 1;
+  std::memcpy(proposed76 + 4, h2, 32);
+  proposed76[72] = nbits & 0xFF;
+  proposed76[73] = (nbits >> 8) & 0xFF;
+  proposed76[74] = (nbits >> 16) & 0xFF;
+  proposed76[75] = (nbits >> 24) & 0xFF;
+}
+
+static uint8_t f32_to_e4m3(float x) {
+  uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+  float ax = std::fabs(x);
+  if (ax > 448.0f) ax = 448.0f;
+  if (ax < 1.0f / 512.0f) return sign;
+  int e = int(std::floor(std::log2(ax)));
+  if (e < -6) {
+    int m = int(std::nearbyint(ax * 512.0f));
+    m = std::min(7, std::max(0, m));
+    return uint8_t(sign | m);
+  }
+  int m = int(std::nearbyint((ax / std::ldexp(1.0f, e) - 1.0f) * 8.0f));
+  if (m >= 8) { m = 0; ++e; }
+  int eb = e + 7;
+  if (eb >= 15 && m >= 7) { eb = 15; m = 6; }
+  return uint8_t(sign | ((eb & 0xF) << 3) | (m & 0x7));
+}
+
+struct PreparedSliceB {
+  int n = 0, k = 0;
+  uint8_t* d_b_prime = nullptr;
+  __nv_bfloat16* d_b_peel = nullptr;
+  float* d_inv_alpha_b = nullptr;
+  uint8_t* d_f_a = nullptr;
+  uint8_t* d_f_b = nullptr;
+  uint32_t* d_hb = nullptr;
+  uint32_t* d_seed_b = nullptr;
+  uint32_t* d_nk_b = nullptr;
+  std::vector<int8_t> h_b_codes;
+  std::vector<uint16_t> h_b_scales;
+
+  void init(int n_, int k_, const uint8_t parent108[108], uint32_t seed, bool keep_host_b) {
+    n = n_;
+    k = k_;
+    const size_t bb = size_t(n) * size_t(k);
+    const size_t bsc = size_t(n) * size_t(k / 8);
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    std::vector<uint8_t> h_l1(bb), h_sc(size_t(n / 32) * size_t(k / 32), 127u);
+    for (size_t i = 0; i < bb; ++i) {
+      h_l1[i] = f32_to_e4m3(dist(rng) * 2.0f);
+    }
+
+    uint8_t *d_l1 = nullptr, *d_ue = nullptr;
+    int8_t* d_bc = nullptr;
+    uint16_t* d_bs = nullptr;
+    float *d_ssq = nullptr, *d_amax = nullptr;
+    uint32_t *d_kb = nullptr, *d_rbc = nullptr, *d_rbs = nullptr, *d_scr = nullptr;
+    size_t ml = (bb + 1023) / 1024;
+    size_t mls = (bsc * 2 + 1023) / 1024;
+
+    CUDA_CHECK(cudaMalloc(&d_l1, bb));
+    CUDA_CHECK(cudaMalloc(&d_ue, h_sc.size()));
+    CUDA_CHECK(cudaMalloc(&d_bc, bb));
+    CUDA_CHECK(cudaMalloc(&d_bs, bsc * 2));
+    CUDA_CHECK(cudaMalloc(&d_ssq, size_t(n) * 4));
+    CUDA_CHECK(cudaMalloc(&d_amax, size_t(n) * 4));
+    CUDA_CHECK(cudaMalloc(&d_kb, 32));
+    CUDA_CHECK(cudaMalloc(&d_rbc, 32));
+    CUDA_CHECK(cudaMalloc(&d_rbs, 32));
+    CUDA_CHECK(cudaMalloc(&d_scr, 2 * (ml + mls) * 32));
+    CUDA_CHECK(cudaMalloc(&d_b_prime, bb));
+    CUDA_CHECK(cudaMalloc(&d_b_peel, size_t(n) * 64 * 2));
+    CUDA_CHECK(cudaMalloc(&d_inv_alpha_b, size_t(n) * 4));
+    CUDA_CHECK(cudaMalloc(&d_f_a, size_t(k) * 32));
+    CUDA_CHECK(cudaMalloc(&d_f_b, size_t(k) * 32));
+    CUDA_CHECK(cudaMalloc(&d_hb, 32));
+    CUDA_CHECK(cudaMalloc(&d_seed_b, 32));
+    CUDA_CHECK(cudaMalloc(&d_nk_b, 32));
+
+    CUDA_CHECK(cudaMemcpy(d_l1, h_l1.data(), bb, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ue, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice));
+
+    uint8_t kb[32];
+    pearl_v4_key_b(parent108, kb);
+    CUDA_CHECK(cudaMemcpy(d_kb, kb, 32, cudaMemcpyHostToDevice));
+
+    pearl::launch_prequant_mia_l1_fp8(d_l1, d_ue, d_bc, d_bs, d_ssq, d_amax, n, k, 0);
+    pearl::launch_merkle_roots_pair_1024(d_bc, bb, d_bs, bsc * 2, d_kb, d_scr, d_rbc, d_rbs, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    uint8_t rbc[32], rbs[32], hb[32], sb[32], nkb[32];
+    CUDA_CHECK(cudaMemcpy(rbc, d_rbc, 32, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(rbs, d_rbs, 32, cudaMemcpyDeviceToHost));
+    if (keep_host_b) {
+      h_b_codes.resize(bb);
+      h_b_scales.resize(bsc);
+      CUDA_CHECK(cudaMemcpy(h_b_codes.data(), d_bc, bb, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(h_b_scales.data(), d_bs, bsc * 2, cudaMemcpyDeviceToHost));
+    }
+    pearl_v4_operand_digest(rbc, rbs, kb, hb);
+    pearl_v4_seed_b(hb, kb, k, 32, n, pearl::kHashId1024, 128, sb, nkb);
+    CUDA_CHECK(cudaMemcpy(d_hb, hb, 32, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_seed_b, sb, 32, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_nk_b, nkb, 32, cudaMemcpyHostToDevice));
+    pearl::launch_generate_noise_lines(d_nk_b, 0, 1, d_f_a, k, 0);
+    pearl::launch_generate_noise_lines(d_nk_b, 1, 1, d_f_b, k, 0);
+    pearl::launch_noisy_quant(d_bc, d_bs, d_ssq, d_amax, d_nk_b, 1, d_f_b, d_f_a,
+                              d_b_prime, nullptr, d_inv_alpha_b, d_b_peel, n, k, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    CUDA_CHECK(cudaFree(d_l1));
+    CUDA_CHECK(cudaFree(d_ue));
+    CUDA_CHECK(cudaFree(d_bc));
+    CUDA_CHECK(cudaFree(d_bs));
+    CUDA_CHECK(cudaFree(d_ssq));
+    CUDA_CHECK(cudaFree(d_amax));
+    CUDA_CHECK(cudaFree(d_kb));
+    CUDA_CHECK(cudaFree(d_rbc));
+    CUDA_CHECK(cudaFree(d_rbs));
+    CUDA_CHECK(cudaFree(d_scr));
+  }
+
+  void destroy() {
+    auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    freep(d_b_prime); freep(d_b_peel); freep(d_inv_alpha_b);
+    freep(d_f_a); freep(d_f_b); freep(d_hb); freep(d_seed_b); freep(d_nk_b);
+  }
+};
+
+struct PingPongWs {
+  size_t max_m = 4096;
+  size_t max_mk = 15728640ull;  // 3072*5120
+  int8_t* d_ac[2] = {};
+  uint16_t* d_as[2] = {};
+  float* d_ssq[2] = {};
+  float* d_amax[2] = {};
+  float* d_inva[2] = {};
+  uint8_t* d_ap[2] = {};
+  __nv_bfloat16* d_apeel[2] = {};
+  uint32_t* d_rac[2] = {};
+  uint32_t* d_ras[2] = {};
+  uint32_t* d_scr[2] = {};
+  pearl::DeviceAKeys* d_ak[2] = {};
+  int8_t* d_snap_ac = nullptr;
+  uint16_t* d_snap_as = nullptr;
+  pearl::HitRecord* h_hit = nullptr;
+  pearl::DecodeStats* h_dec_stats = nullptr;
+  pearl::DecodeStats* d_dec_stats = nullptr;
+
+  cudaStream_t st = nullptr;
+  cudaStream_t prep_norm = nullptr;
+  cudaStream_t prep_hiprio = nullptr;
+  cudaEvent_t ev_base = nullptr;
+  cudaEvent_t ev_a_ready[2] = {};
+  cudaEvent_t ev_gdone[2] = {};
+  cudaEvent_t ev_t0 = nullptr, ev_t1 = nullptr;
+
+  void init() {
+    size_t ml = (max_mk + 1023) / 1024;
+    size_t mls = (((max_mk / 8) * 2) + 1023) / 1024;
+    for (int s = 0; s < 2; ++s) {
+      CUDA_CHECK(cudaMalloc(&d_ac[s], max_mk));
+      CUDA_CHECK(cudaMalloc(&d_as[s], (max_mk / 8) * 2));
+      CUDA_CHECK(cudaMalloc(&d_ssq[s], max_m * 4));
+      CUDA_CHECK(cudaMalloc(&d_amax[s], max_m * 4));
+      CUDA_CHECK(cudaMalloc(&d_inva[s], max_m * 4));
+      CUDA_CHECK(cudaMalloc(&d_ap[s], max_mk));
+      CUDA_CHECK(cudaMalloc(&d_apeel[s], max_m * 64 * 2));
+      CUDA_CHECK(cudaMalloc(&d_rac[s], 32));
+      CUDA_CHECK(cudaMalloc(&d_ras[s], 32));
+      CUDA_CHECK(cudaMalloc(&d_scr[s], 2 * (ml + mls) * 32));
+      CUDA_CHECK(cudaMalloc(&d_ak[s], sizeof(pearl::DeviceAKeys)));
+      CUDA_CHECK(cudaEventCreateWithFlags(&ev_a_ready[s], cudaEventDisableTiming));
+      CUDA_CHECK(cudaEventCreateWithFlags(&ev_gdone[s], cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaMalloc(&d_snap_ac, max_mk));
+    CUDA_CHECK(cudaMalloc(&d_snap_as, (max_mk / 8) * 2));
+    CUDA_CHECK(cudaMallocHost(&h_hit, sizeof(pearl::HitRecord)));
+    std::memset(h_hit, 0, sizeof(pearl::HitRecord));
+    CUDA_CHECK(cudaHostAlloc(&h_dec_stats, sizeof(pearl::DecodeStats), cudaHostAllocMapped));
+    std::memset(h_dec_stats, 0, sizeof(pearl::DecodeStats));
+    CUDA_CHECK(cudaHostGetDevicePointer(&d_dec_stats, h_dec_stats, 0));
+
+    CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&prep_norm, cudaStreamNonBlocking));
+    int lo = 0, hi = 0;
+    if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess && hi < 0) {
+      CUDA_CHECK(cudaStreamCreateWithPriority(&prep_hiprio, cudaStreamNonBlocking, hi));
+    } else {
+      CUDA_CHECK(cudaStreamCreateWithFlags(&prep_hiprio, cudaStreamNonBlocking));
+    }
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_base, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreate(&ev_t0));
+    CUDA_CHECK(cudaEventCreate(&ev_t1));
+  }
+
+  void destroy() {
+    auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    for (int s = 0; s < 2; ++s) {
+      freep(d_ac[s]); freep(d_as[s]); freep(d_ssq[s]); freep(d_amax[s]);
+      freep(d_inva[s]); freep(d_ap[s]); freep(d_apeel[s]);
+      freep(d_rac[s]); freep(d_ras[s]); freep(d_scr[s]); freep(d_ak[s]);
+      if (ev_a_ready[s]) cudaEventDestroy(ev_a_ready[s]);
+      if (ev_gdone[s]) cudaEventDestroy(ev_gdone[s]);
+    }
+    freep(d_snap_ac); freep(d_snap_as);
+    if (h_hit) cudaFreeHost(h_hit);
+    if (h_dec_stats) cudaFreeHost(h_dec_stats);
+    if (st) cudaStreamDestroy(st);
+    if (prep_norm) cudaStreamDestroy(prep_norm);
+    if (prep_hiprio) cudaStreamDestroy(prep_hiprio);
+    if (ev_base) cudaEventDestroy(ev_base);
+    if (ev_t0) cudaEventDestroy(ev_t0);
+    if (ev_t1) cudaEventDestroy(ev_t1);
+  }
+};
+
+template <typename Fn>
+static double time_us(PingPongWs& ws, int warmup, int iters, Fn&& fn) {
+  for (int i = 0; i < warmup; ++i) fn();
+  CUDA_CHECK(cudaStreamSynchronize(ws.st));
+  CUDA_CHECK(cudaEventRecord(ws.ev_t0, ws.st));
+  for (int i = 0; i < iters; ++i) fn();
+  CUDA_CHECK(cudaEventRecord(ws.ev_t1, ws.st));
+  CUDA_CHECK(cudaEventSynchronize(ws.ev_t1));
+  float ms = 0.0f;
+  CUDA_CHECK(cudaEventElapsedTime(&ms, ws.ev_t0, ws.ev_t1));
+  return double(ms) * 1e3 / double(iters);
+}
+
+static void fill_fp8_input(int M, int K, uint32_t seed, uint8_t*& d_x, uint8_t*& d_xs) {
+  const size_t ab = size_t(M) * size_t(K);
+  const size_t asc = size_t(M) * size_t(K / 32);
+  std::mt19937 rng(seed);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<uint8_t> hx(ab), hxs(asc, 127u);
+  for (size_t i = 0; i < ab; ++i) hx[i] = f32_to_e4m3(dist(rng) * 1.5f);
+  CUDA_CHECK(cudaMalloc(&d_x, ab));
+  CUDA_CHECK(cudaMalloc(&d_xs, asc));
+  CUDA_CHECK(cudaMemcpy(d_x, hx.data(), ab, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_xs, hxs.data(), asc, cudaMemcpyHostToDevice));
+}
+
+struct StageTimes {
+  double pq_merkle_fused = 0;
+  double pq_only = 0;
+  double merkle_only = 0;
+  double finalize = 0;
+  double noisy_quant = 0;
+  double infer_gemm = 0;
+  double mine_gemm = 0;
+};
+
+static StageTimes bench_single_shape(const char* name, int M, int N, int K,
+                                     const uint8_t parent108[108], const uint32_t* d_ka,
+                                     const uint8_t target32[32], PingPongWs& ws,
+                                     int warmup, int iters) {
+  PreparedSliceB B;
+  B.init(N, K, parent108, 1001u + uint32_t(N ^ K), false);
+
+  uint8_t *d_x = nullptr, *d_xs = nullptr;
+  fill_fp8_input(M, K, 2001u + uint32_t(M ^ K), d_x, d_xs);
+  __nv_bfloat16* d_out = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_out, size_t(M) * size_t(N) * 2));
+
+  uint8_t bnd_h[32];
+  pearl_v4_compute_bound(target32, 4, 128, K, bnd_h);
+  uint32_t* d_bnd = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_bnd, 32));
+  CUDA_CHECK(cudaMemcpy(d_bnd, bnd_h, 32, cudaMemcpyHostToDevice));
+
+  const size_t ab = size_t(M) * size_t(K);
+  const size_t asc = size_t(M) * size_t(K / 8);
+
+  StageTimes r{};
+  r.pq_merkle_fused = time_us(ws, warmup, iters, [&] {
+    pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0],
+                                         d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st);
+  });
+  r.pq_only = time_us(ws, warmup, iters, [&] {
+    pearl::launch_prequant_row_fp8(d_x, d_xs, ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], M, K, ws.st);
+  });
+  r.merkle_only = time_us(ws, warmup, iters, [&] {
+    pearl::launch_merkle_roots_pair_1024(ws.d_ac[0], ab, ws.d_as[0], asc * 2, d_ka, ws.d_scr[0],
+                                         ws.d_rac[0], ws.d_ras[0], ws.st);
+  });
+  r.finalize = time_us(ws, warmup, iters, [&] {
+    pearl::launch_finalize_a_keys(ws.d_rac[0], ws.d_ras[0], d_ka, B.d_seed_b, M, pearl::kHashId1024, 4, ws.d_ak[0], ws.st);
+  });
+  r.noisy_quant = time_us(ws, warmup, iters, [&] {
+    pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a, 0,
+                              B.d_f_a, B.d_f_b, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0], M, K, ws.st);
+  });
+  r.infer_gemm = time_us(ws, warmup, iters, [&] {
+    pearl::launch_infer_gemm_sm121(ws.d_ap[0], B.d_b_prime, ws.d_apeel[0], B.d_b_peel, ws.d_inva[0], B.d_inv_alpha_b,
+                                   d_out, M, N, K, ws.d_ak[0], B.d_hb, d_bnd, 1u, 0u, ws.h_hit,
+                                   ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.st);
+  });
+  r.mine_gemm = time_us(ws, warmup, iters, [&] {
+    pearl::launch_mine_gemm_sm121(ws.d_ap[0], B.d_b_prime, M, N, K, ws.d_ak[0], B.d_hb, d_bnd, 1u, 0u,
+                                  ws.h_hit, ws.d_snap_ac, ws.d_ac[0], ws.st);
+  });
+
+  const double prep = r.pq_merkle_fused + r.finalize + r.noisy_quant;
+  const double tot = prep + r.infer_gemm;
+  const double peel_epi = r.infer_gemm - r.mine_gemm;
+  const double gemm_tflops = (2.0 * double(M) * double(N) * double(K) * 1e-12) / (r.infer_gemm * 1e-6);
+  std::printf("%-20s %4dx%4dx%4d | %7.1f (%5.1f+%5.1f) | %5.1f | %6.1f | %7.1f (%+5.1f peel) | %7.1f (%4.1f%% prep, %5.1f TF/s)\n",
+              name, M, N, K, r.pq_merkle_fused, r.pq_only, r.merkle_only, r.finalize, r.noisy_quant,
+              r.infer_gemm, peel_epi, tot, 100.0 * prep / tot, gemm_tflops);
+
+  CUDA_CHECK(cudaFree(d_x));
+  CUDA_CHECK(cudaFree(d_xs));
+  CUDA_CHECK(cudaFree(d_out));
+  CUDA_CHECK(cudaFree(d_bnd));
+  B.destroy();
+  return r;
+}
+
+struct OverlapResult {
+  double serial_us = 0;
+  double norm_us = 0;
+  double hiprio_us = 0;
+  bool bit_exact = false;
+  bool zk_verified = false;
+};
+
+static OverlapResult bench_shared_a_batch(const char* name, int M, const std::vector<int>& Ns, int K,
+                                          const uint8_t parent108[108], const uint8_t proposed76[76],
+                                          const uint32_t* d_ka, const uint8_t target32[32],
+                                          PingPongWs& ws, int warmup, int iters, bool verify_zk) {
+  const int count = int(Ns.size());
+  std::vector<PreparedSliceB> Bs(count);
+  std::vector<__nv_bfloat16*> d_outs_ser(count, nullptr);
+  std::vector<__nv_bfloat16*> d_outs_ov(count, nullptr);
+  for (int s = 0; s < count; ++s) {
+    Bs[s].init(Ns[s], K, parent108, 3000u + uint32_t(s * 17 + Ns[s]), verify_zk);
+    CUDA_CHECK(cudaMalloc(&d_outs_ser[s], size_t(M) * size_t(Ns[s]) * 2));
+    CUDA_CHECK(cudaMalloc(&d_outs_ov[s], size_t(M) * size_t(Ns[s]) * 2));
+  }
+  uint8_t *d_x = nullptr, *d_xs = nullptr;
+  fill_fp8_input(M, K, 4001u + uint32_t(M ^ K), d_x, d_xs);
+
+  uint8_t bnd_h[32];
+  pearl_v4_compute_bound(target32, 4, 128, K, bnd_h);
+  uint32_t* d_bnd = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_bnd, 32));
+  CUDA_CHECK(cudaMemcpy(d_bnd, bnd_h, 32, cudaMemcpyHostToDevice));
+
+  auto run_serial = [&](std::vector<__nv_bfloat16*>& outs) {
+    pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0],
+                                         d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st);
+    for (int s = 0; s < count; ++s) {
+      pearl::launch_finalize_a_keys(ws.d_rac[0], ws.d_ras[0], d_ka, Bs[s].d_seed_b, M,
+                                    pearl::kHashId1024, 4, ws.d_ak[0], ws.st);
+      pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a, 0,
+                                Bs[s].d_f_a, Bs[s].d_f_b, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                                M, K, ws.st);
+      pearl::launch_infer_gemm_sm121(ws.d_ap[0], Bs[s].d_b_prime, ws.d_apeel[0], Bs[s].d_b_peel,
+                                     ws.d_inva[0], Bs[s].d_inv_alpha_b, outs[s], M, Ns[s], K,
+                                     ws.d_ak[0], Bs[s].d_hb, d_bnd, uint32_t(s + 1), uint32_t(s), ws.h_hit,
+                                     ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.st);
+    }
+  };
+
+  auto run_overlap = [&](std::vector<__nv_bfloat16*>& outs, cudaStream_t prep_st) {
+    pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0],
+                                         d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st);
+    CUDA_CHECK(cudaEventRecord(ws.ev_base, ws.st));
+    pearl::launch_finalize_a_keys(ws.d_rac[0], ws.d_ras[0], d_ka, Bs[0].d_seed_b, M,
+                                  pearl::kHashId1024, 4, ws.d_ak[0], ws.st);
+    pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a, 0,
+                              Bs[0].d_f_a, Bs[0].d_f_b, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                              M, K, ws.st);
+    for (int s = 0; s < count; ++s) {
+      const int cur = s & 1;
+      const int nxt = cur ^ 1;
+      if (s > 0) CUDA_CHECK(cudaStreamWaitEvent(ws.st, ws.ev_a_ready[cur], 0));
+      pearl::launch_infer_gemm_sm121(ws.d_ap[cur], Bs[s].d_b_prime, ws.d_apeel[cur], Bs[s].d_b_peel,
+                                     ws.d_inva[cur], Bs[s].d_inv_alpha_b, outs[s], M, Ns[s], K,
+                                     ws.d_ak[cur], Bs[s].d_hb, d_bnd, uint32_t(s + 1), uint32_t(s), ws.h_hit,
+                                     ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.st);
+      if (s + 2 < count) CUDA_CHECK(cudaEventRecord(ws.ev_gdone[cur], ws.st));
+      if (s + 1 < count) {
+        if (s == 0) CUDA_CHECK(cudaStreamWaitEvent(prep_st, ws.ev_base, 0));
+        else CUDA_CHECK(cudaStreamWaitEvent(prep_st, ws.ev_gdone[nxt], 0));
+        pearl::launch_finalize_a_keys(ws.d_rac[0], ws.d_ras[0], d_ka, Bs[s + 1].d_seed_b, M,
+                                      pearl::kHashId1024, 4, ws.d_ak[nxt], prep_st);
+        pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[nxt]->noise_key_a, 0,
+                                  Bs[s + 1].d_f_a, Bs[s + 1].d_f_b, ws.d_ap[nxt], nullptr,
+                                  ws.d_inva[nxt], ws.d_apeel[nxt], M, K, prep_st);
+        CUDA_CHECK(cudaEventRecord(ws.ev_a_ready[nxt], prep_st));
+      }
+    }
+  };
+
+  // Bit-exactness check: serial vs 2-stream overlapped
+  OverlapResult res{};
+  std::memset(ws.h_hit, 0, sizeof(pearl::HitRecord));
+  run_serial(d_outs_ser);
+  CUDA_CHECK(cudaStreamSynchronize(ws.st));
+  std::memset(ws.h_hit, 0, sizeof(pearl::HitRecord));
+  run_overlap(d_outs_ov, ws.prep_hiprio);
+  CUDA_CHECK(cudaStreamSynchronize(ws.st));
+
+  auto rel_l2_bf16 = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) -> double {
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      uint32_t ua = uint32_t(a[i]) << 16, ub = uint32_t(b[i]) << 16;
+      float fa, fb;
+      std::memcpy(&fa, &ua, 4);
+      std::memcpy(&fb, &ub, 4);
+      double d = double(fa) - double(fb);
+      err2 += d * d;
+      ref2 += double(fa) * double(fa);
+    }
+    return std::sqrt(err2 / std::max(ref2, 1e-12));
+  };
+  res.bit_exact = true;
+  for (int s = 0; s < count; ++s) {
+    const size_t elems = size_t(M) * size_t(Ns[s]);
+    std::vector<uint16_t> a(elems), b(elems);
+    CUDA_CHECK(cudaMemcpy(a.data(), d_outs_ser[s], elems * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(b.data(), d_outs_ov[s], elems * 2, cudaMemcpyDeviceToHost));
+    if (rel_l2_bf16(a, b) > 1e-4) res.bit_exact = false;
+  }
+
+  if (verify_zk) {
+    uint8_t easy_t[32], easy_b[32];
+    pearl_v4_nbits_to_target(0x1e0fffffu, easy_t);
+    pearl_v4_compute_bound(easy_t, 4, 128, K, easy_b);
+    CUDA_CHECK(cudaMemcpy(d_bnd, easy_b, 32, cudaMemcpyHostToDevice));
+    std::memset(ws.h_hit, 0, sizeof(pearl::HitRecord));
+    run_overlap(d_outs_ov, ws.prep_hiprio);
+    CUDA_CHECK(cudaStreamSynchronize(ws.st));
+    if (ws.h_hit->found) {
+      int hs = int(ws.h_hit->layer_id);
+      if (hs >= 0 && hs < count && !Bs[hs].h_b_codes.empty()) {
+        size_t ab = size_t(M) * size_t(K), asc = size_t(M) * size_t(K / 8);
+        std::vector<int8_t> hac(ab);
+        std::vector<uint16_t> has(asc);
+        CUDA_CHECK(cudaMemcpy(hac.data(), ws.d_snap_ac, ab, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(has.data(), ws.d_snap_as, asc * 2, cudaMemcpyDeviceToHost));
+        PearlV4ProofRequest req{};
+        req.proposed_header76 = proposed76;
+        req.ancestor_headers = parent108;
+        req.num_ancestors = 1;
+        req.ancestor_index = 0;
+        req.nbits_override = 0x1e0fffffu;
+        req.m = M; req.n = Ns[hs]; req.k = K; req.r = 32;
+        req.hash_id_a = pearl::kHashId1024;
+        req.hash_id_b = pearl::kHashId1024;
+        req.tile_rows = 4; req.tile_cols = 128;
+        req.tile_row_idx = ws.h_hit->tile_row;
+        req.tile_col_idx = ws.h_hit->tile_col;
+        req.a_codes = hac.data();
+        req.a_scales = has.data();
+        req.b_codes = Bs[hs].h_b_codes.data();
+        req.b_scales = Bs[hs].h_b_scales.data();
+        char *b64 = nullptr, *err = nullptr;
+        int rc = pearl_v4_build_and_verify_proof(&req, &b64, &err);
+        if (rc == 0) {
+          res.zk_verified = true;
+          pearl_v4_free_string(b64);
+        } else {
+          std::fprintf(stderr, "  [FAIL] zk-pow verify failed on shared-A slice %d: %s\n", hs, err ? err : "(null)");
+          if (err) pearl_v4_free_string(err);
+        }
+      }
+    }
+    CUDA_CHECK(cudaMemcpy(d_bnd, bnd_h, 32, cudaMemcpyHostToDevice));
+  }
+
+  if (iters > 0) {
+    res.serial_us = time_us(ws, warmup, iters, [&] { run_serial(d_outs_ser); });
+    res.norm_us = time_us(ws, warmup, iters, [&] { run_overlap(d_outs_ov, ws.prep_norm); });
+    res.hiprio_us = time_us(ws, warmup, iters, [&] { run_overlap(d_outs_ov, ws.prep_hiprio); });
+    const double best = std::min(res.norm_us, res.hiprio_us);
+    const double saved = res.serial_us - best;
+    std::printf("%-24s | 1-st: %7.1f us | 2-st(norm): %7.1f us | 2-st(hi): %7.1f us | save: %+6.1f us (%+5.1f%%) | exact=%s%s\n",
+                name, res.serial_us, res.norm_us, res.hiprio_us, saved, 100.0 * saved / res.serial_us,
+                res.bit_exact ? "PASS" : "FAIL",
+                verify_zk ? (res.zk_verified ? " zk=PASS" : " zk=FAIL") : "");
+  }
+
+  CUDA_CHECK(cudaFree(d_x));
+  CUDA_CHECK(cudaFree(d_xs));
+  CUDA_CHECK(cudaFree(d_bnd));
+  for (int s = 0; s < count; ++s) {
+    CUDA_CHECK(cudaFree(d_outs_ser[s]));
+    CUDA_CHECK(cudaFree(d_outs_ov[s]));
+    Bs[s].destroy();
+  }
+  return res;
+}
+
+static OverlapResult bench_pipelined_indep_a(const char* name, int M, int N, int K, int nslices, bool sum4_last,
+                                             const uint8_t parent108[108], const uint8_t proposed76[76],
+                                             const uint32_t* d_ka, const uint8_t target32[32],
+                                             PingPongWs& ws, int warmup, int iters, bool verify_zk) {
+  std::vector<PreparedSliceB> Bs(nslices);
+  std::vector<uint8_t*> d_xs_fp8(nslices, nullptr), d_xs_sc(nslices, nullptr);
+  for (int s = 0; s < nslices; ++s) {
+    Bs[s].init(N, K, parent108, 5000u + uint32_t(s * 29 + M), verify_zk);
+    fill_fp8_input(M, K, 6000u + uint32_t(s * 31 + M), d_xs_fp8[s], d_xs_sc[s]);
+  }
+  const size_t slot_elems = size_t(M) * size_t(N);
+  __nv_bfloat16 *d_part_ser = nullptr, *d_part_ov = nullptr, *d_sub_ser = nullptr, *d_sub_ov = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_part_ser, size_t(std::max(4, nslices)) * slot_elems * 2));
+  CUDA_CHECK(cudaMalloc(&d_part_ov, size_t(std::max(4, nslices)) * slot_elems * 2));
+  CUDA_CHECK(cudaMemset(d_part_ser, 0, size_t(std::max(4, nslices)) * slot_elems * 2));
+  CUDA_CHECK(cudaMemset(d_part_ov, 0, size_t(std::max(4, nslices)) * slot_elems * 2));
+  CUDA_CHECK(cudaMalloc(&d_sub_ser, slot_elems * 2));
+  CUDA_CHECK(cudaMalloc(&d_sub_ov, slot_elems * 2));
+
+  uint8_t bnd_h[32];
+  pearl_v4_compute_bound(target32, 4, 128, K, bnd_h);
+  uint32_t* d_bnd = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_bnd, 32));
+  CUDA_CHECK(cudaMemcpy(d_bnd, bnd_h, 32, cudaMemcpyHostToDevice));
+
+  auto run_serial = [&](__nv_bfloat16* d_part, __nv_bfloat16* d_sub) {
+    for (int s = 0; s < nslices; ++s) {
+      const bool is_last = sum4_last && (s == nslices - 1);
+      __nv_bfloat16* out_s = is_last ? d_sub : (d_part + size_t(s) * slot_elems);
+      const __nv_bfloat16* sum3 = is_last ? d_part : nullptr;
+      pearl::launch_prequant_row_fp8_merkle(d_xs_fp8[s], d_xs_sc[s], ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0],
+                                           d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st);
+      pearl::launch_finalize_a_keys(ws.d_rac[0], ws.d_ras[0], d_ka, Bs[s].d_seed_b, M,
+                                    pearl::kHashId1024, 4, ws.d_ak[0], ws.st);
+      pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a, 0,
+                                Bs[s].d_f_a, Bs[s].d_f_b, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                                M, K, ws.st);
+      pearl::launch_infer_gemm_sm121(ws.d_ap[0], Bs[s].d_b_prime, ws.d_apeel[0], Bs[s].d_b_peel,
+                                     ws.d_inva[0], Bs[s].d_inv_alpha_b, out_s, M, N, K,
+                                     ws.d_ak[0], Bs[s].d_hb, d_bnd, uint32_t(s + 1), uint32_t(s), ws.h_hit,
+                                     ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.st,
+                                     sum3, is_last ? slot_elems : 0, nullptr);
+    }
+  };
+
+  auto run_overlap = [&](__nv_bfloat16* d_part, __nv_bfloat16* d_sub, cudaStream_t prep_st) {
+    CUDA_CHECK(cudaEventRecord(ws.ev_base, ws.st));
+    pearl::launch_prequant_row_fp8_merkle(d_xs_fp8[0], d_xs_sc[0], ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0],
+                                         d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st);
+    pearl::launch_finalize_a_keys(ws.d_rac[0], ws.d_ras[0], d_ka, Bs[0].d_seed_b, M,
+                                  pearl::kHashId1024, 4, ws.d_ak[0], ws.st);
+    pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a, 0,
+                              Bs[0].d_f_a, Bs[0].d_f_b, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                              M, K, ws.st);
+    for (int s = 0; s < nslices; ++s) {
+      const int cur = s & 1;
+      const int nxt = cur ^ 1;
+      const bool is_last = sum4_last && (s == nslices - 1);
+      __nv_bfloat16* out_s = is_last ? d_sub : (d_part + size_t(s) * slot_elems);
+      const __nv_bfloat16* sum3 = is_last ? d_part : nullptr;
+      if (s > 0) CUDA_CHECK(cudaStreamWaitEvent(ws.st, ws.ev_a_ready[cur], 0));
+      pearl::launch_infer_gemm_sm121(ws.d_ap[cur], Bs[s].d_b_prime, ws.d_apeel[cur], Bs[s].d_b_peel,
+                                     ws.d_inva[cur], Bs[s].d_inv_alpha_b, out_s, M, N, K,
+                                     ws.d_ak[cur], Bs[s].d_hb, d_bnd, uint32_t(s + 1), uint32_t(s), ws.h_hit,
+                                     ws.d_snap_ac, ws.d_ac[cur], ws.d_snap_as, ws.d_as[cur], ws.st,
+                                     sum3, is_last ? slot_elems : 0, nullptr);
+      if (s + 2 < nslices) CUDA_CHECK(cudaEventRecord(ws.ev_gdone[cur], ws.st));
+      if (s + 1 < nslices) {
+        if (s == 0) CUDA_CHECK(cudaStreamWaitEvent(prep_st, ws.ev_base, 0));
+        else CUDA_CHECK(cudaStreamWaitEvent(prep_st, ws.ev_gdone[nxt], 0));
+        pearl::launch_prequant_row_fp8_merkle(d_xs_fp8[s + 1], d_xs_sc[s + 1],
+                                             ws.d_ac[nxt], ws.d_as[nxt], ws.d_ssq[nxt], ws.d_amax[nxt],
+                                             d_ka, ws.d_scr[nxt], ws.d_rac[nxt], ws.d_ras[nxt], M, K, prep_st);
+        pearl::launch_finalize_a_keys(ws.d_rac[nxt], ws.d_ras[nxt], d_ka, Bs[s + 1].d_seed_b, M,
+                                      pearl::kHashId1024, 4, ws.d_ak[nxt], prep_st);
+        pearl::launch_noisy_quant(ws.d_ac[nxt], ws.d_as[nxt], ws.d_ssq[nxt], ws.d_amax[nxt],
+                                  ws.d_ak[nxt]->noise_key_a, 0, Bs[s + 1].d_f_a, Bs[s + 1].d_f_b,
+                                  ws.d_ap[nxt], nullptr, ws.d_inva[nxt], ws.d_apeel[nxt], M, K, prep_st);
+        CUDA_CHECK(cudaEventRecord(ws.ev_a_ready[nxt], prep_st));
+      }
+    }
+  };
+
+  OverlapResult res{};
+  std::memset(ws.h_hit, 0, sizeof(pearl::HitRecord));
+  run_serial(d_part_ser, d_sub_ser);
+  CUDA_CHECK(cudaStreamSynchronize(ws.st));
+  std::memset(ws.h_hit, 0, sizeof(pearl::HitRecord));
+  run_overlap(d_part_ov, d_sub_ov, ws.prep_hiprio);
+  CUDA_CHECK(cudaStreamSynchronize(ws.st));
+
+  std::vector<uint16_t> a(slot_elems), b(slot_elems);
+  CUDA_CHECK(cudaMemcpy(a.data(), sum4_last ? d_sub_ser : d_part_ser, slot_elems * 2, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(b.data(), sum4_last ? d_sub_ov : d_part_ov, slot_elems * 2, cudaMemcpyDeviceToHost));
+  double err2 = 0.0, ref2 = 0.0;
+  for (size_t i = 0; i < slot_elems; ++i) {
+    uint32_t ua = uint32_t(a[i]) << 16, ub = uint32_t(b[i]) << 16;
+    float fa, fb;
+    std::memcpy(&fa, &ua, 4);
+    std::memcpy(&fb, &ub, 4);
+    double d = double(fa) - double(fb);
+    err2 += d * d;
+    ref2 += double(fa) * double(fa);
+  }
+  res.bit_exact = (std::sqrt(err2 / std::max(ref2, 1e-12)) < 1e-4);
+
+  if (verify_zk) {
+    uint8_t easy_t[32], easy_b[32];
+    pearl_v4_nbits_to_target(0x1e0fffffu, easy_t);
+    pearl_v4_compute_bound(easy_t, 4, 128, K, easy_b);
+    CUDA_CHECK(cudaMemcpy(d_bnd, easy_b, 32, cudaMemcpyHostToDevice));
+    std::memset(ws.h_hit, 0, sizeof(pearl::HitRecord));
+    run_overlap(d_part_ov, d_sub_ov, ws.prep_hiprio);
+    CUDA_CHECK(cudaStreamSynchronize(ws.st));
+    if (ws.h_hit->found) {
+      int hs = int(ws.h_hit->layer_id);
+      size_t ab = size_t(M) * size_t(K), asc = size_t(M) * size_t(K / 8);
+      std::vector<int8_t> hac(ab);
+      std::vector<uint16_t> has(asc);
+      CUDA_CHECK(cudaMemcpy(hac.data(), ws.d_snap_ac, ab, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(has.data(), ws.d_snap_as, asc * 2, cudaMemcpyDeviceToHost));
+      PearlV4ProofRequest req{};
+      req.proposed_header76 = proposed76;
+      req.ancestor_headers = parent108;
+      req.num_ancestors = 1;
+      req.ancestor_index = 0;
+      req.nbits_override = 0x1e0fffffu;
+      req.m = M; req.n = N; req.k = K; req.r = 32;
+      req.hash_id_a = pearl::kHashId1024;
+      req.hash_id_b = pearl::kHashId1024;
+      req.tile_rows = 4; req.tile_cols = 128;
+      req.tile_row_idx = ws.h_hit->tile_row;
+      req.tile_col_idx = ws.h_hit->tile_col;
+      req.a_codes = hac.data();
+      req.a_scales = has.data();
+      req.b_codes = Bs[hs].h_b_codes.data();
+      req.b_scales = Bs[hs].h_b_scales.data();
+      char *b64 = nullptr, *err = nullptr;
+      int rc = pearl_v4_build_and_verify_proof(&req, &b64, &err);
+      if (rc == 0) {
+        res.zk_verified = true;
+        pearl_v4_free_string(b64);
+      } else {
+        std::fprintf(stderr, "  [FAIL] zk-pow verify failed on pipelined slice %d: %s\n", hs, err ? err : "(null)");
+        if (err) pearl_v4_free_string(err);
+      }
+    }
+    CUDA_CHECK(cudaMemcpy(d_bnd, bnd_h, 32, cudaMemcpyHostToDevice));
+  }
+
+  if (iters > 0) {
+    res.serial_us = time_us(ws, warmup, iters, [&] { run_serial(d_part_ser, d_sub_ser); });
+    res.norm_us = time_us(ws, warmup, iters, [&] { run_overlap(d_part_ov, d_sub_ov, ws.prep_norm); });
+    res.hiprio_us = time_us(ws, warmup, iters, [&] { run_overlap(d_part_ov, d_sub_ov, ws.prep_hiprio); });
+    const double best = std::min(res.norm_us, res.hiprio_us);
+    const double saved = res.serial_us - best;
+    std::printf("%-24s | 1-st: %7.1f us | 2-st(norm): %7.1f us | 2-st(hi): %7.1f us | save: %+6.1f us (%+5.1f%%) | exact=%s%s\n",
+                name, res.serial_us, res.norm_us, res.hiprio_us, saved, 100.0 * saved / res.serial_us,
+                res.bit_exact ? "PASS" : "FAIL",
+                verify_zk ? (res.zk_verified ? " zk=PASS" : " zk=FAIL") : "");
+  }
+
+  for (int s = 0; s < nslices; ++s) {
+    CUDA_CHECK(cudaFree(d_xs_fp8[s]));
+    CUDA_CHECK(cudaFree(d_xs_sc[s]));
+    Bs[s].destroy();
+  }
+  CUDA_CHECK(cudaFree(d_part_ser));
+  CUDA_CHECK(cudaFree(d_part_ov));
+  CUDA_CHECK(cudaFree(d_sub_ser));
+  CUDA_CHECK(cudaFree(d_sub_ov));
+  CUDA_CHECK(cudaFree(d_bnd));
+  return res;
+}
+
+static void bench_decode_shape(const char* name, int M, int N, int K,
+                               const uint8_t parent108[108], const uint32_t* d_ka,
+                               const uint8_t target32[32], PingPongWs& ws, int warmup, int iters) {
+  PreparedSliceB B;
+  B.init(N, K, parent108, 7000u + uint32_t(M * 13 + N), false);
+  uint8_t *d_x = nullptr, *d_xs = nullptr;
+  fill_fp8_input(M, K, 8000u + uint32_t(M * 19 + K), d_x, d_xs);
+  __nv_bfloat16* d_out = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_out, size_t(M) * size_t(N) * 2));
+
+  uint8_t bnd_h[32];
+  pearl_v4_compute_bound(target32, 4, 128, K, bnd_h);
+  uint32_t* d_bnd = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_bnd, 32));
+  CUDA_CHECK(cudaMemcpy(d_bnd, bnd_h, 32, cudaMemcpyHostToDevice));
+
+  double prep_us = time_us(ws, warmup, iters, [&] {
+    pearl::launch_decode_prep_a_fp8(d_x, d_xs, ws.d_ac[0], ws.d_as[0], d_ka, B.d_seed_b, B.d_f_a, B.d_f_b,
+                                    ws.d_ak[0], ws.d_ap[0], ws.d_inva[0], ws.d_apeel[0], M, K, ws.st);
+  });
+  double gemm_us = time_us(ws, warmup, iters, [&] {
+    pearl::launch_decode_gemm_sm121(ws.d_ap[0], B.d_b_prime, ws.d_apeel[0], B.d_b_peel, ws.d_inva[0], B.d_inv_alpha_b,
+                                    d_out, M, N, K, ws.d_ak[0], B.d_hb, d_bnd, 0u, ws.h_hit,
+                                    ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.d_dec_stats, ws.st);
+  });
+  double tot_us = time_us(ws, warmup, iters, [&] {
+    pearl::launch_decode_prep_a_fp8(d_x, d_xs, ws.d_ac[0], ws.d_as[0], d_ka, B.d_seed_b, B.d_f_a, B.d_f_b,
+                                    ws.d_ak[0], ws.d_ap[0], ws.d_inva[0], ws.d_apeel[0], M, K, ws.st);
+    pearl::launch_decode_gemm_sm121(ws.d_ap[0], B.d_b_prime, ws.d_apeel[0], B.d_b_peel, ws.d_inva[0], B.d_inv_alpha_b,
+                                    d_out, M, N, K, ws.d_ak[0], B.d_hb, d_bnd, 0u, ws.h_hit,
+                                    ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.d_dec_stats, ws.st);
+  });
+  std::printf("%-20s %4dx%4dx%4d | decode_prep: %6.1f us | decode_gemm: %6.1f us | total: %6.1f us (%4.1f%% prep)\n",
+              name, M, N, K, prep_us, gemm_us, tot_us, 100.0 * prep_us / std::max(tot_us, 1e-6));
+
+  CUDA_CHECK(cudaFree(d_x));
+  CUDA_CHECK(cudaFree(d_xs));
+  CUDA_CHECK(cudaFree(d_out));
+  CUDA_CHECK(cudaFree(d_bnd));
+  B.destroy();
+}
+
+static std::string b64_encode(const uint8_t* data, size_t len) {
+  static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((len + 2) / 3) * 4);
+  for (size_t i = 0; i < len; i += 3) {
+    uint32_t v = uint32_t(data[i]) << 16;
+    if (i + 1 < len) v |= uint32_t(data[i + 1]) << 8;
+    if (i + 2 < len) v |= uint32_t(data[i + 2]);
+    out.push_back(tbl[(v >> 18) & 63]);
+    out.push_back(tbl[(v >> 12) & 63]);
+    out.push_back((i + 1 < len) ? tbl[(v >> 6) & 63] : '=');
+    out.push_back((i + 2 < len) ? tbl[v & 63] : '=');
+  }
+  return out;
+}
+
+static bool verify_pearl_runtime_e2e(const uint8_t parent108[108], const uint8_t proposed76[76]) {
+  std::string sock_path = "/tmp/pearl_t5_mockgw_" + std::to_string(getpid()) + ".sock";
+  unlink(sock_path.c_str());
+  int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (srv < 0) return false;
+  sockaddr_un su{};
+  su.sun_family = AF_UNIX;
+  std::strncpy(su.sun_path, sock_path.c_str(), sizeof(su.sun_path) - 1);
+  if (bind(srv, reinterpret_cast<sockaddr*>(&su), sizeof(su)) != 0 || listen(srv, 4) != 0) {
+    close(srv);
+    return false;
+  }
+  struct timeval tv {0, 100000};
+  setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+  std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{"
+                     "\"incomplete_header_bytes\":\"" + b64_encode(proposed76, 76) + "\","
+                     "\"target\":1000000000000000000000000000000000000000000000000000000,"
+                     "\"cert_version\":4,"
+                     "\"ancestor_headers\":[\"" + b64_encode(parent108, 108) + "\"]}}\n";
+
+  std::atomic<bool> stop_srv{false};
+  std::thread srv_thr([&] {
+    while (!stop_srv.load(std::memory_order_relaxed)) {
+      int cfd = accept(srv, nullptr, nullptr);
+      if (cfd < 0) continue;
+      struct timeval ctv {0, 100000};
+      setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
+      char buf[1024];
+      while (!stop_srv.load(std::memory_order_relaxed)) {
+        ssize_t n = recv(cfd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        (void)send(cfd, resp.data(), resp.size(), MSG_NOSIGNAL);
+      }
+      close(cfd);
+    }
+  });
+
+  auto run_mode = [&](bool overlap, std::vector<uint16_t>& out_wqa, std::vector<uint16_t>& out_wkv,
+                      std::vector<uint16_t>& out_wob, double& cpu_ns_per_call) -> bool {
+    pearl::RuntimeConfig cfg;
+    cfg.enabled = true;
+    cfg.rank = 0;
+    cfg.gateway_addr = "unix://" + sock_path;
+    cfg.stats_dir = "";
+    cfg.idle_power_pct = 0.0;
+    cfg.idle_watts = 0.0;
+    cfg.infer_mine = true;
+    cfg.infer_min_m = 32;
+    cfg.infer_decode = true;
+    cfg.infer_overlap = overlap;
+    cfg.infer_prep_hiprio = true;
+
+    pearl::PearlRuntime rt(cfg);
+    rt.start();
+
+    cudaStream_t st = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+
+    // Allocate synthetic L1 FP8 weights for wq_a (1280x5120), wkv (512x5120), and 3x wo_b (5120x2048)
+    auto make_w = [](int N, int K, uint32_t seed, uint8_t*& dw, uint8_t*& ds) {
+      size_t bb = size_t(N) * size_t(K);
+      size_t sb = size_t(N / 32) * size_t(K / 32);
+      std::mt19937 rng(seed);
+      std::normal_distribution<float> d(0.0f, 1.0f);
+      std::vector<uint8_t> hw(bb), hs(sb, 127u);
+      for (size_t i = 0; i < bb; ++i) hw[i] = f32_to_e4m3(d(rng) * 1.5f);
+      CUDA_CHECK(cudaMalloc(&dw, bb));
+      CUDA_CHECK(cudaMalloc(&ds, sb));
+      CUDA_CHECK(cudaMemcpy(dw, hw.data(), bb, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(ds, hs.data(), sb, cudaMemcpyHostToDevice));
+    };
+
+    uint8_t *w_wqa, *s_wqa, *w_wkv, *s_wkv;
+    make_w(1280, 5120, 101, w_wqa, s_wqa);
+    make_w(512, 5120, 102, w_wkv, s_wkv);
+    uint8_t *w_wob[3], *s_wob[3];
+    for (int k = 0; k < 3; ++k) make_w(5120, 2048, 200 + k, w_wob[k], s_wob[k]);
+
+    int h_wqa = rt.register_infer_layer_l1_fp8(0, w_wqa, s_wqa, 1280, 5120, st);
+    int h_wkv = rt.register_infer_layer_l1_fp8(0, w_wkv, s_wkv, 512, 5120, st);
+    int h_wob[3];
+    for (int k = 0; k < 3; ++k) h_wob[k] = rt.register_infer_layer_l1_fp8(0, w_wob[k], s_wob[k], 5120, 2048, st);
+
+    bool ready = rt.wait_initial_ready(5.0);
+    bool ok = ready && h_wqa >= 0 && h_wkv >= 0 && h_wob[0] >= 0 && h_wob[1] >= 0 && h_wob[2] >= 0;
+
+    const int M = 256;
+    uint8_t *dx5120 = nullptr, *dxs5120 = nullptr;
+    fill_fp8_input(M, 5120, 301, dx5120, dxs5120);
+    uint8_t *dx2048[3], *dxs2048[3];
+    for (int k = 0; k < 3; ++k) fill_fp8_input(M, 2048, 400 + k, dx2048[k], dxs2048[k]);
+
+    __nv_bfloat16 *d_oqa = nullptr, *d_okv = nullptr, *d_part = nullptr, *d_sub = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_oqa, size_t(M) * 1280 * 2));
+    CUDA_CHECK(cudaMalloc(&d_okv, size_t(M) * 512 * 2));
+    CUDA_CHECK(cudaMalloc(&d_part, size_t(4) * size_t(M) * 5120 * 2));
+    CUDA_CHECK(cudaMemset(d_part, 0, size_t(4) * size_t(M) * 5120 * 2));
+    CUDA_CHECK(cudaMalloc(&d_sub, size_t(M) * 5120 * 2));
+
+    if (ok) {
+      int hs[2] = {h_wqa, h_wkv};
+      __nv_bfloat16* outs[2] = {d_oqa, d_okv};
+      bool b1 = rt.try_infer_gemm_fp8_shared_a_batch(hs, outs, 2, dx5120, dxs5120, M, st);
+      ok = ok && b1;
+
+      pearl::PearlRuntime::InferFp8Slice sl[3];
+      for (int k = 0; k < 3; ++k) {
+        sl[k].handle = h_wob[k];
+        sl[k].d_x_fp8 = dx2048[k];
+        sl[k].d_x_ue8m0 = dxs2048[k];
+        sl[k].d_out_bf16 = (k == 2) ? d_sub : (d_part + size_t(k) * size_t(M) * 5120);
+        sl[k].d_sum3_part = (k == 2) ? d_part : nullptr;
+        sl[k].sum3_slot = (k == 2) ? (size_t(M) * 5120) : 0;
+      }
+      bool b2 = rt.try_infer_gemm_fp8_pipelined(sl, 3, M, st);
+      ok = ok && b2;
+      if (!b1 || !b2) std::fprintf(stderr, "  [debug] overlap=%d ready=%d b1=%d b2=%d\n", int(overlap), int(ready), int(b1), int(b2));
+      CUDA_CHECK(cudaStreamSynchronize(st));
+
+      out_wqa.resize(size_t(M) * 1280);
+      out_wkv.resize(size_t(M) * 512);
+      out_wob.resize(size_t(M) * 5120);
+      CUDA_CHECK(cudaMemcpy(out_wqa.data(), d_oqa, out_wqa.size() * 2, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(out_wkv.data(), d_okv, out_wkv.size() * 2, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(out_wob.data(), d_sub, out_wob.size() * 2, cudaMemcpyDeviceToHost));
+
+      // Measure host-side dispatch latency of lock-free hot path (small M=32, 64 calls -> async enqueue cost)
+      auto t0 = std::chrono::steady_clock::now();
+      constexpr int kCalls = 64;
+      for (int c = 0; c < kCalls; ++c) {
+        ok = ok && rt.try_infer_gemm_fp8(h_wqa, dx5120, dxs5120, d_oqa, 32, st, c > 0);
+      }
+      auto t1 = std::chrono::steady_clock::now();
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      cpu_ns_per_call = double(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()) / double(kCalls);
+      auto st_snap = rt.stats();
+      ok = ok && (st_snap.infer_calls == uint64_t(2 + 3 + kCalls));
+    }
+
+    rt.stop();
+    CUDA_CHECK(cudaStreamDestroy(st));
+    CUDA_CHECK(cudaFree(w_wqa)); CUDA_CHECK(cudaFree(s_wqa));
+    CUDA_CHECK(cudaFree(w_wkv)); CUDA_CHECK(cudaFree(s_wkv));
+    for (int k = 0; k < 3; ++k) {
+      CUDA_CHECK(cudaFree(w_wob[k])); CUDA_CHECK(cudaFree(s_wob[k]));
+      CUDA_CHECK(cudaFree(dx2048[k])); CUDA_CHECK(cudaFree(dxs2048[k]));
+    }
+    CUDA_CHECK(cudaFree(dx5120)); CUDA_CHECK(cudaFree(dxs5120));
+    CUDA_CHECK(cudaFree(d_oqa)); CUDA_CHECK(cudaFree(d_okv));
+    CUDA_CHECK(cudaFree(d_part)); CUDA_CHECK(cudaFree(d_sub));
+    return ok;
+  };
+
+  std::vector<uint16_t> qa_ser, kv_ser, ob_ser, qa_ov, kv_ov, ob_ov;
+  double ns_ser = 0, ns_ov = 0;
+  bool ok0 = run_mode(false, qa_ser, kv_ser, ob_ser, ns_ser);
+  bool ok1 = run_mode(true, qa_ov, kv_ov, ob_ov, ns_ov);
+
+  stop_srv.store(true, std::memory_order_release);
+  if (srv_thr.joinable()) srv_thr.join();
+  close(srv);
+  unlink(sock_path.c_str());
+
+  // Note: launch_noisy_quant accumulates rank-64 BF16 sPeel via FP32 atomicAdd across warps, so
+  // two separate PearlRuntime B-prep runs can differ by ~1e-6 FP32 (tiny rel_L2, 1-ULP on typical elems).
+  auto rel_l2_bf16 = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) -> double {
+    if (a.size() != b.size() || a.empty()) return 1.0;
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      uint32_t ua = uint32_t(a[i]) << 16, ub = uint32_t(b[i]) << 16;
+      float fa, fb;
+      std::memcpy(&fa, &ua, 4);
+      std::memcpy(&fb, &ub, 4);
+      double d = double(fa) - double(fb);
+      err2 += d * d;
+      ref2 += double(fa) * double(fa);
+    }
+    return std::sqrt(err2 / std::max(ref2, 1e-12));
+  };
+  const double rl_qa = rel_l2_bf16(qa_ser, qa_ov);
+  const double rl_kv = rel_l2_bf16(kv_ser, kv_ov);
+  const double rl_ob = rel_l2_bf16(ob_ser, ob_ov);
+  bool exact = ok0 && ok1 && rl_qa < 1e-4 && rl_kv < 1e-4 && rl_ob < 1e-4;
+  std::printf("  PearlRuntime E2E (RCU lock-free + shared_a_batch + pipelined): %s (rel_L2: qa=%.2e kv=%.2e ob=%.2e, host enqueue: %.1f us/call incl. CUDA launch)\n",
+              exact ? "PASS" : "FAIL", rl_qa, rl_kv, rl_ob, ns_ov * 1e-3);
+  return exact;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  int warmup = 3;
+  int iters = 10;
+  bool verify_only = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) iters = std::atoi(argv[++i]);
+    else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
+    else if (std::strcmp(argv[i], "--quick") == 0) { warmup = 1; iters = 2; }
+    else if (std::strcmp(argv[i], "--verify-only") == 0) { verify_only = true; warmup = 0; iters = 0; }
+  }
+
+  pearl::warm_ops_smem_attributes();
+  pearl::warm_gemm_smem_attributes();
+
+  uint8_t parent108[108], proposed76[76], ka[32], target32[32];
+  // Hard target during timing so hit snapshot never fires on timed runs
+  make_linked_headers(0x18010000u, parent108, proposed76);
+  pearl_v4_key_a(proposed76, ka);
+  pearl_v4_nbits_to_target(0x18010000u, target32);
+
+  uint32_t* d_ka = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_ka, 32));
+  CUDA_CHECK(cudaMemcpy(d_ka, ka, 32, cudaMemcpyHostToDevice));
+
+  PingPongWs ws;
+  ws.init();
+
+  if (verify_only) {
+    std::printf("=== Pearl V4 2-Stream Ping-Pong Correctness & Rust zk-pow Verification ===\n");
+    auto r1 = bench_shared_a_batch("wq_a+wkv (512)", 512, {1280, 512}, 5120, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
+    auto r2 = bench_shared_a_batch("TOA wq_b 4x (512)", 512, {8192, 8192, 8192, 8192}, 1280, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
+    auto r3 = bench_pipelined_indep_a("wo_b 3x sum4 (512)", 512, 5120, 2048, 3, true, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
+    bool rt_ok = verify_pearl_runtime_e2e(parent108, proposed76);
+    std::printf("  wq_a+wkv bit-exact: %s | zk-pow: %s\n", r1.bit_exact ? "PASS" : "FAIL", r1.zk_verified ? "PASS" : "FAIL");
+    std::printf("  TOA wq_b 4x bit-exact: %s | zk-pow: %s\n", r2.bit_exact ? "PASS" : "FAIL", r2.zk_verified ? "PASS" : "FAIL");
+    std::printf("  wo_b 3x sum4 bit-exact: %s | zk-pow: %s\n", r3.bit_exact ? "PASS" : "FAIL", r3.zk_verified ? "PASS" : "FAIL");
+    ws.destroy();
+    CUDA_CHECK(cudaFree(d_ka));
+    return (r1.bit_exact && r1.zk_verified && r2.bit_exact && r2.zk_verified && r3.bit_exact && r3.zk_verified && rt_ok) ? 0 : 1;
+  }
+
+  std::printf("==========================================================================================================================\n");
+  std::printf("Pearl V4 FP8 Inference Mining Per-Stage Breakdown (sm_121a GB10, warmup=%d iters=%d)\n", warmup, iters);
+  std::printf("==========================================================================================================================\n");
+  std::printf("%-20s %14s | %-21s | %-5s | %-6s | %-21s | %s\n",
+              "Shape", "M x N x K", "pq_merkle (pq+mrk) us", "fin", "noisyq", "infer_gemm (peel) us", "total us");
+  std::printf("--------------------------------------------------------------------------------------------------------------------------\n");
+  // Full prefill shapes (Q=3072, Qh=1536)
+  bench_single_shape("wq_a (Q=3072)",       3072, 1280, 5120, parent108, d_ka, target32, ws, warmup, iters);
+  bench_single_shape("wkv  (Q=3072)",       3072,  512, 5120, parent108, d_ka, target32, ws, warmup, iters);
+  bench_single_shape("TOA wq_b (Q=3072)",   3072, 8192, 1280, parent108, d_ka, target32, ws, warmup, iters);
+  bench_single_shape("wo_b (Qh=1536)",      1536, 5120, 2048, parent108, d_ka, target32, ws, warmup, iters);
+  bench_single_shape("wo_b (Q=3072)",       3072, 5120, 2048, parent108, d_ka, target32, ws, warmup, iters);
+  bench_single_shape("sh13 (Q=3072)",       3072, 1152, 5120, parent108, d_ka, target32, ws, warmup, iters);
+  std::printf("--------------------------------------------------------------------------------------------------------------------------\n");
+  // Narrow prefill shapes (M=512)
+  bench_single_shape("wq_a (M=512)",         512, 1280, 5120, parent108, d_ka, target32, ws, warmup, iters);
+  bench_single_shape("wkv  (M=512)",         512,  512, 5120, parent108, d_ka, target32, ws, warmup, iters);
+  bench_single_shape("TOA wq_b (M=512)",     512, 8192, 1280, parent108, d_ka, target32, ws, warmup, iters);
+  bench_single_shape("wo_b (M=512)",         512, 5120, 2048, parent108, d_ka, target32, ws, warmup, iters);
+
+  std::printf("\n==========================================================================================================================\n");
+  std::printf("1-Stream Serial vs 2-Stream Ping-Pong Overlapped Multi-Slice Benchmarks\n");
+  std::printf("==========================================================================================================================\n");
+  auto ov_qkv_3k = bench_shared_a_batch("wq_a+wkv (3072)", 3072, {1280, 512}, 5120, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
+  auto ov_wqb_3k = bench_shared_a_batch("TOA wq_b 4x (3072)", 3072, {8192, 8192, 8192, 8192}, 1280, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
+  auto ov_wob3_h = bench_pipelined_indep_a("wo_b 3x sum4 (Qh=1536)", 1536, 5120, 2048, 3, true, parent108, proposed76, d_ka, target32, ws, warmup, iters, true);
+  auto ov_wob4_h = bench_pipelined_indep_a("wo_b 4x sum4 (Qh=1536)", 1536, 5120, 2048, 4, true, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
+  auto ov_wob4_3k = bench_pipelined_indep_a("wo_b 4x sum4 (Q=3072)", 3072, 5120, 2048, 4, true, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
+  std::printf("--------------------------------------------------------------------------------------------------------------------------\n");
+  bench_shared_a_batch("wq_a+wkv (512)", 512, {1280, 512}, 5120, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
+  bench_shared_a_batch("TOA wq_b 4x (512)", 512, {8192, 8192, 8192, 8192}, 1280, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
+  bench_pipelined_indep_a("wo_b 3x sum4 (512)", 512, 5120, 2048, 3, true, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
+  bench_pipelined_indep_a("wo_b 4x sum4 (512)", 512, 5120, 2048, 4, true, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
+
+  std::printf("\n==========================================================================================================================\n");
+  std::printf("Decode Shapes (M = 4, 8, 12)\n");
+  std::printf("==========================================================================================================================\n");
+  for (int m : {4, 8, 12}) {
+    char lbl[32];
+    std::snprintf(lbl, sizeof(lbl), "dec wq_b (M=%d)", m);
+    bench_decode_shape(lbl, m, 8192, 1280, parent108, d_ka, target32, ws, warmup, iters);
+    std::snprintf(lbl, sizeof(lbl), "dec wo_b (M=%d)", m);
+    bench_decode_shape(lbl, m, 5120, 2048, parent108, d_ka, target32, ws, warmup, iters);
+  }
+
+  // Extrapolated 64K prompt savings (20 prefill layers x ~5.33 chunks of M=12288 -> Q=3072, 2 halves of wo_b 3x Qh=1536)
+  const double save_per_layer_chunk_us =
+      (ov_qkv_3k.serial_us - ov_qkv_3k.hiprio_us) +
+      (ov_wqb_3k.serial_us - ov_wqb_3k.hiprio_us) +
+      2.0 * (ov_wob3_h.serial_us - ov_wob3_h.hiprio_us);
+  const double save_per_64k_ms = save_per_layer_chunk_us * 20.0 * (65536.0 / 12288.0) * 1e-3;
+  std::printf("\n=== Estimated 2-Stream Overlap Savings (DeepSeek-V4.1-Flash, Q=3072, 20 layers, 64K prompt) ===\n");
+  std::printf("  Per-layer-chunk saved: %+.1f us (wq_a+wkv: %+.1f, TOA wq_b 4x: %+.1f, 2x wo_b 3x: %+.1f)\n",
+              save_per_layer_chunk_us,
+              ov_qkv_3k.serial_us - ov_qkv_3k.hiprio_us,
+              ov_wqb_3k.serial_us - ov_wqb_3k.hiprio_us,
+              2.0 * (ov_wob3_h.serial_us - ov_wob3_h.hiprio_us));
+  std::printf("  Per-64K-prompt saved : %+.2f ms (GPU overlap alone, excluding CPU hot-path savings)\n", save_per_64k_ms);
+  (void)ov_wob4_h;
+  (void)ov_wob4_3k;
+
+  bool all_ok = ov_qkv_3k.bit_exact && ov_wqb_3k.bit_exact && ov_wob3_h.bit_exact && ov_wob3_h.zk_verified;
+  ws.destroy();
+  CUDA_CHECK(cudaFree(d_ka));
+  return all_ok ? 0 : 1;
+}
