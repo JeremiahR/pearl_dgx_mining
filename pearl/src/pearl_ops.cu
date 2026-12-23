@@ -93,7 +93,9 @@ __device__ __forceinline__ void blake3_seed_a_from_words(
   m1[9] = uint32_t(hash_id_a) | ((h & 0xFFFFFFu) << 8);
   m1[10] = h >> 24;
   m1[11] = 0u; m1[12] = 0u; m1[13] = 0u; m1[14] = 0u; m1[15] = 0u;
-  blake3_hash_2blocks_keyed_words(m0, m1, 41u, kSeedASubkey, seed_a);
+  uint32_t seed_a_subkey[8];
+  pearl_subkey_seed_a(seed_a_subkey);
+  blake3_hash_2blocks_keyed_words(m0, m1, 41u, seed_a_subkey, seed_a);
 }
 
 __device__ __forceinline__ void blake3_subkey_noise_line(const uint32_t seed_a[8], uint32_t out[8]) {

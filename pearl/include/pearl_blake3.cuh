@@ -189,11 +189,12 @@ static_assert(kSeedASubkey[0] == 0xEAE10F06u && kSeedASubkey[1] == 0x3BEB8204u &
               "kSeedASubkey mismatch vs pearl-blake3 reference");
 
 // Zero-hash copy of compile-time constant subkey("pearl/v4/FP8/seed-A", nullptr).
+// Uses scalar immediates directly so nvcc accepts it in __device__ code without host-array ODR use.
 __device__ __host__ __forceinline__ constexpr void pearl_subkey_seed_a(uint32_t out[8]) {
-  out[0] = kSeedASubkey[0]; out[1] = kSeedASubkey[1];
-  out[2] = kSeedASubkey[2]; out[3] = kSeedASubkey[3];
-  out[4] = kSeedASubkey[4]; out[5] = kSeedASubkey[5];
-  out[6] = kSeedASubkey[6]; out[7] = kSeedASubkey[7];
+  out[0] = 0xEAE10F06u; out[1] = 0x3BEB8204u;
+  out[2] = 0x7F92FB2Cu; out[3] = 0xDDE5F7BCu;
+  out[4] = 0x92811148u; out[5] = 0xCA5DB4FCu;
+  out[6] = 0xAE8FA534u; out[7] = 0x999246C0u;
 }
 
 // Zero-loop keyed subkey("pearl/v4/FP8/noise-line", seed_a) (23 bytes pre-packed as 6 LE words).

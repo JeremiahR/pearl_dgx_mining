@@ -2100,10 +2100,11 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
     }
   };
 
-  // Full 3-stage TMA prefetch: saturate all STAGES buffers in flight (50% deeper memory latency hiding!)
+  // 2-deep TMA prefetch (STAGES - 1): keeps wr_st strictly disjoint from the just-read stage `st`
+  // so Blackwell async-proxy TMA writes never race with generic-proxy ldmatrix reads on L2 hits!
 #pragma unroll
-  for (int st = 0; st < STAGES; ++st) {
-    if (st < n_k64) issue_tma(st, st);
+  for (int s = 0; s < STAGES - 1; ++s) {
+    if (s < n_k64) issue_tma(s, s);
   }
 
   const int la_r = lane & 15;
@@ -2119,6 +2120,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
   const uint32_t sb_base0 = smem_u32(sB) + uint32_t(tma::sw64_tma(wn + lb_n + lb_r, lb_k));
 
   int st = 0;
+  int wr_st = STAGES - 1;
   uint32_t parity = 0u;
   uint32_t sa_cur0 = sa_base0;
   uint32_t sb_cur0 = sb_base0;
@@ -2182,10 +2184,10 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
       }
     }
 
-    // All warps finished reading stage `st` -> sync and immediately refill `st` with `kt + STAGES`!
+    // All warps finished reading stage `st` -> sync and immediately fill disjoint stage `wr_st` with `kt + STAGES - 1`!
     __syncthreads();
-    const int nkt = kt + STAGES;
-    if (nkt < n_k64) issue_tma(nkt, st);
+    const int nkt = kt + STAGES - 1;
+    if (nkt < n_k64) issue_tma(nkt, wr_st);
 
     // Stage k_sub = 1: 100% register-resident QMMAs overlapping with TMA!
 #pragma unroll
@@ -2214,6 +2216,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
       sa_cur0 += SA_BYTES;
       sb_cur0 += SB_BYTES;
     }
+    if (++wr_st == STAGES) wr_st = 0;
   }
 
   // Last K-iteration already ran __syncthreads() after all ldmatrix and issued NO TMA ->
