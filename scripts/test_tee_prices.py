@@ -38,39 +38,44 @@ class TestFetchTeePrices(unittest.TestCase):
         self.assertAlmostEqual(tinfoil["in_per_m_usd"], 0.60, places=4)
         self.assertAlmostEqual(tinfoil["out_per_m_usd"], 1.45, places=4)
         self.assertAlmostEqual(tinfoil["blended_80_20_per_m_usd"], 0.77, places=4)
-        self.assertAlmostEqual(tinfoil["batch_50pct_blended_per_m_usd"], 0.385, places=4)
+        self.assertAlmostEqual(tinfoil["batch_50pct_blended_80_20_per_m_usd"], 0.385, places=4)
 
-    def test_subsidy_math_and_markdown(self) -> None:
+    def test_70pct_busy_provider_pass_through_and_markdown(self) -> None:
         prl_doc = {
-            "price": {"mean_30d_usd": 1.6104, "window_utc": {"start_date": "2026-11-23", "end_date": "2026-12-23"}},
-            "network": {"prl_per_day_per_tmac_s": 0.0086864, "network_hashrate_emac_s": 106.45},
+            "active_price_usd": 1.610372,
+            "price_30d": {"mean_usd": 1.610372, "start_date": "2026-11-23", "end_date": "2026-12-23"},
+            "network": {"prl_per_day_per_tmac_s": 0.00865888, "network_hashrate_emac_s": 106.79},
         }
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "prl.json"
             p.write_text(json.dumps(prl_doc), encoding="utf-8")
             prl = ftp.load_prl_economics(p)
+        self.assertAlmostEqual(prl["prl_30d_avg_usd"], 1.610372, places=6)
         cat = {
             "tee_providers": [
                 {"provider": "Phala", "model": "deepseek/deepseek-v4.1-flash-1214", "source": "RedPill",
                  "in_per_m_usd": 0.30, "out_per_m_usd": 1.20, "cache_per_m_usd": 0.006,
                  "blended_80_20_per_m_usd": 0.48, "batch_50pct_in_per_m_usd": 0.15,
-                 "batch_50pct_out_per_m_usd": 0.60, "batch_50pct_blended_per_m_usd": 0.24},
+                 "batch_50pct_out_per_m_usd": 0.60, "batch_50pct_blended_80_20_per_m_usd": 0.24,
+                 "batch_50pct_blended_95_5_per_m_usd": 0.1725},
                 {"provider": "Tinfoil", "model": "deepseek/deepseek-v4.1-flash-1214:tee", "source": "OpenRouter",
                  "in_per_m_usd": 0.60, "out_per_m_usd": 1.45, "cache_per_m_usd": 0.010,
                  "blended_80_20_per_m_usd": 0.77, "batch_50pct_in_per_m_usd": 0.30,
-                 "batch_50pct_out_per_m_usd": 0.725, "batch_50pct_blended_per_m_usd": 0.385},
+                 "batch_50pct_out_per_m_usd": 0.725, "batch_50pct_blended_80_20_per_m_usd": 0.385,
+                 "batch_50pct_blended_95_5_per_m_usd": 0.32125},
             ],
             "batch_non_tee": [],
             "reference_sync": [],
             "errors": [],
         }
-        sub = ftp.compute_tee_subsidies(cat, prl)
-        self.assertGreater(sub["cluster_monthly_net"]["high_75w_hybrid"]["net_usd_mo"], 65.0)
-        sc100 = sub["volume_scenarios_80_20"][0]
-        self.assertEqual(sc100["monthly_tokens_m"], 100)
-        self.assertEqual(sc100["batch_tee_reduction_pct_high"], [100.0, 100.0])
-        md = ftp.render_markdown({"timestamp_utc": "2026-12-23T05:15:00Z", "prl_economics": prl, "catalog": cat, "subsidy_analysis": sub})
-        self.assertIn("Phala", md)
+        sub = ftp.compute_provider_pass_through(cat, prl)
+        r70 = [r for r in sub["provider_utilization_models"][0]["utilization_rows"] if r["busy_pct"] == 70][0]
+        self.assertAlmostEqual(r70["tokens_served_m_mo"], 2107.3, delta=5.0)
+        self.assertAlmostEqual(r70["pass_through_discount_per_m_usd"], 0.0121, delta=0.0005)
+        self.assertAlmostEqual(r70["batch_tee_discount_pct_range"][0], 3.1, delta=0.3)
+        self.assertAlmostEqual(r70["batch_tee_discount_pct_range"][1], 5.0, delta=0.3)
+        md = ftp.render_markdown({"timestamp_utc": "2026-12-23T05:25:00Z", "prl_economics": prl, "catalog": cat, "subsidy_analysis": sub})
+        self.assertIn("70% busy / 30% idle", md)
         self.assertIn("Tinfoil", md)
 
     def test_self_test(self) -> None:

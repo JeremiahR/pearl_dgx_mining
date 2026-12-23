@@ -38,7 +38,7 @@ If you already run a 4× NVIDIA DGX Spark desk cluster for local coding and chat
 | **Duplex Energy Survival vs. Standalone Idle** | **`0.447 J/TF` (`$0.349/PRL`)** duplex vs. `0.582 J/TF` (`$0.455/PRL`) idle (**23% cheaper/TF**) | 36-trial 2×2 factorial V4 FP8 crossover |
 | **Daily AI Overhead (Unconfounded `[PEARL]`, `[AI]` OFF)** | **`-6.6%`** `×1` (`87.6→81.8`) · **`-1.4% to -3.2%`** `×2..×16` · **`+0.07 s`** `4K–8K` · **`+1.05–1.92 s`** `64K–256K` | Patched binary w/ `PEARL_ENABLE=0`: `0.0%` binary tax vs Stock Mia (10/10 bit-exact) |
 | **Path 3 — General DeepSeek `[AI]` & Cluster Wins** | Mia `v1.7` (`v19`) · **`-24%` power** (`2190 MHz`) · **`2.13×`** SSD spill (`E8-3bit`) · **`+21.8%`** `C=8` coding (Wide-64) · Tailscale `LimitMEMLOCK` + Rust [`pearl-watchdog`](pearl-watchdog/) | **Beats Stock Mia even with mining turned off** |
-| **Batched TEE Fee Reduction (at `$1.61/PRL` 30d avg)** | **`-0.08% to -0.16%`** pure per-token V4 (100% busy) · **`-35% to -55%`** @ `500M tok/mo` · **`-17% to -28%`** @ `1B tok/mo` · **`-100%`** ≤ `170M tok/mo` | [See full TEE & batched-TEE breakdown ↓](#4-how-much-can-inference-providers-reduce-batched-tee-fees-using-pearl-mining) |
+| **Batched TEE Fee Discount (`15B tok/mo`, 70% busy)** | **`-3.1% to -5.0%`** (`-$0.0121/M`, `-$182/mo` on `80/20` batch) · **`-1.3% to -2.4%`** (`95/5`) · **`-0.08% to -0.16%`** at `100%` busy (V4 alone) | [See bulk `15B/mo` batched-TEE breakdown ↓](#4-how-much-can-inference-providers-reduce-batched-tee-fees-using-pearl-mining) |
 
 ---
 
@@ -160,11 +160,12 @@ On 4× DGX Sparks, standalone Pearl V4 FP8 reaches `~590 TFLOP/s` peak (`2048×1
 
 ### 4. How Much Can Inference Providers Reduce Batched TEE Fees Using Pearl Mining?
 
-> **Takeaway for Inference Providers & Private TEE Operators (`$1.61/PRL` 30d avg, `2026-11-23..2026-12-23`, `106.79 E-MAC/s`):**
-> - **Saturated 24/7 TEE node (per-token V4 FP8 PoUW alone, 0 idle hours):** Reduces **batched background TEE input fees (`$0.15–$0.30/M`) by only `-0.08% to -0.16%`** (`-$0.00023/M` net on sparse `DeepSeek-V4.1-Flash`, or `~-0.8% to -1.6%` on a dense 70B FP8 model). Pure per-token PoUW does **not** materially subsidize 100%-utilized cloud TEE pricing at today's `$1.61/PRL`.
-> - **Bursty / off-peak TEE node (monetizing idle hours via `mainnet` V3 + hybrid V4, `+$46.86–$66.49/mo` net per 4× Spark node):** Cuts **batched background TEE blended fees (`$0.240–$0.385/M` 80/20 in/out)** by **`-100%` (free / net cash positive) up to `~170–275M tok/mo`** per node, **`-34.5% to -55.4%` (`-$0.133/M`) at `500M tok/mo`**, **`-17.3% to -27.7%` (`-$0.067/M`) at `1B tok/mo`**, and **`-1.2% to -1.8%` (`-$0.0044/M`) at `15B tok/mo`** (`500M/day`, 25% active).
+> **Bulk Provider Takeaway (`15B tok/mo` = `500M tok/day`, 70% Busy / 30% Idle Fleet, `$1.6104/PRL` 30d avg, `106.79 E-MAC/s`, `$0.145/kWh`):**
+> - **At `70%` busy / `30%` idle on an `80/20` (in/out) batched TEE fleet (`7.1` × 4-Spark nodes, `$3,600–$5,775/mo` batched TEE bill):** Pearl mining nets **`$181.63/mo`** (`$179` from 30% idle V3 + `$2.80` from 70% busy duplex V4) = **`-$0.0121 / 1M tokens`**, enabling a **`-3.1%` (Tinfoil) to `-5.0%` (Phala / Near AI)** customer fee discount off batched background TEE (`$0.240–$0.385/M`).
+> - **At `70%` busy / `30%` idle on a `95/5` prefill-heavy batch fleet (`2.3` nodes, `$2,588–$4,820/mo` bill):** Pearl nets **`$61.14/mo`** (`$58` idle + `$3.33` duplex) = **`-$0.0041 / 1M tokens`**, or **`-1.3%` to `-2.4%`** off batched TEE.
+> - **At `100%` busy (0% idle, pure V4 FP8 inference PoUW alone):** Only **`-$2.80` to `-$3.33/mo`** (`-$0.00023/M` net input = **`-0.08% to -0.16%`** off batched TEE input). On sparse `DeepSeek-V4.1-Flash` at today's `$1.61/PRL`, **95%–98% of the pass-through customer discount comes from mining the fleet's idle windows**, not per-token duplex PoUW.
 
-Live keyless API prices pulled via [`scripts/fetch_tee_prices.py`](scripts/fetch_tee_prices.py) ([`benchmarks/tee_prices_live.json`](benchmarks/tee_prices_live.json), `2026-12-23`, `$0.145/kWh`):
+Live keyless API prices pulled via [`scripts/fetch_tee_prices.py`](scripts/fetch_tee_prices.py) ([`benchmarks/tee_prices_live.json`](benchmarks/tee_prices_live.json), `2026-12-23`):
 
 | Live TEE Provider (`DeepSeek-V4.1-Flash`) | Model / Endpoint | Sync In / Out (per 1M) | Sync 80/20 Blend | Batched Background (50% Est.)* | Batched 80/20 Blend |
 |---|---|---:|---:|---:|---:|
@@ -175,19 +176,20 @@ Live keyless API prices pulled via [`scripts/fetch_tee_prices.py`](scripts/fetch
 
 *\*No major TEE host currently sells a dedicated `:tee:batch` SKU; the batched column applies the standard 50% async batch discount (verified live on OpenRouter's non-TEE Morph `:batch` SKU at `$0.037/$0.144` vs `$0.074/$0.287` sync).*
 
-**Two distinct regimes for Pearl mining price reduction:**
-1. **Direct per-token V4 FP8 inference PoUW alone (100%-busy node, 0 idle hours):** `DeepSeek-V4.1-Flash` executes `3,723 TF` of dense FP8 per 1M cold input tokens = **`$0.00030/M` gross (`$0.00023/M` net)** — a **`0.04%–0.08%`** cut off sync TEE input (`0.08%–0.16%` off batched TEE). At today's `$1.61/PRL` and sparse MoE density, pure per-token inference PoUW alone does not materially reduce saturated cloud TEE pricing.
-2. **Cluster-level idle-gap + hybrid Pearl subsidy (realistic private/TEE utilization):** Most private or confidential clusters spend 75%–98% of the day idle between prompts or batch windows. Crediting net Pearl mining profit (`med` `+$46.86/mo` · `high 75W` `+$66.49/mo` per 4× Spark cluster) against an `80%` input / `20%` output workload produces substantial reductions:
+**Bulk `15B tok/mo` (`500M tok/day`) Pass-Through Discount by Fleet Utilization** *(grounded in measured 4× DGX Spark throughput: `11,885 tok/s` `C=8` prefill, `252 tok/s` `C=16` decode → `1,161 tok/s` blended `80/20`, `3,593 tok/s` blended `95/5`; `259.6 T-MAC/s` idle V3 @ `277.7 W`)*:
 
-| Monthly Private / TEE Volume (80/20 In/Out) | Cloud Sync TEE Bill | Batched Background TEE Bill | Pearl Subsidy (`high 75W`) | **Sync TEE Price Cut** | **Batched TEE Price Cut** |
+| Batch Mix & Fleet Utilization | Nodes (4× Spark) | `15B/mo` Batched TEE Bill | Net Pearl Rebate (Idle + Duplex) | Discount / 1M | **Batched TEE Fee Cut (Tinfoil → Phala)** |
 |---|---:|---:|---:|---:|---:|
-| **`100M` tok/mo** *(individual / small team)* | `$48.00–$77.00` | `$24.00–$38.50` | **`-$0.665/M`** (`+$66.49/mo`) | **`-86.4% to -100%`** | **`-100%`** *(net cash positive)* |
-| **`500M` tok/mo** *(active agents / batch)* | `$240.00–$385.00` | `$120.00–$192.50` | **`-$0.133/M`** (`+$66.49/mo`) | **`-17.3% to -27.7%`** | **`-34.5% to -55.4%`** |
-| **`1B` tok/mo** *(heavy team / CI pipelines)* | `$480.00–$770.00` | `$240.00–$385.00` | **`-$0.067/M`** (`+$66.49/mo`) | **`-8.6% to -13.9%`** | **`-17.3% to -27.7%`** |
-| **`15B` tok/mo** *(`500M`/day, 25% active)* | `$7,200–$11,550` | `$3,600–$5,775` | **`-$0.0044/M`** (`+$66.49/mo`) | **`-0.6% to -0.9%`** | **`-1.2% to -1.8%`** |
+| **80/20 · 50% busy / 50% idle** | `10.0` | `$3,600–$5,775` | `-$420.07/mo` (`$417` + `$2.80`) | **`-$0.0280/M`** | **`-7.3% to -11.7%`** |
+| **80/20 · 70% busy / 30% idle ★** | `7.1` | `$3,600–$5,775` | `-$181.63/mo` (`$179` + `$2.80`) | **`-$0.0121/M`** | **`-3.1% to -5.0%`** |
+| **80/20 · 90% busy / 10% idle** | `5.5` | `$3,600–$5,775` | `-$49.16/mo` (`$46` + `$2.80`) | **`-$0.0033/M`** | **`-0.8% to -1.4%`** |
+| **95/5 · 50% busy / 50% idle** | `3.2` | `$2,588–$4,820` | `-$138.23/mo` (`$135` + `$3.33`) | **`-$0.0092/M`** | **`-2.9% to -5.3%`** |
+| **95/5 · 70% busy / 30% idle** | `2.3` | `$2,588–$4,820` | `-$61.14/mo` (`$58` + `$3.33`) | **`-$0.0041/M`** | **`-1.3% to -2.4%`** |
+| **95/5 · 90% busy / 10% idle** | `1.8` | `$2,588–$4,820` | `-$18.32/mo` (`$15` + `$3.33`) | **`-$0.0012/M`** | **`-0.4% to -0.7%`** |
+| **100% busy / 0% idle (V4 duplex only)** | `5.0 / 1.6` | `$2,588–$5,775` | `-$2.80 to -$3.33/mo` | `-$0.00019 to -$0.00022/M` | **`-0.05% to -0.13%`** |
 
 ```bash
-# Refresh live TEE & batched-TEE prices + Pearl subsidy table anytime:
+# Refresh live TEE & batched-TEE prices + bulk 15B/mo pass-through discount table anytime:
 python3 scripts/fetch_tee_prices.py --out benchmarks/tee_prices_live.json --markdown
 ```
 

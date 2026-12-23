@@ -1,15 +1,15 @@
 {
   "schema": 1,
-  "timestamp_utc": "2026-12-23T05:17:50Z",
+  "timestamp_utc": "2026-12-23T05:23:46Z",
   "kwh_rate_usd": 0.145,
   "prl_economics": {
-    "prl_30d_avg_usd": 1.6104,
+    "prl_30d_avg_usd": 1.610372,
     "prl_window_range": "2026-11-23..2026-12-23",
     "prl_day_per_tmac_s": 0.00865888,
-    "network_emac_s": 106.7931,
-    "usd_day_per_tmac_s": 0.013944260352000002,
-    "usd_mo_per_tmac_s": 0.41832781056000007,
-    "usd_per_tf": 8.069595111111113e-08
+    "network_emac_s": 106.79,
+    "usd_day_per_tmac_s": 0.013944017903360001,
+    "usd_mo_per_tmac_s": 0.4183205371008,
+    "usd_per_tf": 8.069454805185186e-08
   },
   "catalog": {
     "tee_providers": [
@@ -23,7 +23,8 @@
         "blended_80_20_per_m_usd": 0.48,
         "batch_50pct_in_per_m_usd": 0.15,
         "batch_50pct_out_per_m_usd": 0.6,
-        "batch_50pct_blended_per_m_usd": 0.24
+        "batch_50pct_blended_80_20_per_m_usd": 0.24,
+        "batch_50pct_blended_95_5_per_m_usd": 0.1725
       },
       {
         "provider": "Phala (RedPill GPU TEE)",
@@ -35,7 +36,8 @@
         "blended_80_20_per_m_usd": 0.48,
         "batch_50pct_in_per_m_usd": 0.15,
         "batch_50pct_out_per_m_usd": 0.6,
-        "batch_50pct_blended_per_m_usd": 0.24
+        "batch_50pct_blended_80_20_per_m_usd": 0.24,
+        "batch_50pct_blended_95_5_per_m_usd": 0.1725
       },
       {
         "provider": "Chutes",
@@ -47,7 +49,8 @@
         "blended_80_20_per_m_usd": 0.72,
         "batch_50pct_in_per_m_usd": 0.275,
         "batch_50pct_out_per_m_usd": 0.7,
-        "batch_50pct_blended_per_m_usd": 0.36
+        "batch_50pct_blended_80_20_per_m_usd": 0.36,
+        "batch_50pct_blended_95_5_per_m_usd": 0.2963
       },
       {
         "provider": "Tinfoil",
@@ -59,7 +62,8 @@
         "blended_80_20_per_m_usd": 0.77,
         "batch_50pct_in_per_m_usd": 0.3,
         "batch_50pct_out_per_m_usd": 0.725,
-        "batch_50pct_blended_per_m_usd": 0.385
+        "batch_50pct_blended_80_20_per_m_usd": 0.385,
+        "batch_50pct_blended_95_5_per_m_usd": 0.3213
       }
     ],
     "batch_non_tee": [
@@ -117,7 +121,14 @@
     "errors": []
   },
   "subsidy_analysis": {
-    "direct_per_token_v4_fp8": {
+    "cluster_assumptions": {
+      "prefill_tok_s": 11885.0,
+      "decode_tok_s": 252.0,
+      "idle_tmac_s": 259.6,
+      "idle_dw_kw": 0.238,
+      "kwh_rate_usd": 0.145
+    },
+    "direct_per_token_v4_fp8_100pct_busy": {
       "tf_per_1m_cold_input_tokens": 3723.0,
       "gross_usd_per_1m_input": 0.0003,
       "elec_usd_per_1m_input": 6.7e-05,
@@ -131,148 +142,197 @@
         0.156
       ]
     },
-    "cluster_monthly_net": {
-      "med_hybrid": {
-        "label": "med (<=70C, 18h idle + infer)",
-        "avg_tmac_s": 152.9,
-        "gross_usd_mo": 63.96,
-        "elec_usd_mo": 17.1,
-        "net_usd_mo": 46.86
-      },
-      "high_75w_hybrid": {
-        "label": "high 75W TMA (<=78C, 18h idle + infer)",
-        "avg_tmac_s": 205.0,
-        "gross_usd_mo": 85.76,
-        "elec_usd_mo": 19.27,
-        "net_usd_mo": 66.49
-      },
-      "high_75w_idle_only": {
-        "label": "high 75W TMA idle-only (Path 1, 0% infer tax)",
-        "avg_tmac_s": 194.7,
-        "gross_usd_mo": 81.45,
-        "elec_usd_mo": 18.88,
-        "net_usd_mo": 62.57
-      }
-    },
-    "volume_scenarios_80_20": [
+    "provider_utilization_models": [
       {
-        "monthly_tokens_m": 100,
-        "sync_tee_bill_range_usd": [
-          48.0,
-          77.0
-        ],
-        "batch_tee_bill_range_usd": [
-          24.0,
-          38.5
-        ],
-        "subsidy_per_m_med_usd": 0.4686,
-        "subsidy_per_m_high_usd": 0.6649,
-        "subsidy_per_m_idle_only_usd": 0.6257,
-        "sync_tee_reduction_pct_high": [
-          86.4,
-          100.0
-        ],
-        "batch_tee_reduction_pct_high": [
-          100.0,
-          100.0
-        ],
-        "sync_tee_reduction_pct_med": [
-          60.9,
-          97.6
-        ],
-        "batch_tee_reduction_pct_med": [
-          100.0,
-          100.0
+        "key": "balanced_80_20",
+        "label": "80/20 balanced batch (input/output)",
+        "input_fraction": 0.8,
+        "effective_cluster_tok_s": 1161.5,
+        "sec_per_1m_tokens": 861.0,
+        "utilization_rows": [
+          {
+            "busy_pct": 50,
+            "idle_pct": 50,
+            "tokens_served_m_mo": 1505.3,
+            "idle_net_usd_mo": 41.87,
+            "duplex_net_usd_mo": 0.28,
+            "total_net_usd_mo": 42.16,
+            "idle_share_of_discount_pct": 99.3,
+            "pass_through_discount_per_m_usd": 0.028,
+            "batch_tee_blend_range_usd": [
+              0.24,
+              0.385
+            ],
+            "batch_tee_discount_pct_range": [
+              7.27,
+              11.67
+            ],
+            "bulk_15b_mo": {
+              "tokens_m": 15000,
+              "nodes_required_4x_spark": 9.96,
+              "batch_tee_bill_range_usd_mo": [
+                3600.0,
+                5775.0
+              ],
+              "idle_net_usd_mo": 417.27,
+              "duplex_net_usd_mo": 2.8,
+              "total_rebate_usd_mo": 420.07
+            }
+          },
+          {
+            "busy_pct": 70,
+            "idle_pct": 30,
+            "tokens_served_m_mo": 2107.4,
+            "idle_net_usd_mo": 25.12,
+            "duplex_net_usd_mo": 0.39,
+            "total_net_usd_mo": 25.52,
+            "idle_share_of_discount_pct": 98.5,
+            "pass_through_discount_per_m_usd": 0.0121,
+            "batch_tee_blend_range_usd": [
+              0.24,
+              0.385
+            ],
+            "batch_tee_discount_pct_range": [
+              3.15,
+              5.05
+            ],
+            "bulk_15b_mo": {
+              "tokens_m": 15000,
+              "nodes_required_4x_spark": 7.12,
+              "batch_tee_bill_range_usd_mo": [
+                3600.0,
+                5775.0
+              ],
+              "idle_net_usd_mo": 178.83,
+              "duplex_net_usd_mo": 2.8,
+              "total_rebate_usd_mo": 181.63
+            }
+          },
+          {
+            "busy_pct": 90,
+            "idle_pct": 10,
+            "tokens_served_m_mo": 2709.5,
+            "idle_net_usd_mo": 8.37,
+            "duplex_net_usd_mo": 0.51,
+            "total_net_usd_mo": 8.88,
+            "idle_share_of_discount_pct": 94.3,
+            "pass_through_discount_per_m_usd": 0.0033,
+            "batch_tee_blend_range_usd": [
+              0.24,
+              0.385
+            ],
+            "batch_tee_discount_pct_range": [
+              0.85,
+              1.37
+            ],
+            "bulk_15b_mo": {
+              "tokens_m": 15000,
+              "nodes_required_4x_spark": 5.54,
+              "batch_tee_bill_range_usd_mo": [
+                3600.0,
+                5775.0
+              ],
+              "idle_net_usd_mo": 46.36,
+              "duplex_net_usd_mo": 2.8,
+              "total_rebate_usd_mo": 49.16
+            }
+          }
         ]
       },
       {
-        "monthly_tokens_m": 500,
-        "sync_tee_bill_range_usd": [
-          240.0,
-          385.0
-        ],
-        "batch_tee_bill_range_usd": [
-          120.0,
-          192.5
-        ],
-        "subsidy_per_m_med_usd": 0.0937,
-        "subsidy_per_m_high_usd": 0.133,
-        "subsidy_per_m_idle_only_usd": 0.1251,
-        "sync_tee_reduction_pct_high": [
-          17.3,
-          27.7
-        ],
-        "batch_tee_reduction_pct_high": [
-          34.5,
-          55.4
-        ],
-        "sync_tee_reduction_pct_med": [
-          12.2,
-          19.5
-        ],
-        "batch_tee_reduction_pct_med": [
-          24.3,
-          39.1
-        ]
-      },
-      {
-        "monthly_tokens_m": 1000,
-        "sync_tee_bill_range_usd": [
-          480.0,
-          770.0
-        ],
-        "batch_tee_bill_range_usd": [
-          240.0,
-          385.0
-        ],
-        "subsidy_per_m_med_usd": 0.0469,
-        "subsidy_per_m_high_usd": 0.0665,
-        "subsidy_per_m_idle_only_usd": 0.0626,
-        "sync_tee_reduction_pct_high": [
-          8.6,
-          13.9
-        ],
-        "batch_tee_reduction_pct_high": [
-          17.3,
-          27.7
-        ],
-        "sync_tee_reduction_pct_med": [
-          6.1,
-          9.8
-        ],
-        "batch_tee_reduction_pct_med": [
-          12.2,
-          19.5
-        ]
-      },
-      {
-        "monthly_tokens_m": 15000,
-        "sync_tee_bill_range_usd": [
-          7200.0,
-          11550.0
-        ],
-        "batch_tee_bill_range_usd": [
-          3600.0,
-          5775.0
-        ],
-        "subsidy_per_m_med_usd": 0.0031,
-        "subsidy_per_m_high_usd": 0.0044,
-        "subsidy_per_m_idle_only_usd": 0.0042,
-        "sync_tee_reduction_pct_high": [
-          0.6,
-          0.9
-        ],
-        "batch_tee_reduction_pct_high": [
-          1.2,
-          1.8
-        ],
-        "sync_tee_reduction_pct_med": [
-          0.4,
-          0.7
-        ],
-        "batch_tee_reduction_pct_med": [
-          0.8,
-          1.3
+        "key": "prefill_heavy_95_5",
+        "label": "95/5 prefill-heavy batch (RAG / indexing)",
+        "input_fraction": 0.95,
+        "effective_cluster_tok_s": 3592.7,
+        "sec_per_1m_tokens": 278.3,
+        "utilization_rows": [
+          {
+            "busy_pct": 50,
+            "idle_pct": 50,
+            "tokens_served_m_mo": 4656.1,
+            "idle_net_usd_mo": 41.87,
+            "duplex_net_usd_mo": 1.03,
+            "total_net_usd_mo": 42.91,
+            "idle_share_of_discount_pct": 97.6,
+            "pass_through_discount_per_m_usd": 0.0092,
+            "batch_tee_blend_range_usd": [
+              0.1725,
+              0.3213
+            ],
+            "batch_tee_discount_pct_range": [
+              2.87,
+              5.34
+            ],
+            "bulk_15b_mo": {
+              "tokens_m": 15000,
+              "nodes_required_4x_spark": 3.22,
+              "batch_tee_bill_range_usd_mo": [
+                2587.5,
+                4819.5
+              ],
+              "idle_net_usd_mo": 134.9,
+              "duplex_net_usd_mo": 3.33,
+              "total_rebate_usd_mo": 138.23
+            }
+          },
+          {
+            "busy_pct": 70,
+            "idle_pct": 30,
+            "tokens_served_m_mo": 6518.5,
+            "idle_net_usd_mo": 25.12,
+            "duplex_net_usd_mo": 1.45,
+            "total_net_usd_mo": 26.57,
+            "idle_share_of_discount_pct": 94.6,
+            "pass_through_discount_per_m_usd": 0.0041,
+            "batch_tee_blend_range_usd": [
+              0.1725,
+              0.3213
+            ],
+            "batch_tee_discount_pct_range": [
+              1.27,
+              2.36
+            ],
+            "bulk_15b_mo": {
+              "tokens_m": 15000,
+              "nodes_required_4x_spark": 2.3,
+              "batch_tee_bill_range_usd_mo": [
+                2587.5,
+                4819.5
+              ],
+              "idle_net_usd_mo": 57.82,
+              "duplex_net_usd_mo": 3.33,
+              "total_rebate_usd_mo": 61.14
+            }
+          },
+          {
+            "busy_pct": 90,
+            "idle_pct": 10,
+            "tokens_served_m_mo": 8381.0,
+            "idle_net_usd_mo": 8.37,
+            "duplex_net_usd_mo": 1.86,
+            "total_net_usd_mo": 10.23,
+            "idle_share_of_discount_pct": 81.8,
+            "pass_through_discount_per_m_usd": 0.0012,
+            "batch_tee_blend_range_usd": [
+              0.1725,
+              0.3213
+            ],
+            "batch_tee_discount_pct_range": [
+              0.38,
+              0.71
+            ],
+            "bulk_15b_mo": {
+              "tokens_m": 15000,
+              "nodes_required_4x_spark": 1.79,
+              "batch_tee_bill_range_usd_mo": [
+                2587.5,
+                4819.5
+              ],
+              "idle_net_usd_mo": 14.99,
+              "duplex_net_usd_mo": 3.33,
+              "total_rebate_usd_mo": 18.32
+            }
+          }
         ]
       }
     ]
