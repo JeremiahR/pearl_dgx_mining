@@ -992,6 +992,115 @@ def main() -> None:
         "PEARL_V4_SHARED_FP8",
     )
 
+    # 12. Wave 2 Fused [wq_a; wkv] cat2 InferLayer (N = 1280 + 512 = 1792, K = 5120, PEARL_FUSE_WQ_WKV=1 default).
+    #     Uses a distinct marker "PEARL_V4_FUSE_WQ_WKV" so it applies cleanly to both fresh and v0.3.5-patched ds41f trees.
+    patch_file(
+        eng / "model" / "impl.h",
+        [
+            (
+                "  std::array<int, kLayers> pearl_sh13_handles = [] { std::array<int, kLayers> a; a.fill(-1); return a; }();  // PEARL_V4_SHARED_FP8\n"
+                "  void pearl_register_prefill_layers();",
+                "  std::array<int, kLayers> pearl_sh13_handles = [] { std::array<int, kLayers> a; a.fill(-1); return a; }();  // PEARL_V4_SHARED_FP8\n"
+                "  std::array<int, kLayers> pearl_wq_wkv_handles = [] { std::array<int, kLayers> a; a.fill(-1); return a; }();  // PEARL_V4_FUSE_WQ_WKV\n"
+                "  void pearl_register_prefill_layers();",
+            )
+        ],
+        "PEARL_V4_FUSE_WQ_WKV",
+    )
+
+    patch_file(
+        eng / "model" / "prefill.cu",
+        [
+            (
+                '  const bool do_wkv = !std::getenv("PEARL_INFER_WKV") || std::atoi(std::getenv("PEARL_INFER_WKV")) != 0;\n'
+                '  const bool do_wqb = !std::getenv("PEARL_INFER_WQB") || std::atoi(std::getenv("PEARL_INFER_WQB")) != 0;\n'
+                '  const bool do_toa_wqb = !std::getenv("PEARL_INFER_TOA_WQB") || std::atoi(std::getenv("PEARL_INFER_TOA_WQB")) != 0;\n'
+                '  const bool do_wob = !std::getenv("PEARL_INFER_WOB") || std::atoi(std::getenv("PEARL_INFER_WOB")) != 0;\n'
+                '  const bool do_shared = std::getenv("PEARL_INFER_SHARED") && std::atoi(std::getenv("PEARL_INFER_SHARED")) != 0;  // PEARL_V4_SHARED_FP8\n'
+                '  const bool do_late = std::getenv("PEARL_REGISTER_LATE_LAYERS") && std::atoi(std::getenv("PEARL_REGISTER_LATE_LAYERS")) != 0;\n'
+                "  const int reg_layers = do_late ? kLayers : std::min(kLayers, 20);\n"
+                "  const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);\n"
+                "  const size_t wob_b = (size_t)kDim * kOPart, sob_b = (size_t)(kDim / 32) * (kOPart / 32);\n"
+                "  int reg_wqa = 0, reg_wkv = 0, reg_wqb = 0, reg_toa_wqb = 0, reg_wob = 0, reg_sh13 = 0;\n"
+                "  for (int L = 0; L < reg_layers; ++L) {\n"
+                "    const PLayer& g = pf->pl[L];\n"
+                "    if (pearl_wqa_handles[L] < 0 && g.wqa && g.sqa) {\n"
+                "      int h = pearl_rt->register_infer_layer_l1_fp8(L, g.wqa, g.sqa, kQLora, kDim, st);\n"
+                "      if (h >= 0) { pearl_wqa_handles[L] = h; ++reg_wqa; }\n"
+                "    }\n"
+                "    if (do_wkv && pearl_wkv_handles[L] < 0 && g.wkv && g.skv) {\n"
+                "      int h = pearl_rt->register_infer_layer_l1_fp8(L, g.wkv, g.skv, kHead, kDim, st);\n"
+                "      if (h >= 0) { pearl_wkv_handles[L] = h; ++reg_wkv; }\n"
+                "    }",
+                '  const bool do_wkv = !std::getenv("PEARL_INFER_WKV") || std::atoi(std::getenv("PEARL_INFER_WKV")) != 0;\n'
+                '  const bool do_fuse_wq_wkv = do_wkv && (!std::getenv("PEARL_FUSE_WQ_WKV") || std::atoi(std::getenv("PEARL_FUSE_WQ_WKV")) != 0);  // PEARL_V4_FUSE_WQ_WKV\n'
+                '  const bool do_wqb = !std::getenv("PEARL_INFER_WQB") || std::atoi(std::getenv("PEARL_INFER_WQB")) != 0;\n'
+                '  const bool do_toa_wqb = !std::getenv("PEARL_INFER_TOA_WQB") || std::atoi(std::getenv("PEARL_INFER_TOA_WQB")) != 0;\n'
+                '  const bool do_wob = !std::getenv("PEARL_INFER_WOB") || std::atoi(std::getenv("PEARL_INFER_WOB")) != 0;\n'
+                '  const bool do_shared = std::getenv("PEARL_INFER_SHARED") && std::atoi(std::getenv("PEARL_INFER_SHARED")) != 0;  // PEARL_V4_SHARED_FP8\n'
+                '  const bool do_late = std::getenv("PEARL_REGISTER_LATE_LAYERS") && std::atoi(std::getenv("PEARL_REGISTER_LATE_LAYERS")) != 0;\n'
+                "  const int reg_layers = do_late ? kLayers : std::min(kLayers, 20);\n"
+                "  const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);\n"
+                "  const size_t wob_b = (size_t)kDim * kOPart, sob_b = (size_t)(kDim / 32) * (kOPart / 32);\n"
+                "  int reg_wq_wkv = 0, reg_wqa = 0, reg_wkv = 0, reg_wqb = 0, reg_toa_wqb = 0, reg_wob = 0, reg_sh13 = 0;\n"
+                "  for (int L = 0; L < reg_layers; ++L) {\n"
+                "    const PLayer& g = pf->pl[L];\n"
+                "    // Fused [wq_a; wkv] (N = 1280 + 512 = 1792, K = 5120): single cat2 InferLayer (zero extra weight VRAM;\n"
+                "    // eliminates wkv's entire noisy_quant + finalize + 2nd GEMM launch). Decode only mines wq_b and wo_b.\n"
+                "    if (do_fuse_wq_wkv && pearl_wq_wkv_handles[L] < 0 && g.wqa && g.sqa && g.wkv && g.skv) {\n"
+                "      int h = pearl_rt->register_infer_layer_l1_fp8_cat2(L, g.wqa, g.sqa, kQLora, g.wkv, g.skv, kHead, kDim, st);\n"
+                "      if (h >= 0) { pearl_wq_wkv_handles[L] = h; ++reg_wq_wkv; }\n"
+                "    }\n"
+                "    if (pearl_wq_wkv_handles[L] < 0) {\n"
+                "      if (pearl_wqa_handles[L] < 0 && g.wqa && g.sqa) {\n"
+                "        int h = pearl_rt->register_infer_layer_l1_fp8(L, g.wqa, g.sqa, kQLora, kDim, st);\n"
+                "        if (h >= 0) { pearl_wqa_handles[L] = h; ++reg_wqa; }\n"
+                "      }\n"
+                "      if (do_wkv && pearl_wkv_handles[L] < 0 && g.wkv && g.skv) {\n"
+                "        int h = pearl_rt->register_infer_layer_l1_fp8(L, g.wkv, g.skv, kHead, kDim, st);\n"
+                "        if (h >= 0) { pearl_wkv_handles[L] = h; ++reg_wkv; }\n"
+                "      }\n"
+                "    }",
+            ),
+            (
+                '  if (rank == 0 && (reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob + reg_sh13) > 0)\n'
+                '    std::printf("pearl[rank 0]: registered VRAM-slim FP8 layers: wq_a=%d wkv=%d wq_b=%d toa_wqb=%d wo_b=%d sh13=%d (total=%d)\\n",\n'
+                "                reg_wqa, reg_wkv, reg_wqb, reg_toa_wqb, reg_wob, reg_sh13,\n"
+                "                reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob + reg_sh13);",
+                '  if (rank == 0 && (reg_wq_wkv + reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob + reg_sh13) > 0)\n'
+                '    std::printf("pearl[rank 0]: registered VRAM-slim FP8 layers: wq_wkv=%d wq_a=%d wkv=%d wq_b=%d toa_wqb=%d wo_b=%d sh13=%d (total=%d)\\n",\n'
+                "                reg_wq_wkv, reg_wqa, reg_wkv, reg_wqb, reg_toa_wqb, reg_wob, reg_sh13,\n"
+                "                reg_wq_wkv + reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob + reg_sh13);",
+            ),
+            (
+                "    bool wqa_mined = false, wkv_mined = false;\n"
+                "    if (pearl_rt && n4 > 0 && pearl_wqa_handles[L] >= 0 && pearl_wkv_handles[L] >= 0) {\n"
+                "      const int hs[2] = {pearl_wqa_handles[L], pearl_wkv_handles[L]};\n"
+                "      bf16* const outs[2] = {p.qa + (size_t)r0 * kQLora, p.kvx + (size_t)r0 * kHead};\n"
+                "      if (pearl_rt->try_infer_gemm_fp8_shared_a_batch(hs, outs, 2, yq_r0, ys_r0, n4, st)) {\n"
+                "        wqa_mined = wkv_mined = true;\n"
+                "      }\n"
+                "    }",
+                "    bool wqa_mined = false, wkv_mined = false;\n"
+                "    if (pearl_rt && n4 > 0 && pearl_wq_wkv_handles[L] >= 0) {\n"
+                "      if (pearl_rt->try_infer_gemm_fp8_split2(pearl_wq_wkv_handles[L], yq_r0, ys_r0,\n"
+                "                                              p.qa + (size_t)r0 * kQLora, p.kvx + (size_t)r0 * kHead,\n"
+                "                                              kQLora, n4, kQLora + kHead, kDim, st, true)) {\n"
+                "        wqa_mined = wkv_mined = true;\n"
+                "      }\n"
+                "    }\n"
+                "    if (!wqa_mined && !wkv_mined && pearl_rt && n4 > 0 && pearl_wqa_handles[L] >= 0 && pearl_wkv_handles[L] >= 0) {\n"
+                "      const int hs[2] = {pearl_wqa_handles[L], pearl_wkv_handles[L]};\n"
+                "      bf16* const outs[2] = {p.qa + (size_t)r0 * kQLora, p.kvx + (size_t)r0 * kHead};\n"
+                "      if (pearl_rt->try_infer_gemm_fp8_shared_a_batch(hs, outs, 2, yq_r0, ys_r0, n4, st)) {\n"
+                "        wqa_mined = wkv_mined = true;\n"
+                "      }\n"
+                "    }",
+            ),
+        ],
+        "PEARL_V4_FUSE_WQ_WKV",
+    )
+
     print("All ds41f patches applied cleanly!")
 
 

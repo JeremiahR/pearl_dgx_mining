@@ -49,12 +49,13 @@ struct RuntimeConfig {
   bool infer_toa_wqb = true;
   bool infer_wob = true;
   bool infer_shared = false;          // shared FP8 expert [w1; w3] (PEARL_INFER_SHARED=1, default 0 until A/B verified)
+  bool fuse_wq_wkv = true;            // fused [wq_a; wkv] cat2 InferLayer (1792x5120, PEARL_FUSE_WQ_WKV, default 1)
   bool infer_decode = true;
   int infer_decode_stride = 2;
   int infer_decode_max_m = 12;        // skip c=4+ batched R>=16 decode to avoid latency dilation
   bool register_late_layers = false;  // L=20..39 skipped by CED during prefill (~1.05 GiB VRAM saved!)
-  bool infer_overlap = true;          // 2-stream ping-pong A-prep/GEMM overlap on infer_prep_st (PEARL_INFER_OVERLAP)
-  bool infer_prep_hiprio = true;      // high-priority infer_prep_st for zero inter-GEMM bubble (PEARL_INFER_PREP_HIPRIO)
+  int infer_overlap = 1;              // 2-stream overlap policy: 0=off, 1=shape-aware (default), 2=force all (PEARL_INFER_OVERLAP)
+  bool infer_prep_hiprio = false;     // normal-priority infer_prep_st avoids L2/SM starvation on GB10 (PEARL_INFER_PREP_HIPRIO)
 };
 
 struct MiningStats {
@@ -135,6 +136,14 @@ class PearlRuntime {
   bool try_infer_gemm_fp8_sum4(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
                                __nv_bfloat16* d_out_bf16, int m,
                                const __nv_bfloat16* d_sum3_part, size_t sum3_slot, cudaStream_t st);
+
+  // Run a fused dual-output Pearl-mined V4 FP8 inference GEMM (e.g. cat2 [wq_a; wkv] with N=1280+512=1792, K=5120).
+  // Runs prequant+Merkle, noisy_quant, and infer_gemm ONCE, routing cols [0, split_n) -> d_out_0 [m, split_n]
+  // and cols [split_n, n) -> d_out_1 [m, n - split_n]. Requires split_n % 128 == 0 and n % 128 == 0.
+  bool try_infer_gemm_fp8_split2(int handle, const uint8_t* d_a_fp8, const uint8_t* d_a_ue8m0,
+                                 __nv_bfloat16* d_out_0, __nv_bfloat16* d_out_1,
+                                 int split_n, int m, int n, int k, cudaStream_t st,
+                                 bool is_prefill = true);
 
   // Descriptor for one slice in a pipelined independent-A FP8 inference batch (e.g., wo_b grouped_pq 3-4 slices).
   struct InferFp8Slice {

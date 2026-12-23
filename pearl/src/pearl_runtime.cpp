@@ -370,11 +370,12 @@ RuntimeConfig config_from_env(int rank) {
   if (const char* v = std::getenv("PEARL_INFER_TOA_WQB")) c.infer_toa_wqb = (std::atoi(v) != 0);
   if (const char* v = std::getenv("PEARL_INFER_WOB")) c.infer_wob = (std::atoi(v) != 0);
   if (const char* v = std::getenv("PEARL_INFER_SHARED")) c.infer_shared = (std::atoi(v) != 0);
+  if (const char* v = std::getenv("PEARL_FUSE_WQ_WKV")) c.fuse_wq_wkv = (std::atoi(v) != 0);
   if (const char* v = std::getenv("PEARL_DECODE_MINE")) c.infer_decode = (std::atoi(v) != 0);
   if (const char* v = std::getenv("PEARL_DECODE_LAYER_STRIDE")) c.infer_decode_stride = std::max(1, std::atoi(v));
   if (const char* v = std::getenv("PEARL_DECODE_MAX_M")) c.infer_decode_max_m = std::max(4, std::atoi(v));
   if (const char* v = std::getenv("PEARL_REGISTER_LATE_LAYERS")) c.register_late_layers = (std::atoi(v) != 0);
-  if (const char* v = std::getenv("PEARL_INFER_OVERLAP")) c.infer_overlap = (std::atoi(v) != 0);
+  if (const char* v = std::getenv("PEARL_INFER_OVERLAP")) c.infer_overlap = std::clamp(std::atoi(v), 0, 2);
   if (const char* v = std::getenv("PEARL_INFER_PREP_HIPRIO")) c.infer_prep_hiprio = (std::atoi(v) != 0);
   return c;
 }
@@ -711,12 +712,14 @@ struct PearlRuntime::Impl {
     last_rate_window_s = now_s();
     poll_thr = std::thread([this] { poll_loop(); });
     submit_thr = std::thread([this] { submit_loop(); });
-    std::printf("pearl[rank %d]: started (net=%s gateway=%s infer_gw=%s[%s] idle_pct=%.0f%% [%.1fW/%.0fW] infer=%d min_m=%d shape=%dx%dx%d)\n",
+    std::printf("pearl[rank %d]: started (net=%s gateway=%s infer_gw=%s[%s] idle_pct=%.0f%% [%.1fW/%.0fW] infer=%d min_m=%d fuse_qkv=%d ov=%d hiprio=%d shape=%dx%dx%d)\n",
                 cfg.rank, cfg.network.c_str(), cfg.gateway_addr.c_str(),
                 cfg.infer_gateway_addr.empty() ? "same" : cfg.infer_gateway_addr.c_str(),
                 cfg.infer_network.c_str(),
                 cfg.idle_power_pct, cfg.idle_watts, cfg.max_power_w,
-                cfg.infer_mine ? 1 : 0, cfg.infer_min_m, cfg.idle_m, cfg.idle_n, cfg.idle_k);
+                cfg.infer_mine ? 1 : 0, cfg.infer_min_m,
+                cfg.fuse_wq_wkv ? 1 : 0, cfg.infer_overlap, cfg.infer_prep_hiprio ? 1 : 0,
+                cfg.idle_m, cfg.idle_n, cfg.idle_k);
     return true;
   }
 
@@ -1889,12 +1892,15 @@ struct PearlRuntime::Impl {
   bool try_infer_gemm_impl(int handle, const __nv_bfloat16* d_x_bf16,
                            const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
                            __nv_bfloat16* d_out_bf16, int m, cudaStream_t st, bool reuse_prev_a,
-                           const __nv_bfloat16* d_sum3_part = nullptr, size_t sum3_slot = 0) {
+                           const __nv_bfloat16* d_sum3_part = nullptr, size_t sum3_slot = 0,
+                           __nv_bfloat16* d_out_1 = nullptr, int split_n = 0,
+                           bool is_prefill = true) {
     // STRICTLY ZERO-SYNC, ZERO-ALLOC, ZERO-LOCK, ZERO-SYSCALL HOT PATH!
     if (!cfg.enabled || !cfg.infer_mine || !d_fa_codes[0]) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
     if (handle < 0 || (size_t)handle >= n_layers) return false;
-    if (m < cfg.infer_min_m || (m % 4) != 0) return false;
+    const int min_m = is_prefill ? cfg.infer_min_m : 4;
+    if (m < min_m || (m % 4) != 0) return false;
 
     const ActiveInferJob* snap = load_active_infer_job();
     if (!snap) return false;
@@ -1943,7 +1949,7 @@ struct PearlRuntime::Impl {
                             d_out_bf16, m, n, k, d_fak[0], L->d_hb, d_bnd,
                             uint32_t(infer_nonce++), uint32_t(handle), h_fhit,
                             d_fa_snap, d_fa_codes[0], d_fa_scales_snap, d_fa_scales[0], st,
-                            d_sum3_part, sum3_slot, nullptr);
+                            d_sum3_part, sum3_slot, nullptr, d_out_1, split_n);
 
     infer_calls.fetch_add(1, std::memory_order_relaxed);
     const double inf_tf = 2.0 * double(m) * double(n) * double(k) * 1e-12;
@@ -1996,7 +2002,21 @@ struct PearlRuntime::Impl {
     inf_prev_seq = snap->seq;
 
     double batch_tf = 0.0;
-    if (cfg.infer_overlap && infer_prep_st) {
+    // Shape-aware 2-stream overlap policy (PEARL_INFER_OVERLAP: 0=off, 1=smart, 2=force all):
+    //   - m <= 1024: enable 2-stream overlap for all multi-slice ops (+8% to +32% wins on GB10).
+    //   - m > 1024: enable for TOA wq_b (small-K / compute-heavy, +78 us win on norm prio),
+    //               disable for unfused wq_a+wkv pair (count == 2 && k0 >= 4096) where concurrent
+    //               15 MiB A-prep + GEMM thrashes GB10's 24 MB L2 (-28 to -113 us regression).
+    bool do_overlap = false;
+    if (infer_prep_st) {
+      if (cfg.infer_overlap >= 2) {
+        do_overlap = true;
+      } else if (cfg.infer_overlap == 1) {
+        const bool is_unfused_wqa_wkv_pair = (count == 2 && k0 >= 4096);
+        do_overlap = (m <= 1024) || !is_unfused_wqa_wkv_pair;
+      }
+    }
+    if (do_overlap) {
       // Signal infer_prep_st that shared base A (codes/scales/stats/roots) and d_ka/d_bnd are ready
       PEARL_CUDA_CHECK(cudaEventRecord(ev_inf_a_base, st));
 
@@ -2103,7 +2123,18 @@ struct PearlRuntime::Impl {
     inf_prev_x = nullptr;
 
     double batch_tf = 0.0;
-    const bool do_overlap = cfg.infer_overlap && infer_prep_st && !has_mixed_nonstd_k;
+    // Shape-aware 2-stream overlap policy (PEARL_INFER_OVERLAP: 0=off, 1=smart, 2=force all):
+    //   - m <= 1024: enable 2-stream overlap for all multi-slice ops (+22% to +32% wins on wo_b 3x/4x).
+    //   - m > 1024: enable ONLY when count >= 4 (wo_b 4x: +113 to +136 us win); use 1-stream serial
+    //               for count <= 3 (eliminates -49 us x 2 = -98 us/layer-chunk regression on wo_b 3x).
+    bool do_overlap = false;
+    if (infer_prep_st && !has_mixed_nonstd_k) {
+      if (cfg.infer_overlap >= 2) {
+        do_overlap = true;
+      } else if (cfg.infer_overlap == 1) {
+        do_overlap = (m <= 1024) || (count >= 4);
+      }
+    }
     if (do_overlap) {
       for (int s = 0; s < count; ++s) {
         d_bnds[s] = resolve_infer_bound(snap, ls[s]->k, st);
@@ -2205,6 +2236,28 @@ struct PearlRuntime::Impl {
                                d_sum3_part, sum3_slot);
   }
 
+  bool try_infer_gemm_fp8_split2(int handle, const uint8_t* d_a_fp8, const uint8_t* d_a_ue8m0,
+                                 __nv_bfloat16* d_out_0, __nv_bfloat16* d_out_1,
+                                 int split_n, int m, int n, int k, cudaStream_t st,
+                                 bool is_prefill = true) {
+    if (!cfg.enabled || !cfg.infer_mine || !d_fa_codes[0]) return false;
+    if (!d_a_fp8 || !d_a_ue8m0 || !d_out_0 || !d_out_1) return false;
+    const size_t n_layers = layers_count.load(std::memory_order_acquire);
+    if (handle < 0 || (size_t)handle >= n_layers) return false;
+    const int min_m = is_prefill ? cfg.infer_min_m : 4;
+    if (m < min_m || (m % 4) != 0) return false;
+    // split_n must be a multiple of BN=128 so each CTA writes purely to d_out_0 (stride split_n)
+    // or d_out_1 (stride n - split_n, offset col - split_n) with zero cross-boundary branching!
+    if (split_n <= 0 || split_n >= n || (split_n % 128) != 0 || (n % 128) != 0) return false;
+
+    const InferLayer* L = layers[handle].get();
+    if (!L || L->n != n || L->k != k) return false;
+    if (L->n_split > 0 && L->n_split != split_n) return false;
+
+    return try_infer_gemm_impl(handle, nullptr, d_a_fp8, d_a_ue8m0, d_out_0, m, st, false,
+                               nullptr, 0, d_out_1, split_n, is_prefill);
+  }
+
   bool try_infer_gemm_fp8_swiglu(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
                                  __nv_bfloat16* d_tmp_bf16, uint8_t* d_hq, uint8_t* d_hs,
                                  int m, cudaStream_t st) {
@@ -2253,7 +2306,10 @@ struct PearlRuntime::Impl {
       cm = end - off;
     };
 
-    if (nchunks >= 2 && cfg.infer_overlap && infer_prep_st) {
+    const bool do_swiglu_ov = (nchunks >= 2 && infer_prep_st) &&
+                              (cfg.infer_overlap >= 2 ||
+                               (cfg.infer_overlap == 1 && ((m / nchunks) <= 1024 || nchunks >= 4)));
+    if (do_swiglu_ov) {
       PEARL_CUDA_CHECK(cudaEventRecord(ev_inf_a_base, st));
       int off0 = 0, cm0 = 0;
       chunk_bounds(0, off0, cm0);
@@ -2517,6 +2573,13 @@ bool PearlRuntime::try_infer_gemm_fp8_sum4(int handle, const uint8_t* d_x_fp8, c
                                            __nv_bfloat16* d_out_bf16, int m,
                                            const __nv_bfloat16* d_sum3_part, size_t sum3_slot, cudaStream_t st) {
   return impl_->try_infer_gemm_fp8_sum4(handle, d_x_fp8, d_x_ue8m0, d_out_bf16, m, d_sum3_part, sum3_slot, st);
+}
+bool PearlRuntime::try_infer_gemm_fp8_split2(int handle, const uint8_t* d_a_fp8, const uint8_t* d_a_ue8m0,
+                                             __nv_bfloat16* d_out_0, __nv_bfloat16* d_out_1,
+                                             int split_n, int m, int n, int k, cudaStream_t st,
+                                             bool is_prefill) {
+  return impl_->try_infer_gemm_fp8_split2(handle, d_a_fp8, d_a_ue8m0, d_out_0, d_out_1,
+                                          split_n, m, n, k, st, is_prefill);
 }
 bool PearlRuntime::try_infer_gemm_fp8_shared_a_batch(const int* handles, __nv_bfloat16* const* d_outs, int count,
                                                      const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
