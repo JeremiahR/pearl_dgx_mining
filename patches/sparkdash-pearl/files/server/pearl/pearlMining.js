@@ -16,6 +16,11 @@ const PROFILE_PATH = path.join(RUN_DIR, "pearl_profile");
 const WATCHDOG_STATUS_PATH = path.join(RUN_DIR, "pearl_watchdog_status.json");
 const CONF_PATH = process.env.PEARL_CONF_PATH || path.join(HOME, "code", "fp8dgx4", "scripts", "pearl.conf");
 const HISTORY_PATH = process.env.PEARL_HISTORY_PATH || path.join(ROOT, "config", "pearl-mining-history.json");
+const PRICE_30D_CACHE_PATH =
+  process.env.PEARL_PRICE_CACHE_PATH ||
+  (process.env.PEARL_HISTORY_PATH
+    ? path.join(path.dirname(HISTORY_PATH), "pearl-price-30d.json")
+    : path.join(ROOT, "config", "pearl-price-30d.json"));
 
 const IDLE_PROFILES = {
   off: {
@@ -68,6 +73,8 @@ const IDLE_PROFILES = {
 const PEARL_BLOCK_TIME_S = 194.0;
 const BLOCKS_PER_DAY = 86400.0 / PEARL_BLOCK_TIME_S;
 const MARKET_TTL_MS = 60_000;
+export const PRICE_30D_TTL_MS = 6 * 60 * 60 * 1000; // Refresh 30-day average PRL price every 6 hours
+const DEFAULT_CMC_ID = 41876;
 const LIVE_HISTORY_MAX = 360; // 30 minutes at 5s cadence
 const BUCKET_MS = 5 * 60 * 1000; // 5-minute persistent buckets
 const HISTORY_5M_MAX = 8640; // 30 full days at 5m cadence
@@ -191,7 +198,101 @@ function safeDelta(start, end) {
   return end >= start ? end - start : Math.max(0, end);
 }
 
-export function createPearlMiningService({ monitors, getSettings }) {
+function utcDateFromSec(tsSec) {
+  return new Date(tsSec * 1000).toISOString().slice(0, 10);
+}
+
+function summarize30dSeries(pairs, source) {
+  const cleaned = [];
+  for (const [tsRaw, priceRaw] of pairs) {
+    const ts = Math.floor(Number(tsRaw));
+    const price = Number(priceRaw);
+    if (Number.isFinite(ts) && ts > 0 && Number.isFinite(price) && price > 0) {
+      cleaned.push([ts, price]);
+    }
+  }
+  if (cleaned.length === 0) return null;
+  cleaned.sort((a, b) => a[0] - b[0]);
+
+  let sum = 0;
+  let minUsd = Infinity;
+  let maxUsd = -Infinity;
+  const sortedPrices = [];
+  for (const [, p] of cleaned) {
+    sum += p;
+    if (p < minUsd) minUsd = p;
+    if (p > maxUsd) maxUsd = p;
+    sortedPrices.push(p);
+  }
+  sortedPrices.sort((a, b) => a - b);
+  const mid = Math.floor(sortedPrices.length / 2);
+  const medianUsd =
+    sortedPrices.length % 2 === 1
+      ? sortedPrices[mid]
+      : (sortedPrices[mid - 1] + sortedPrices[mid]) / 2;
+
+  const avgUsd = sum / cleaned.length;
+  const startDate = utcDateFromSec(cleaned[0][0]);
+  const endDate = utcDateFromSec(cleaned[cleaned.length - 1][0]);
+
+  return {
+    avgUsd: Math.round(avgUsd * 1e6) / 1e6,
+    medianUsd: Math.round(medianUsd * 1e6) / 1e6,
+    minUsd: Math.round(minUsd * 1e6) / 1e6,
+    maxUsd: Math.round(maxUsd * 1e6) / 1e6,
+    samples: cleaned.length,
+    windowDays: 30,
+    startDate,
+    endDate,
+    windowRange: `${startDate}..${endDate}`,
+    source,
+  };
+}
+
+export function parseCmc30dChart(payload) {
+  const points = payload?.data?.points;
+  if (!points || typeof points !== "object") return null;
+  const pairs = [];
+  for (const [tsKey, entry] of Object.entries(points)) {
+    const vec = Array.isArray(entry?.v) && entry.v.length > 0 ? entry.v : entry?.c;
+    if (!Array.isArray(vec) || vec.length === 0) continue;
+    pairs.push([Number(tsKey), Number(vec[0])]);
+  }
+  return summarize30dSeries(pairs, "CoinMarketCap (30d avg)");
+}
+
+export function parseCoinGecko30dChart(payload) {
+  const prices = payload?.prices;
+  if (!Array.isArray(prices) || prices.length === 0) return null;
+  const pairs = [];
+  for (const row of prices) {
+    if (!Array.isArray(row) || row.length < 2) continue;
+    pairs.push([Math.floor(Number(row[0]) / 1000), Number(row[1])]);
+  }
+  return summarize30dSeries(pairs, "CoinGecko (30d avg)");
+}
+
+function loadPersisted30dPrice() {
+  const raw = readJsonSafe(PRICE_30D_CACHE_PATH);
+  if (!raw || typeof raw !== "object") return null;
+  const avg = Number(raw.avgUsd);
+  if (!Number.isFinite(avg) || avg <= 0) return null;
+  return {
+    avgUsd: avg,
+    medianUsd: Number.isFinite(Number(raw.medianUsd)) ? Number(raw.medianUsd) : null,
+    minUsd: Number.isFinite(Number(raw.minUsd)) ? Number(raw.minUsd) : null,
+    maxUsd: Number.isFinite(Number(raw.maxUsd)) ? Number(raw.maxUsd) : null,
+    samples: Number.isFinite(Number(raw.samples)) ? Number(raw.samples) : null,
+    windowDays: Number.isFinite(Number(raw.windowDays)) ? Number(raw.windowDays) : 30,
+    windowRange: typeof raw.windowRange === "string" && raw.windowRange ? raw.windowRange : null,
+    source: typeof raw.source === "string" && raw.source ? raw.source : "CoinMarketCap (30d avg)",
+    fetchedAt: Number.isFinite(Number(raw.fetchedAt)) ? Number(raw.fetchedAt) : 0,
+    cmcId: Number.isFinite(Number(raw.cmcId)) && Number(raw.cmcId) > 0 ? Number(raw.cmcId) : DEFAULT_CMC_ID,
+  };
+}
+
+export function createPearlMiningService({ monitors, getSettings, fetchImpl } = {}) {
+  const doFetch = fetchImpl || globalThis.fetch;
   const history = []; // live 5s points (last 30m)
   const history5m = loadPersisted5m(); // persistent 5m buckets (up to 30d)
   let prevLiveTs = 0;
@@ -218,9 +319,11 @@ export function createPearlMiningService({ monitors, getSettings }) {
     endInferProofs: 0,
   };
 
+  const cached30d = loadPersisted30dPrice();
   const market = {
     fetchedAt: 0,
     fetching: false,
+    cmcId: cached30d?.cmcId ?? DEFAULT_CMC_ID,
     networkHashrateMacS: null,
     networkDifficulty: null,
     networkHeight: null,
@@ -229,11 +332,39 @@ export function createPearlMiningService({ monitors, getSettings }) {
     poolShareOfNetwork: null,
     payoutMinPrl: 1,
     payoutSchedule: "every 2 hours",
-    prlPriceUsd: null,
+    // Active valuation price used for estimates: 30d avg when available, else spot
+    prlPriceUsd: cached30d?.avgUsd ?? null,
+    prlPrice30dAvgUsd: cached30d?.avgUsd ?? null,
+    prlPrice30dMedianUsd: cached30d?.medianUsd ?? null,
+    prlPrice30dMinUsd: cached30d?.minUsd ?? null,
+    prlPrice30dMaxUsd: cached30d?.maxUsd ?? null,
+    prlPrice30dSamples: cached30d?.samples ?? null,
+    prlPrice30dFetchedAt: cached30d?.fetchedAt ?? 0,
+    prlPrice30dSource: cached30d?.source ?? null,
+    prlPriceSpotUsd: null,
+    prlPriceSpotSource: null,
+    prlPriceWindowDays: cached30d?.windowDays ?? 30,
+    prlPriceWindowRange: cached30d?.windowRange ?? null,
+    prlPriceBasis: cached30d?.avgUsd ? "30d_avg" : null,
     prlPriceChange24h: null,
-    prlPriceSource: null,
+    prlPriceSource: cached30d?.avgUsd ? cached30d.source : null,
     error: null,
   };
+
+  function syncActivePrlPrice() {
+    if (Number.isFinite(market.prlPrice30dAvgUsd) && market.prlPrice30dAvgUsd > 0) {
+      market.prlPriceUsd = market.prlPrice30dAvgUsd;
+      market.prlPriceBasis = "30d_avg";
+      market.prlPriceSource = market.prlPrice30dSource || "CoinMarketCap (30d avg)";
+    } else if (Number.isFinite(market.prlPriceSpotUsd) && market.prlPriceSpotUsd > 0) {
+      market.prlPriceUsd = market.prlPriceSpotUsd;
+      market.prlPriceBasis = "spot";
+      market.prlPriceSource = market.prlPriceSpotSource || "CoinMarketCap";
+    } else {
+      market.prlPriceUsd = null;
+      market.prlPriceBasis = null;
+    }
+  }
 
   const account = {
     fetchedAt: 0,
@@ -255,28 +386,40 @@ export function createPearlMiningService({ monitors, getSettings }) {
     return "";
   }
 
-  async function refreshMarket(force = false) {
+  async function refreshMarket(force = false, opts = {}) {
     const now = Date.now();
     if (market.fetching) return;
-    if (!force && now - market.fetchedAt < MARKET_TTL_MS && market.networkHashrateMacS && market.prlPriceUsd) return;
+    const force30d = Boolean(opts?.force30d);
+    const chartStale =
+      force30d || !market.prlPrice30dAvgUsd || now - market.prlPrice30dFetchedAt >= PRICE_30D_TTL_MS;
+    if (
+      !force &&
+      !force30d &&
+      now - market.fetchedAt < MARKET_TTL_MS &&
+      market.networkHashrateMacS &&
+      market.prlPriceUsd &&
+      (!market.prlPrice30dAvgUsd || !chartStale)
+    ) {
+      return;
+    }
     market.fetching = true;
     try {
       const wallet = getWalletAddress();
       const [perynRes, cmcRes, cbRes, acctRes] = await Promise.allSettled([
-        fetch("https://peryn.ai/api/live", {
+        doFetch("https://peryn.ai/api/live", {
           headers: { "User-Agent": "Mozilla/5.0 sparkDash-pearl/1.0", Accept: "application/json" },
           signal: AbortSignal.timeout(8000),
         }).then((r) => (r.ok ? r.json() : Promise.reject(new Error(`Peryn HTTP ${r.status}`)))),
-        fetch("https://api.coinmarketcap.com/data-api/v3/cryptocurrency/detail/lite?slug=pearlresearch", {
+        doFetch("https://api.coinmarketcap.com/data-api/v3/cryptocurrency/detail/lite?slug=pearlresearch", {
           headers: { "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36", Accept: "application/json" },
           signal: AbortSignal.timeout(8000),
         }).then((r) => (r.ok ? r.json() : Promise.reject(new Error(`CMC HTTP ${r.status}`)))),
-        fetch("https://api.coinbase.com/v2/prices/PEARL-USD/spot", {
+        doFetch("https://api.coinbase.com/v2/prices/PEARL-USD/spot", {
           headers: { "User-Agent": "Mozilla/5.0 sparkDash-pearl/1.0", Accept: "application/json" },
           signal: AbortSignal.timeout(8000),
         }).then((r) => (r.ok ? r.json() : Promise.reject(new Error(`Coinbase HTTP ${r.status}`)))),
         wallet
-          ? fetch(`https://app.peryn.ai/api/v1/miner/${encodeURIComponent(wallet)}`, {
+          ? doFetch(`https://app.peryn.ai/api/v1/miner/${encodeURIComponent(wallet)}`, {
               headers: { "User-Agent": "Mozilla/5.0 sparkDash-pearl/1.0", Accept: "application/json" },
               signal: AbortSignal.timeout(8000),
             }).then((r) => (r.ok ? r.json() : Promise.reject(new Error(`Peryn miner HTTP ${r.status}`))))
@@ -298,20 +441,78 @@ export function createPearlMiningService({ monitors, getSettings }) {
         market.error = String(perynRes.reason?.message || perynRes.reason || "Peryn fetch failed");
       }
 
-      // Pearl Research ($PRL) live price: CoinMarketCap (pearlresearch) primary, Coinbase PEARL-USD fallback
-      const cmcStats = cmcRes.status === "fulfilled" ? cmcRes.value?.data?.statistics : null;
+      // Pearl Research ($PRL) live spot price: CoinMarketCap (pearlresearch) primary, Coinbase PEARL-USD fallback
+      const cmcData = cmcRes.status === "fulfilled" ? cmcRes.value?.data : null;
+      const cmcIdNum = Number(cmcData?.id);
+      if (Number.isInteger(cmcIdNum) && cmcIdNum > 0) {
+        market.cmcId = cmcIdNum;
+      }
+      const cmcStats = cmcData?.statistics ?? null;
       const cmcPrice = Number(cmcStats?.price);
       const cbPrice = cbRes.status === "fulfilled" ? Number(cbRes.value?.data?.amount) : NaN;
       if (Number.isFinite(cmcPrice) && cmcPrice > 0) {
-        market.prlPriceUsd = cmcPrice;
+        market.prlPriceSpotUsd = cmcPrice;
+        market.prlPriceSpotSource = "CoinMarketCap";
         market.prlPriceChange24h = Number.isFinite(Number(cmcStats?.priceChangePercentage24h))
           ? Number(cmcStats.priceChangePercentage24h)
           : null;
-        market.prlPriceSource = "CoinMarketCap";
       } else if (Number.isFinite(cbPrice) && cbPrice > 0) {
-        market.prlPriceUsd = cbPrice;
-        market.prlPriceSource = "Coinbase";
+        market.prlPriceSpotUsd = cbPrice;
+        market.prlPriceSpotSource = "Coinbase";
       }
+
+      // 30-day average PRL price: refreshed every 6 hours (CMC detail/chart range=1M primary, CoinGecko 30d fallback)
+      if (chartStale) {
+        let summary30d = null;
+        try {
+          const chartUrl = `https://api.coinmarketcap.com/data-api/v3/cryptocurrency/detail/chart?id=${market.cmcId}&range=1M`;
+          const chartResp = await doFetch(chartUrl, {
+            headers: { "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36", Accept: "application/json" },
+            signal: AbortSignal.timeout(10000),
+          });
+          if (chartResp.ok) {
+            summary30d = parseCmc30dChart(await chartResp.json());
+          }
+        } catch {
+          // Fall through to CoinGecko fallback
+        }
+
+        if (!summary30d) {
+          try {
+            const cgResp = await doFetch(
+              "https://api.coingecko.com/api/v3/coins/pearl-2/market_chart?vs_currency=usd&days=30",
+              {
+                headers: { "User-Agent": "Mozilla/5.0 sparkDash-pearl/1.0", Accept: "application/json" },
+                signal: AbortSignal.timeout(10000),
+              }
+            );
+            if (cgResp.ok) {
+              summary30d = parseCoinGecko30dChart(await cgResp.json());
+            }
+          } catch {
+            // Keep prior cached 30d avg or fall back to live spot
+          }
+        }
+
+        if (summary30d) {
+          market.prlPrice30dAvgUsd = summary30d.avgUsd;
+          market.prlPrice30dMedianUsd = summary30d.medianUsd;
+          market.prlPrice30dMinUsd = summary30d.minUsd;
+          market.prlPrice30dMaxUsd = summary30d.maxUsd;
+          market.prlPrice30dSamples = summary30d.samples;
+          market.prlPriceWindowDays = summary30d.windowDays;
+          market.prlPriceWindowRange = summary30d.windowRange;
+          market.prlPrice30dSource = summary30d.source;
+          market.prlPrice30dFetchedAt = Date.now();
+          writeJsonAtomic(PRICE_30D_CACHE_PATH, {
+            ...summary30d,
+            cmcId: market.cmcId,
+            fetchedAt: market.prlPrice30dFetchedAt,
+          });
+        }
+      }
+
+      syncActivePrlPrice();
 
       if (acctRes.status === "fulfilled" && acctRes.value && typeof acctRes.value === "object") {
         const a = acctRes.value;
@@ -398,7 +599,13 @@ export function createPearlMiningService({ monitors, getSettings }) {
   function computeEarnings(clusterTmacS, totalGpuPowerW, sparkCount) {
     const netMacS = market.networkHashrateMacS;
     const blockReward = market.blockRewardPrl;
-    const prlUsd = market.prlPriceUsd;
+    // Primary valuation basis: 30-day average PRL price; fall back to live spot only if 30d avg unavailable
+    const prlUsd =
+      Number.isFinite(market.prlPrice30dAvgUsd) && market.prlPrice30dAvgUsd > 0
+        ? market.prlPrice30dAvgUsd
+        : Number.isFinite(market.prlPriceSpotUsd) && market.prlPriceSpotUsd > 0
+          ? market.prlPriceSpotUsd
+          : market.prlPriceUsd;
     const { kwhPrice, currency } = resolveKwhPrice();
 
     let prlPerHour = null;
@@ -442,6 +649,11 @@ export function createPearlMiningService({ monitors, getSettings }) {
       usdPerMonth,
       networkSharePct,
       prlPriceUsd: prlUsd,
+      prlPrice30dAvgUsd: market.prlPrice30dAvgUsd,
+      prlPriceSpotUsd: market.prlPriceSpotUsd,
+      prlPriceWindowDays: market.prlPriceWindowDays,
+      prlPriceWindowRange: market.prlPriceWindowRange,
+      prlPriceBasis: market.prlPriceBasis,
       incrementalMiningW: Math.round(incrementalMiningW * 10) / 10,
       miningKwhPerDay: Math.round(miningKwhPerDay * 100) / 100,
       totalKwhPerDay: Math.round(totalKwhPerDay * 100) / 100,
@@ -973,6 +1185,17 @@ export function createPearlMiningService({ monitors, getSettings }) {
         payoutMinPrl: market.payoutMinPrl,
         payoutSchedule: market.payoutSchedule,
         prlPriceUsd: market.prlPriceUsd,
+        prlPrice30dAvgUsd: market.prlPrice30dAvgUsd,
+        prlPrice30dMedianUsd: market.prlPrice30dMedianUsd,
+        prlPrice30dMinUsd: market.prlPrice30dMinUsd,
+        prlPrice30dMaxUsd: market.prlPrice30dMaxUsd,
+        prlPrice30dSamples: market.prlPrice30dSamples,
+        prlPrice30dFetchedAt: market.prlPrice30dFetchedAt,
+        prlPriceSpotUsd: market.prlPriceSpotUsd,
+        prlPriceSpotSource: market.prlPriceSpotSource,
+        prlPriceWindowDays: market.prlPriceWindowDays,
+        prlPriceWindowRange: market.prlPriceWindowRange,
+        prlPriceBasis: market.prlPriceBasis,
         prlPriceChange24h: market.prlPriceChange24h,
         prlPriceSource: market.prlPriceSource,
         prlPerDayPerTmac,

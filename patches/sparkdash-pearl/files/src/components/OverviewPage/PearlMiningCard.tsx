@@ -56,6 +56,11 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
   const net = hero.netUsdPerDay;
   const netLabel =
     net != null ? `${net >= 0 ? "+" : "-"}$${Math.abs(net).toFixed(2)} net/d` : null;
+  const is30dBasis = (st.market.prlPriceBasis ?? (st.market.prlPrice30dAvgUsd ? "30d_avg" : "spot")) === "30d_avg";
+  const priceTag = is30dBasis ? "30d avg" : "spot";
+  const priceTooltip = is30dBasis
+    ? `Estimates use 30d avg PRL ($${st.market.prlPriceUsd?.toFixed(4) ?? "—"}, ${st.market.prlPriceWindowRange || "last 30d"})${st.market.prlPriceSpotUsd ? ` · live spot $${st.market.prlPriceSpotUsd.toFixed(4)}` : ""}`
+    : `Estimates use live spot PRL ($${st.market.prlPriceUsd?.toFixed(4) ?? "—"})`;
 
   return (
     <section className="panel ov-card pm-ov-card" aria-label="Pearl Mining">
@@ -126,7 +131,9 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
           </div>
         </div>
         <div className="pm-ov-sub" style={{ textAlign: "right" }}>
-          <div>{st.market.prlPriceUsd ? `$${st.market.prlPriceUsd.toFixed(2)}/PRL` : st.pool.split(":")[0]}</div>
+          <div title={priceTooltip}>
+            {st.market.prlPriceUsd ? `$${st.market.prlPriceUsd.toFixed(2)}/PRL (${priceTag})` : st.pool.split(":")[0]}
+          </div>
           <div>
             {st.shares.accepted} shares · {st.protocol.toUpperCase()}
           </div>

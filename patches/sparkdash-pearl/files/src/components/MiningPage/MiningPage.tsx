@@ -322,6 +322,11 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
       : status?.history ?? [];
 
   const priceChg = status?.market.prlPriceChange24h;
+  const priceBasis = status?.market.prlPriceBasis ?? (status?.market.prlPrice30dAvgUsd ? "30d_avg" : "spot");
+  const is30dBasis = priceBasis === "30d_avg";
+  const priceBasisLabel = is30dBasis ? "30d avg" : "spot";
+  const priceWindowRange = status?.market.prlPriceWindowRange ?? null;
+  const spotPrice = status?.market.prlPriceSpotUsd ?? null;
   const hero = status?.headlineEarnings ?? status?.earnings;
   const h = status?.health;
 
@@ -349,11 +354,24 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
                   target="_blank"
                   rel="noreferrer"
                   style={{ color: "var(--color-text-strong)", fontWeight: 700, textDecoration: "none" }}
-                  title={`Source: ${status.market.prlPriceSource || "CoinMarketCap"}`}
+                  title={
+                    is30dBasis
+                      ? `30-day avg PRL valuation (${priceWindowRange || "last 30d"} · ${status.market.prlPrice30dSamples ?? "?"} pts) · Source: ${status.market.prlPriceSource || "CoinMarketCap"}`
+                      : `Live spot PRL valuation · Source: ${status.market.prlPriceSource || "CoinMarketCap"}`
+                  }
                 >
-                  ${status.market.prlPriceUsd.toFixed(4)}
+                  ${status.market.prlPriceUsd.toFixed(2)} ({priceBasisLabel})
                 </a>
-                {priceChg != null ? (
+                {is30dBasis && spotPrice != null ? (
+                  <span style={{ marginLeft: 5, color: "var(--color-muted)" }}>
+                    · spot ${spotPrice.toFixed(2)}
+                    {priceChg != null ? (
+                      <span style={{ marginLeft: 3, color: priceChg >= 0 ? "#4ade80" : "#f87171", fontWeight: 600 }}>
+                        ({priceChg >= 0 ? "+" : ""}{priceChg.toFixed(1)}%)
+                      </span>
+                    ) : null}
+                  </span>
+                ) : priceChg != null ? (
                   <span style={{ marginLeft: 4, color: priceChg >= 0 ? "#4ade80" : "#f87171", fontWeight: 600 }}>
                     ({priceChg >= 0 ? "+" : ""}{priceChg.toFixed(1)}%)
                   </span>
@@ -407,7 +425,7 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
       <div className="pm-kpis">
         <div className="pm-kpi pm-kpi--hero">
           <div className="pm-kpi__label">
-            Projected Daily Net (@ {(kwhRate * 100).toFixed(1)}¢){status?.headlineEarnings?.basis === "60m-avg" ? " · 60m avg" : ""}
+            Projected Daily Net (@ {(kwhRate * 100).toFixed(1)}¢ · {priceBasisLabel} PRL){status?.headlineEarnings?.basis === "60m-avg" ? " · 60m hash" : ""}
           </div>
           <div className="pm-kpi__value" style={{ color: anonymize ? "var(--color-muted)" : (hero?.netUsdPerDay ?? 0) >= 0 ? "#4ade80" : "#f87171" }}>
             {anonymize ? "••• / d" : `${fmtUsd(hero?.netUsdPerDay, true)} / d`}
@@ -423,7 +441,7 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
 
         <div className="pm-kpi pm-kpi--hero">
           <div className="pm-kpi__label">
-            Projected 30-Day Net{status?.headlineEarnings?.basis === "60m-avg" ? " · 60m avg" : ""}
+            Projected 30-Day Net ({priceBasisLabel} PRL){status?.headlineEarnings?.basis === "60m-avg" ? " · 60m hash" : ""}
           </div>
           <div className="pm-kpi__value" style={{ color: anonymize ? "var(--color-muted)" : (hero?.netUsdPerMonth ?? 0) >= 0 ? "#4ade80" : "#f87171" }}>
             {anonymize ? "••• / 30d" : `${fmtUsd(hero?.netUsdPerMonth, true)} / 30d`}
@@ -478,7 +496,7 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
           <div className="pm-card__head">
             <h2 className="pm-card__title">Idle Mining Thermal Target (Auto-Tuned)</h2>
             <span style={{ fontSize: 11.5, color: "var(--color-muted)" }}>
-              Net of {(kwhRate * 100).toFixed(1)}¢/kWh electric · Preempts &lt;2 ms for {inferLabel}
+              Net of {(kwhRate * 100).toFixed(1)}¢/kWh electric · PRL {status?.market.prlPriceUsd ? `$${status.market.prlPriceUsd.toFixed(2)} (${priceBasisLabel})` : priceBasisLabel} · Preempts &lt;2 ms for {inferLabel}
             </span>
           </div>
 
@@ -665,7 +683,7 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
         <div className="pm-card__head">
           <h2 className="pm-card__title">Recent Mining &amp; Projections (5m · 60m · 1d · 30d)</h2>
           <span style={{ fontSize: 11.5, color: "var(--color-muted)" }}>
-            Tracked every 5m · Split by Idle ({idleLabel}) &amp; Inference ({inferLabel}) · Electric {(kwhRate * 100).toFixed(1)}¢/kWh
+            Tracked every 5m · Split by Idle ({idleLabel}) &amp; Inference ({inferLabel}) · PRL {status?.market.prlPriceUsd ? `$${status.market.prlPriceUsd.toFixed(2)} (${priceBasisLabel}${priceWindowRange ? `, ${priceWindowRange}` : ""})` : priceBasisLabel} · Electric {(kwhRate * 100).toFixed(1)}¢/kWh
           </span>
         </div>
         <table className="pm-table">

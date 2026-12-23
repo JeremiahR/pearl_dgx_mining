@@ -299,3 +299,194 @@ test("stale pre-inference tmac_s is zeroed when infer_calls grows and idle_iters
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function makeJsonResponse(data, ok = true, status = 200) {
+  return Promise.resolve({
+    ok,
+    status,
+    json: () => Promise.resolve(data),
+  });
+}
+
+test("30-day average PRL price from CMC chart drives computeEarnings, persists cache, and honors 6h TTL", async () => {
+  const { tmpDir, confPath, histPath, monitors } = setupFixture({ tmac: 50.0 });
+  const cachePath = path.join(tmpDir, "pearl-price-30d.json");
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_PRICE_CACHE_PATH = cachePath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+
+  let chartFetches = 0;
+  const fakeFetch = (url) => {
+    if (url.includes("peryn.ai/api/live")) {
+      return makeJsonResponse({
+        pool: {
+          networkHashrate: 100e18,
+          blockRewardPrl: 2000,
+          shareOfNetwork: 0.17,
+          networkHeight: 160726,
+          networkDifficulty: 67000000,
+          activeWorkersLastHour: 34000,
+        },
+      });
+    }
+    if (url.includes("detail/lite")) {
+      return makeJsonResponse({
+        data: {
+          id: 41876,
+          statistics: { price: 1.48, priceChangePercentage24h: 3.7 },
+        },
+      });
+    }
+    if (url.includes("detail/chart?id=41876&range=1M")) {
+      chartFetches += 1;
+      return makeJsonResponse({
+        data: {
+          points: {
+            "1795406400": { v: [2.10, 1000000] },
+            "1796702400": { v: [1.50, 1000000] },
+            "1798000923": { v: [1.23, 1000000] },
+          },
+        },
+      });
+    }
+    if (url.includes("coinbase.com")) {
+      return makeJsonResponse({ data: { amount: "1.49" } });
+    }
+    if (url.includes("app.peryn.ai/api/v1/miner/")) {
+      return makeJsonResponse({ balance: { owedPrl: 1.0, pendingPrl: 0, paidPrl: 9.0 } });
+    }
+    return makeJsonResponse({}, false, 404);
+  };
+
+  const { createPearlMiningService, PRICE_30D_TTL_MS } = await import(`../pearlMining.js?t=7-${Date.now()}`);
+  assert.equal(PRICE_30D_TTL_MS, 6 * 60 * 60 * 1000);
+  const svc = createPearlMiningService({
+    monitors,
+    getSettings: () => ({ energyPricePerKwh: 0.145, energyCurrency: "$" }),
+    fetchImpl: fakeFetch,
+  });
+  try {
+    await svc.refreshMarket(true);
+    const st = svc.buildStatus();
+    // Mean of [2.10, 1.50, 1.23] = 4.83 / 3 = 1.61
+    assert.equal(chartFetches, 1);
+    assert.equal(st.market.prlPriceBasis, "30d_avg");
+    assert.equal(st.market.prlPriceWindowDays, 30);
+    assert.equal(st.market.prlPriceWindowRange, "2026-11-23..2026-12-23");
+    assert.equal(st.market.prlPrice30dAvgUsd, 1.61);
+    assert.equal(st.market.prlPrice30dMedianUsd, 1.5);
+    assert.equal(st.market.prlPrice30dMinUsd, 1.23);
+    assert.equal(st.market.prlPrice30dMaxUsd, 2.1);
+    assert.equal(st.market.prlPrice30dSamples, 3);
+    assert.equal(st.market.prlPriceSpotUsd, 1.48);
+    assert.equal(st.market.prlPriceUsd, 1.61);
+
+    // Earnings must use 30d avg ($1.61), NOT live spot ($1.48)
+    assert.equal(st.earnings.prlPriceUsd, 1.61);
+    assert.equal(st.earnings.prlPrice30dAvgUsd, 1.61);
+    assert.equal(st.earnings.prlPriceSpotUsd, 1.48);
+    assert.equal(st.earnings.prlPriceBasis, "30d_avg");
+    assert.equal(st.earnings.prlPriceWindowRange, "2026-11-23..2026-12-23");
+    assert.ok(Math.abs(st.earnings.usdPerDay - st.earnings.prlPerDay * 1.61) < 1e-6);
+    assert.ok(Math.abs(st.earnings.usdPerMonth - st.earnings.prlPerMonth * 1.61) < 1e-5);
+    assert.ok(Math.abs(st.account.totalEarnedUsd - 10.0 * 1.61) < 1e-6);
+
+    // Persisted cache file written
+    assert.ok(fs.existsSync(cachePath));
+
+    // Second refresh within 6h TTL must NOT re-fetch the 30d chart endpoint
+    await svc.refreshMarket(true);
+    assert.equal(chartFetches, 1, "30d chart should stay cached within 6h TTL");
+
+    // Restarted service restores 30d avg immediately from disk cache before any network call
+    const svc2 = createPearlMiningService({ monitors, getSettings: () => ({}), fetchImpl: fakeFetch });
+    try {
+      const st2 = svc2.buildStatus();
+      assert.equal(st2.market.prlPrice30dAvgUsd, 1.61);
+      assert.equal(st2.market.prlPriceUsd, 1.61);
+      assert.equal(st2.market.prlPriceBasis, "30d_avg");
+      assert.equal(st2.market.prlPriceWindowRange, "2026-11-23..2026-12-23");
+    } finally {
+      svc2.stop();
+    }
+  } finally {
+    svc.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    delete process.env.PEARL_PRICE_CACHE_PATH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("30d price falls back to CoinGecko when CMC chart fails, and to live spot when both 30d feeds fail", async () => {
+  const { tmpDir, confPath, histPath, monitors } = setupFixture({ tmac: 50.0 });
+  const cachePathCg = path.join(tmpDir, "price-cg.json");
+  const cachePathSpot = path.join(tmpDir, "price-spot.json");
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+
+  const makeFetcher = (allowCoinGecko) => (url) => {
+    if (url.includes("peryn.ai/api/live")) {
+      return makeJsonResponse({
+        pool: { networkHashrate: 100e18, blockRewardPrl: 2000, networkHeight: 160726 },
+      });
+    }
+    if (url.includes("detail/lite")) {
+      return makeJsonResponse({ data: { id: 41876, statistics: { price: 1.45, priceChangePercentage24h: -1.2 } } });
+    }
+    if (url.includes("detail/chart")) {
+      return makeJsonResponse({}, false, 503);
+    }
+    if (url.includes("coingecko.com")) {
+      return allowCoinGecko
+        ? makeJsonResponse({
+            prices: [
+              [1795406400000, 1.80],
+              [1798000923000, 1.40],
+            ],
+          })
+        : makeJsonResponse({}, false, 429);
+    }
+    return makeJsonResponse({}, false, 404);
+  };
+
+  // Case 1: CoinGecko fallback succeeds
+  process.env.PEARL_PRICE_CACHE_PATH = cachePathCg;
+  const mod1 = await import(`../pearlMining.js?t=8-${Date.now()}`);
+  const svcCg = mod1.createPearlMiningService({ monitors, getSettings: () => ({}), fetchImpl: makeFetcher(true) });
+  try {
+    await svcCg.refreshMarket(true);
+    const st = svcCg.buildStatus();
+    assert.equal(st.market.prlPriceBasis, "30d_avg");
+    assert.equal(st.market.prlPrice30dAvgUsd, 1.6);
+    assert.equal(st.market.prlPriceUsd, 1.6);
+    assert.equal(st.market.prlPriceSpotUsd, 1.45);
+    assert.equal(st.market.prlPriceSource, "CoinGecko (30d avg)");
+    assert.ok(Math.abs(st.earnings.usdPerDay - st.earnings.prlPerDay * 1.6) < 1e-6);
+  } finally {
+    svcCg.stop();
+  }
+
+  // Case 2: Both 30d sources fail -> live spot fallback
+  process.env.PEARL_PRICE_CACHE_PATH = cachePathSpot;
+  const mod2 = await import(`../pearlMining.js?t=9-${Date.now()}`);
+  const svcSpot = mod2.createPearlMiningService({ monitors, getSettings: () => ({}), fetchImpl: makeFetcher(false) });
+  try {
+    await svcSpot.refreshMarket(true);
+    const st = svcSpot.buildStatus();
+    assert.equal(st.market.prlPriceBasis, "spot");
+    assert.equal(st.market.prlPrice30dAvgUsd, null);
+    assert.equal(st.market.prlPriceSpotUsd, 1.45);
+    assert.equal(st.market.prlPriceUsd, 1.45);
+    assert.equal(st.earnings.prlPriceBasis, "spot");
+    assert.ok(Math.abs(st.earnings.usdPerDay - st.earnings.prlPerDay * 1.45) < 1e-6);
+  } finally {
+    svcSpot.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    delete process.env.PEARL_PRICE_CACHE_PATH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

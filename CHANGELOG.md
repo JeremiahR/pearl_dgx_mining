@@ -7,6 +7,20 @@ For standalone shareable release pages with embedded charts and interpretation g
 
 ---
 
+## [Unreleased]
+
+### Added & Improved — Native Rust `pearl-watchdog`, 30-Day Average `PRL` Price Pipeline & Mid-Tech 3-Path README
+- **Native Zero-Dependency Rust `pearl-watchdog` ([`pearl-watchdog/`](pearl-watchdog/Cargo.toml), [`scripts/build-pearl-watchdog.sh`](scripts/build-pearl-watchdog.sh)):**
+  - Rewrote [`scripts/pearl-watchdog.py`](scripts/pearl-watchdog.py) into a pure-`std` (0 external crates) Rust daemon (`~453–493 KiB` stripped release binary, compiles offline in `< 3 s`, 21/21 `cargo test` PASS) with 100% parity for closed-loop PD thermal control (`off / low / med / high`), derivative damping (`±0.4°C`), `2.0 GiB` unified-memory OOM guard, parallel SSH ControlMaster probing, mainnet/testnet2 gateway self-healing, `dsfront`/`vision` health checks, and exact 27-key `pearl_watchdog_status.json` schema. Deployed live on `spark-1`.
+- **Automated 30-Day Average Pearl (`PRL`) Price Pipeline ([`scripts/fetch_prl_price.py`](scripts/fetch_prl_price.py), [`benchmarks/prl_price_30d.json`](benchmarks/prl_price_30d.json), [`patches/sparkdash-pearl/`](patches/sparkdash-pearl/)):**
+  - Pulls the rolling **30-day average `PRL` price** (`$1.6104/PRL` across 701 hourly CoinMarketCap points, `2026-11-23` → `2026-12-23`, with CoinGecko 30d & spot fallbacks) plus live Peryn network stats (`106.45–106.79 E-MAC/s`) and per-TF / per-workload USD earning estimates.
+  - Updated [`patches/sparkdash-pearl/`](patches/sparkdash-pearl/) backend (`pearlMining.js`, 6h cached refresh, 8/8 `node --test` PASS) and React UI (`MiningPage.tsx`, `PearlMiningCard.tsx`) to compute all profit projections using the **30d average `PRL` price** (labeled `30d avg` alongside live spot).
+  - Updated [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md) to pull & stamp the 30-day average `PRL` price + UTC window on every release.
+- **Mid-Technical [`README.md`](README.md) Polish:**
+  - Added an upfront plain-English perceptible-impact gut takeaway, **3 clear rollout paths** (1: Idle mainnet today until FP8 activation; 2: Inference testnet today vs. Stock Mia; 3: Zero-inference-mining rollout that still improves on Stock Mia), explicit `[AI]` boost ON/OFF disclosures on every benchmark table, both sides of daily AI experience, and concrete 30d-avg USD earnings next to key `TF` / `TF/s` / `T-MAC/s` figures.
+
+---
+
 ## [0.5.0] — 2026-12-23
 
 ### Added — Upstream Mia `v1.7` (`TP=4 Lossless v19`), Exact `sparkDash` A/B Tables, CPU-15 Pin Fix & Self-Reporting Benchmarks ([`docs/releases/v0.5.0.md`](docs/releases/v0.5.0.md))
