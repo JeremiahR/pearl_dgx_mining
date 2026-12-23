@@ -730,3 +730,39 @@ test("live infer_mine read/toggle via POST /api/pearl/config, strict validation,
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("idle bucket power is clamped to idle floor when idle mining is paused (pct=0) or inactive (0 T-MAC/s)", async () => {
+  const { tmpDir, confPath, histPath, monitors } = setupFixture({ tmac: 0.0, gpuW: 40.0 });
+  fs.writeFileSync(path.join(tmpDir, "pearl_idle_pct"), "0\n", "utf8");
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+
+  const { createPearlMiningService } = await import(`../pearlMining.js?t=12-${Date.now()}`);
+  const svc = createPearlMiningService({
+    monitors,
+    getSettings: () => ({ energyPricePerKwh: 0.145, energyCurrency: "$" }),
+    fetchImpl: () => makeJsonResponse({}, false, 404),
+  });
+  try {
+    // 2 Sparks @ 55W each = 110W LLM/benchmark load while idlePowerPct=0 and tmac=0
+    const st = svc.buildStatus();
+    assert.equal(st.config.idlePowerPct, 0);
+    assert.equal(st.hashrate.clusterTmacS, 0);
+    assert.equal(st.power.clusterGpuW, 110);
+
+    svc.recordSample(st);
+    svc.flushNow();
+
+    const saved = JSON.parse(fs.readFileSync(histPath, "utf8"));
+    assert.equal(saved.length, 1);
+    // Idle floor = 2 * 12.5W = 25W -> incremental power = 0W -> $0.00/day electricity charged to idle mining
+    assert.equal(saved[0].powerW, 25);
+    assert.equal(saved[0].powerCostPerDay, 0);
+  } finally {
+    svc.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

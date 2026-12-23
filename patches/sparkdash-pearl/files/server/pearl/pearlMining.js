@@ -960,8 +960,12 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl, syn
     const sparkCount = st.config.sparkCount || 4;
     lastSparkCount = sparkCount;
     const idleFloorW = sparkCount * IDLE_BASE_W_PER_SPARK;
-    // When inference preempts idle mining, attribute only idle floor W (not LLM prefill W) to idle bucket
-    const bucketPowerW = st.inferringNow ? Math.min(st.power.clusterGpuW, idleFloorW) : st.power.clusterGpuW;
+    // When inference preempts idle mining, idle mining is paused (idlePowerPct <= 0),
+    // or idle mining is inactive (clusterTmacS < 0.5), attribute only idle floor W
+    // (not LLM inference / benchmark GPU draw) to the idle electricity bucket.
+    const idleMiningInactive =
+      st.inferringNow || !st.active || st.config.idlePowerPct <= 0 || st.hashrate.clusterTmacS < 0.5;
+    const bucketPowerW = idleMiningInactive ? Math.min(st.power.clusterGpuW, idleFloorW) : st.power.clusterGpuW;
 
     history.push({
       ts: st.ts,

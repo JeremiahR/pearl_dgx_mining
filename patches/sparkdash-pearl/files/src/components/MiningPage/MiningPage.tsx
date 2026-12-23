@@ -29,9 +29,9 @@ const PROFILE_CARDS: Array<{
   recommended?: boolean;
 }> = [
   { key: "off", label: "Off", targetTemp: "Idle Off", sub: "Inference only", typicalTmac: 0, typicalW: 50 },
-  { key: "low", label: "Low", targetTemp: "≤ 62°C", sub: "Whisper quiet", typicalTmac: 40, typicalW: 99 },
-  { key: "med", label: "Med", targetTemp: "≤ 70°C", sub: "Sweet spot", typicalTmac: 115, typicalW: 175, recommended: true },
-  { key: "high", label: "High", targetTemp: "≤ 78°C", sub: "Max safe hash", typicalTmac: 270, typicalW: 325 },
+  { key: "low", label: "Low", targetTemp: "≤ 62°C", sub: "Whisper quiet", typicalTmac: 45.6, typicalW: 97 },
+  { key: "med", label: "Med", targetTemp: "≤ 70°C", sub: "Sweet spot", typicalTmac: 190.1, typicalW: 263, recommended: true },
+  { key: "high", label: "High", targetTemp: "≤ 78°C", sub: "Max safe hash", typicalTmac: 259.6, typicalW: 278 },
 ];
 
 function fmtPrl(v: number | null | undefined, digits = 2): string {
