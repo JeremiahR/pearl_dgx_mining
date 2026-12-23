@@ -303,6 +303,7 @@ struct InferLayer {
   uint32_t* d_nk_b = nullptr;
   uint8_t* d_f_a = nullptr;
   uint8_t* d_f_b = nullptr;
+  uint8_t* d_f_b_t = nullptr;  // [K/64][32][64] tiled-transposed f_b for zero-gather TC_PEEL_A!
   uint8_t* d_b_prime = nullptr;
   __nv_bfloat16* d_b_peel = nullptr;
   float* d_inv_alpha_b = nullptr;
@@ -578,7 +579,7 @@ struct PearlRuntime::Impl {
     for (size_t i = 0; i < n_layers; ++i) {
       if (auto& L = layers[i]) {
         freep(L->d_hb); freep(L->d_seed_b); freep(L->d_nk_b);
-        freep(L->d_f_a); freep(L->d_f_b); freep(L->d_b_prime); freep(L->d_b_peel); freep(L->d_inv_alpha_b);
+        freep(L->d_f_a); freep(L->d_f_b); freep(L->d_f_b_t); freep(L->d_b_prime); freep(L->d_b_peel); freep(L->d_inv_alpha_b);
         L.reset();
       }
     }
@@ -1486,6 +1487,7 @@ struct PearlRuntime::Impl {
     PEARL_CUDA_CHECK(cudaMalloc(&L->d_nk_b, 32));
     PEARL_CUDA_CHECK(cudaMalloc(&L->d_f_a, (size_t)k * 32));
     PEARL_CUDA_CHECK(cudaMalloc(&L->d_f_b, (size_t)k * 32));
+    PEARL_CUDA_CHECK(cudaMalloc(&L->d_f_b_t, (size_t)k * 32));
     PEARL_CUDA_CHECK(cudaMalloc(&L->d_b_prime, bb));
     PEARL_CUDA_CHECK(cudaMalloc(&L->d_b_peel, (size_t)n * 64 * 2));
     PEARL_CUDA_CHECK(cudaMalloc(&L->d_inv_alpha_b, (size_t)n * 4));
@@ -1684,7 +1686,7 @@ struct PearlRuntime::Impl {
       PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_seed_b, sb, 32, cudaMemcpyHostToDevice, prep_st));
       PEARL_CUDA_CHECK(cudaMemcpyAsync(L->d_nk_b, nkb, 32, cudaMemcpyHostToDevice, prep_st));
       launch_generate_noise_lines(L->d_nk_b, 0, 1, L->d_f_a, k, prep_st);
-      launch_generate_noise_lines(L->d_nk_b, 1, 1, L->d_f_b, k, prep_st);
+      launch_generate_noise_lines(L->d_nk_b, 1, 1, L->d_f_b, k, prep_st, L->d_f_b_t);
       launch_noisy_quant(d_p_bcodes, d_p_bscales, d_p_bssq, d_p_bamax, L->d_nk_b, 1,
                          L->d_f_b, L->d_f_a, L->d_b_prime, nullptr, L->d_inv_alpha_b, L->d_b_peel, n, k, prep_st);
       PEARL_CUDA_CHECK(cudaStreamSynchronize(prep_st));
@@ -1793,20 +1795,24 @@ struct PearlRuntime::Impl {
     if (!a_reused) {
       if (d_x_bf16) {
         launch_prequant_bf16(d_x_bf16, d_fa_codes, d_fa_scales, d_fa_ssq, d_fa_amax, m, k, st);
-        launch_merkle_roots_pair_1024(d_fa_codes, ab, d_fa_scales, asc * 2, d_fka, d_fscr, d_frac, d_fras, st);
+        launch_merkle_roots_pair_1024(d_fa_codes, ab, d_fa_scales, asc * 2, d_fka, d_fscr, d_frac, d_fras, st,
+                                      L->d_seed_b, (uint32_t)m, kHashId1024, 4, d_fak);
       } else {
-        // Track C1: Fused row-FP8 prequant + SMEM Blake3 leaf hashing (zero DRAM round-trip for Merkle leaves!)
+        // Track C1 + Track 2: Fused row-FP8 prequant + SMEM Blake3 leaves + multi-level Merkle + fused finalize_a_keys!
         launch_prequant_row_fp8_merkle(d_x_fp8, d_x_ue8m0, d_fa_codes, d_fa_scales, d_fa_ssq, d_fa_amax,
-                                       d_fka, d_fscr, d_frac, d_fras, m, k, st);
+                                       d_fka, d_fscr, d_frac, d_fras, m, k, st,
+                                       L->d_seed_b, kHashId1024, 4, d_fak);
       }
       inf_prev_x = x_key;
       inf_prev_m = m;
       inf_prev_k = k;
       std::memcpy(inf_prev_hdr, job.header76, 76);
+    } else {
+      launch_finalize_a_keys(d_frac, d_fras, d_fka, L->d_seed_b, m, kHashId1024, 4, d_fak, st);
     }
-    launch_finalize_a_keys(d_frac, d_fras, d_fka, L->d_seed_b, m, kHashId1024, 4, d_fak, st);
     launch_noisy_quant(d_fa_codes, d_fa_scales, d_fa_ssq, d_fa_amax, d_fak->noise_key_a, 0,
-                       L->d_f_a, L->d_f_b, d_fa_prime, nullptr, d_fa_inva, d_fa_peel, m, k, st);
+                       L->d_f_a, L->d_f_b_t, d_fa_prime, nullptr, d_fa_inva, d_fa_peel, m, k, st,
+                       /*f_other_tiled_t=*/true);
     // Pass handle (not L->layer_id) so drain_infer_hit_bg() resolves exact layer!
     launch_infer_gemm_sm121(d_fa_prime, L->d_b_prime, d_fa_peel, L->d_b_peel, d_fa_inva, L->d_inv_alpha_b,
                             d_out_bf16, m, n, k, d_fak, L->d_hb, d_fbnd,
@@ -1957,12 +1963,13 @@ struct PearlRuntime::Impl {
                                d_fa_snap, d_fa_codes, d_fa_scales_snap, d_fa_scales,
                                d_dec_stats, st);
     } else {
-      // Wide/batch decode (m = 20..64): fused prequant-Merkle + BM=64 2x2 GEMM!
+      // Wide/batch decode (m = 20..64): fused prequant-Merkle-finalize + zero-gather noisy_quant + BM=64 2x2 GEMM!
       launch_prequant_row_fp8_merkle(d_x_fp8, d_x_ue8m0, d_fa_codes, d_fa_scales, d_fa_ssq, d_fa_amax,
-                                     d_dec_ka, d_fscr, d_frac, d_fras, m, k, st);
-      launch_finalize_a_keys(d_frac, d_fras, d_dec_ka, L->d_seed_b, m, kHashId1024, 4, d_fak, st);
+                                     d_dec_ka, d_fscr, d_frac, d_fras, m, k, st,
+                                     L->d_seed_b, kHashId1024, 4, d_fak);
       launch_noisy_quant(d_fa_codes, d_fa_scales, d_fa_ssq, d_fa_amax, d_fak->noise_key_a, 0,
-                         L->d_f_a, L->d_f_b, d_fa_prime, nullptr, d_fa_inva, d_fa_peel, m, k, st);
+                         L->d_f_a, L->d_f_b_t, d_fa_prime, nullptr, d_fa_inva, d_fa_peel, m, k, st,
+                         /*f_other_tiled_t=*/true);
       launch_infer_gemm_sm121(d_fa_prime, L->d_b_prime, d_fa_peel, L->d_b_peel,
                               d_fa_inva, L->d_inv_alpha_b, d_out_bf16, m, n, k,
                               d_fak, L->d_hb, d_bnd, 0u, uint32_t(handle), h_fhit,

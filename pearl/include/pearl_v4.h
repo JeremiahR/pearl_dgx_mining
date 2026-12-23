@@ -136,19 +136,27 @@ void launch_merkle_reduce_leaves(uint32_t* d_scratch_u32, size_t num_leaves, con
 
 // 6b. Fused dual-root GPU keyed BLAKE3 Merkle (hashes codes + scales leaves in 1 grid and finishes both roots in 1 grid).
 //     scratch needs at least 2 * (ceil(bytes_a / 1024) + ceil(bytes_b / 1024)) * 32 bytes.
+//     If d_a_keys_out != nullptr, fuses finalize_a_keys directly into the final 1-CTA finish kernel!
 void launch_merkle_roots_pair_1024(const void* d_data_a, size_t bytes_a,
                                    const void* d_data_b, size_t bytes_b,
                                    const uint32_t* d_key8, uint32_t* d_scratch_u32,
-                                   uint32_t* d_root_a8, uint32_t* d_root_b8, cudaStream_t st);
+                                   uint32_t* d_root_a8, uint32_t* d_root_b8, cudaStream_t st,
+                                   const uint32_t* d_seed_b8 = nullptr, uint32_t m_rows = 0,
+                                   uint8_t hash_id_a = kHashId1024, uint32_t h = 4,
+                                   DeviceAKeys* d_a_keys_out = nullptr);
 
 // 6c. Fused row-FP8 prequant + dual 1024-byte Blake3 Merkle roots (ZERO DRAM round-trip for leaf hashing!).
-//     Falls back automatically to unfused pair if (rows, k) isn't aligned to an exact leaf-tile multiple.
+//     Covers all rows > 0 for k in {1280, 2048, 5120} via partial last-CTA handling.
+//     If d_a_keys_out != nullptr, fuses finalize_a_keys directly into the final 1-CTA finish kernel!
 void launch_prequant_row_fp8_merkle(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_row,
                                     int8_t* d_codes, uint16_t* d_scales,
                                     float* d_sumsq, float* d_amax,
                                     const uint32_t* d_key8, uint32_t* d_scratch_u32,
                                     uint32_t* d_root_codes8, uint32_t* d_root_scales8,
-                                    int rows, int k, cudaStream_t st);
+                                    int rows, int k, cudaStream_t st,
+                                    const uint32_t* d_seed_b8 = nullptr,
+                                    uint8_t hash_id_a = kHashId1024, uint32_t h = 4,
+                                    DeviceAKeys* d_a_keys_out = nullptr);
 
 // 6d. Single-CTA fused decode A-prep: prequant_row_fp8 + dual Merkle + finalize_a_keys + noisy_quant_a.
 //     Supports m <= 16 (m % 4 == 0) and (m * k) <= 32768 (covers all decode wq_b/wo_b M=4..16 and wq_a M=4).
@@ -168,8 +176,10 @@ void launch_finalize_a_keys(const uint32_t* d_root_codes8, const uint32_t* d_roo
                             DeviceAKeys* d_out, cudaStream_t st);
 
 // 8. Generate noise lines (num_lines x 32 FP8 E4M3, row-major) on GPU.
+//    If d_out_tiled_t != nullptr (and num_lines % 64 == 0), also writes [num_lines/64][32][64] tiled-transposed layout.
 void launch_generate_noise_lines(const uint32_t* d_noise_key8, uint8_t side, uint8_t factor,
-                                 uint8_t* d_out, int num_lines, cudaStream_t st);
+                                 uint8_t* d_out, int num_lines, cudaStream_t st,
+                                 uint8_t* d_out_tiled_t = nullptr);
 
 // 9. Bit-exact Pearl V4 noisy quantization:
 //    Generates E (side, factor=0) on-the-fly, computes E @ F^T using Blackwell m16n8k32 FP8 MMA,
@@ -177,16 +187,18 @@ void launch_generate_noise_lines(const uint32_t* d_noise_key8, uint8_t side, uin
 //    If d_peel_out != nullptr:
 //      - for side == 0 (A): writes A_peel = [beta_A * E_A, A' @ F_B] (m x 64 bf16)
 //      - for side == 1 (B): writes B_peel = [(beta_B * E_B@F_B - B') @ F_A, -beta_B * E_B] (n x 64 bf16)
+//    If f_other_tiled_t == true (for side == 0), d_f_other is in [k/64][32][64] tiled-transposed layout.
 void launch_noisy_quant(const int8_t* d_codes, const uint16_t* d_scales,
                         const float* d_sumsq, const float* d_amax,
                         const uint32_t* d_noise_key8, uint8_t side,
                         const uint8_t* d_f_self,   // k x 32 FP8 E4M3
-                        const uint8_t* d_f_other,  // k x 32 FP8 E4M3 (nullable if !d_peel_out)
+                        const uint8_t* d_f_other,  // k x 32 or [k/64][32][64] FP8 E4M3 (nullable if !d_peel_out)
                         uint8_t* d_prime_out,      // rows x k FP8 E4M3
                         uint8_t* d_e_out,          // rows x 32 FP8 E4M3 (nullable)
                         float* d_inv_alpha_out,    // rows (nullable)
                         __nv_bfloat16* d_peel_out, // rows x 64 bf16 (nullable)
-                        int rows, int k, cudaStream_t st);
+                        int rows, int k, cudaStream_t st,
+                        bool f_other_tiled_t = false);
 
 // 10. High-throughput SM121 FP8 Mining GEMM (idle mode — NO peel, NO output store!).
 //     Computes A' @ B'^T with Blackwell unit-scale kind::mxf8f6f4 (2x FP8 Tensor Core rate),

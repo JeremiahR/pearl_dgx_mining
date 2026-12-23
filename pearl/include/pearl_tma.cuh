@@ -63,6 +63,22 @@ __device__ __forceinline__ void mbarrier_arrive_expect_tx(uint64_t* bar, uint32_
 #endif
 }
 
+__device__ __forceinline__ uint32_t elect_one_sync() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint32_t pred = 0;
+  asm volatile(
+      "{\n"
+      ".reg .pred p;\n"
+      "elect.sync _|p, 0xFFFFFFFF;\n"
+      "@p mov.b32 %0, 1;\n"
+      "}\n"
+      : "+r"(pred));
+  return pred;
+#else
+  return (threadIdx.x & 31) == 0;
+#endif
+}
+
 __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* bar, uint32_t parity) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint32_t addr = smem_ptr_u32(bar);
@@ -70,7 +86,7 @@ __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* bar, uint32_t par
       "{\n"
       ".reg .pred P1;\n"
       "LAB_PEARL_TMA_WAIT_%=:\n"
-      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 P1, [%0], %1;\n"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 P1, [%0], %1, 0x989680;\n"
       "@!P1 bra LAB_PEARL_TMA_WAIT_%=;\n"
       "}\n"
       ::"r"(addr), "r"(parity) : "memory");
@@ -175,7 +191,7 @@ struct Key2DHash {
   }
 };
 
-// Thread-safe bounded LRU cache (512 entries) keyed by (ptr, rows, cols, box_k, box_rows).
+// Thread-safe bounded LRU cache (2048 entries) keyed by (ptr, rows, cols, box_k, box_rows).
 // Pure host-side metadata encoding -> 100% safe during CUDA Graph capture and repeated launches.
 inline bool get_tmap_2d_u8_sw64(const void* ptr, int rows, int cols,
                                 uint32_t box_k, uint32_t box_rows,
@@ -189,7 +205,7 @@ inline bool get_tmap_2d_u8_sw64(const void* ptr, int rows, int cols,
   EncodeTiledFn encode_fn = resolve_encode_tiled_fn();
   if (!encode_fn) return false;
 
-  static constexpr size_t kMaxEntries = 512;
+  static constexpr size_t kMaxEntries = 2048;
   using Entry = std::pair<Key2D, CUtensorMap>;
   static std::mutex mu;
   static std::list<Entry> lru;
