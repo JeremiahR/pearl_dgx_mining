@@ -44,13 +44,15 @@ class TestFetchTeePrices(unittest.TestCase):
         prl_doc = {
             "active_price_usd": 1.610372,
             "price_30d": {"mean_usd": 1.610372, "start_date": "2026-11-23", "end_date": "2026-12-23"},
-            "network": {"prl_per_day_per_tmac_s": 0.00865888, "network_hashrate_emac_s": 106.79},
+            "network": {"prl_per_day_per_tmac": 0.0087986, "network_hashrate_emac_s": 105.09},
         }
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "prl.json"
             p.write_text(json.dumps(prl_doc), encoding="utf-8")
             prl = ftp.load_prl_economics(p)
         self.assertAlmostEqual(prl["prl_30d_avg_usd"], 1.610372, places=6)
+        self.assertAlmostEqual(prl["prl_day_per_tmac_s"], 0.0087986, places=7)
+        self.assertAlmostEqual(prl["network_emac_s"], 105.09, places=2)
         cat = {
             "tee_providers": [
                 {"provider": "Phala", "model": "deepseek/deepseek-v4.1-flash-1214", "source": "RedPill",
@@ -71,12 +73,27 @@ class TestFetchTeePrices(unittest.TestCase):
         sub = ftp.compute_provider_pass_through(cat, prl)
         r70 = [r for r in sub["provider_utilization_models"][0]["utilization_rows"] if r["busy_pct"] == 70][0]
         self.assertAlmostEqual(r70["tokens_served_m_mo"], 2107.3, delta=5.0)
-        self.assertAlmostEqual(r70["pass_through_discount_per_m_usd"], 0.0121, delta=0.0005)
-        self.assertAlmostEqual(r70["batch_tee_discount_pct_range"][0], 3.1, delta=0.3)
-        self.assertAlmostEqual(r70["batch_tee_discount_pct_range"][1], 5.0, delta=0.3)
+        self.assertAlmostEqual(r70["pass_through_discount_per_m_usd"], 0.0124, delta=0.0005)
+        self.assertAlmostEqual(r70["batch_tee_discount_pct_range"][0], 3.2, delta=0.3)
+        self.assertAlmostEqual(r70["batch_tee_discount_pct_range"][1], 5.1, delta=0.3)
         md = ftp.render_markdown({"timestamp_utc": "2026-12-23T05:25:00Z", "prl_economics": prl, "catalog": cat, "subsidy_analysis": sub})
         self.assertIn("70% busy / 30% idle", md)
         self.assertIn("Tinfoil", md)
+
+    def test_reads_real_prl_price_30d_schema_without_fallback(self) -> None:
+        if ftp.DEFAULT_PRL_JSON.exists():
+            raw = json.loads(ftp.DEFAULT_PRL_JSON.read_text(encoding="utf-8"))
+            prl = ftp.load_prl_economics(ftp.DEFAULT_PRL_JSON)
+            self.assertAlmostEqual(
+                prl["prl_day_per_tmac_s"],
+                float(raw["network"]["prl_per_day_per_tmac"]),
+                places=8,
+            )
+            self.assertAlmostEqual(
+                prl["network_emac_s"],
+                round(float(raw["network"]["network_hashrate_emac_s"]), 2),
+                places=2,
+            )
 
     def test_self_test(self) -> None:
         ftp.run_self_test()

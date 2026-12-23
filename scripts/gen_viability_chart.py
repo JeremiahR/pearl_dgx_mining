@@ -123,6 +123,7 @@ def generate() -> None:
     p_dense_10hr_now = r_dense_10hr * h_now
     wait_now_hr = WAIT_MTF_PER_HR * k_coeff * r_now
     usd_per_mtf_now = k_coeff * r_now
+    duplex_margin_pct = max(0.0, (1.0 - elec_duplex_per_mtf / usd_per_mtf_now) * 100.0)
     mult_to_1pct = r_tee_1pct / r_now
 
     # Chart geometry
@@ -187,7 +188,8 @@ def generate() -> None:
          f"< ${elec_duplex_per_mtf:.3f}", f"< ${WAIT_MTF_PER_HR*elec_duplex_per_mtf:.2f}/hr",
          "Turn ALL Mining OFF", "#fb7185", "#2a121b"),
         ("Duplex Survival", f"${p_duplex_be_now:.2f}–${p_idle_be_now:.2f}", f"{p_now/r_idle_be:.0f}–{p_now/r_duplex_be:.0f} E",
-         "$0.018–$0.023", "$0.04–$0.05/hr",
+         f"${elec_duplex_per_mtf:.3f}–${elec_idle_per_mtf:.3f}",
+         f"${WAIT_MTF_PER_HR*elec_duplex_per_mtf:.2f}–${WAIT_MTF_PER_HR*elec_idle_per_mtf:.2f}/hr",
          "Duplex ON · Idle OFF", "#fbbf24", "#271d0c"),
         ("TODAY (30d Avg)", f"${p_now:.2f} (1×)", f"{h_now:.0f} E (D={d_now_m:.0f}M)",
          f"${usd_per_mtf_now:.3f}", f"${wait_now_hr:.2f}/hr",
@@ -226,14 +228,14 @@ def generate() -> None:
         # 3-card Hero Strip
         '  <g transform="translate(40, 82)">',
         '    <rect x="0" y="0" width="368" height="78" rx="12" fill="#131c2e" stroke="#1e3a5f"/>',
-        '    <text x="16" y="22" class="sans" font-size="11" font-weight="700" fill="#38bdf8">TODAY (LIVE 30D AVG · 105.1 E-MAC/s · D=67.8M)</text>',
+        f'    <text x="16" y="22" class="sans" font-size="11" font-weight="700" fill="#38bdf8">TODAY (LIVE 30D AVG · {h_now:.1f} E-MAC/s · D={d_now_m:.1f}M)</text>',
         f'    <text x="16" y="49" class="mono" font-size="19" font-weight="700" fill="#f8fafc">Batch &amp; Idle (${wait_now_hr:.2f}/hr)</text>',
-        '    <text x="16" y="68" class="sans" font-size="11" fill="#94a3b8">91% power margin unattended · use Path 1 (idle-only) for live chat</text>',
+        f'    <text x="16" y="68" class="sans" font-size="11" fill="#94a3b8">{duplex_margin_pct:.0f}% electricity margin (${usd_per_mtf_now:.3f} vs ${elec_duplex_per_mtf:.3f}/1M TF) · Path 1 for chat</text>',
 
         '    <rect x="386" y="0" width="368" height="78" rx="12" fill="#131c2e" stroke="#78350f"/>',
         '    <text x="402" y="22" class="sans" font-size="11" font-weight="700" fill="#fbbf24">DUPLEX-ONLY SURVIVAL FLOOR (23% CHEAPER J/TF)</text>',
-        f'    <text x="402" y="49" class="mono" font-size="19" font-weight="700" fill="#fef3c7">${p_duplex_be_now:.2f}–${p_idle_be_now:.2f}/PRL @ 105E</text>',
-        '    <text x="402" y="68" class="sans" font-size="11" fill="#94a3b8">Idle turns off at $0.46/PRL · duplex keeps profiting down to $0.35</text>',
+        f'    <text x="402" y="49" class="mono" font-size="19" font-weight="700" fill="#fef3c7">${p_duplex_be_now:.2f}–${p_idle_be_now:.2f}/PRL @ {h_now:.0f}E</text>',
+        f'    <text x="402" y="68" class="sans" font-size="11" fill="#94a3b8">Idle turns off at ${p_idle_be_now:.2f}/PRL · duplex keeps profiting down to ${p_duplex_be_now:.2f}</text>',
 
         '    <rect x="772" y="0" width="368" height="78" rx="12" fill="#131c2e" stroke="#065f46"/>',
         '    <text x="788" y="22" class="sans" font-size="11" font-weight="700" fill="#34d399">1% PURE-TEE CUT / $1–$10/HR WAIT BREAKOUT</text>',
@@ -354,6 +356,7 @@ def generate() -> None:
     OUT_SVG.write_text("\n".join(p) + "\n", encoding="utf-8")
     print(f"Wrote {OUT_SVG} ({len(p)} lines)")
     print(f"  Anchor: ${p_now:.4f}/PRL ({window}) @ {h_now:.2f} E-MAC/s (D={d_now_m:.2f}M)")
+    print(f"  Duplex gross/elec:  ${usd_per_mtf_now:.4f} / ${elec_duplex_per_mtf:.4f} per 1M TF -> {duplex_margin_pct:.1f}% electricity margin")
     print(f"  Duplex power floor: ${p_duplex_be_now:.3f}/PRL | Idle power floor: ${p_idle_be_now:.3f}/PRL")
     print(f"  1% Pure-TEE cut:    ${p_tee_1pct_now:.2f}/PRL ({mult_to_1pct:.2f}x) | $1/hr wait: ${p_wait_1hr_now:.2f}/PRL")
     print(f"  Dense 70B $10/hr:   ${p_dense_10hr_now:.2f}/PRL | Sparse Flash $10/hr: ${p_wait_10hr_now:.2f}/PRL")
