@@ -1055,6 +1055,235 @@ static Split2Result bench_fused_wq_wkv_split2(const char* name, int M, int N0, i
   return res;
 }
 
+struct Split4Result {
+  double unfused_us = 0;
+  double fused_us = 0;
+  double fused_pq_us = 0;
+  double fused_nq_us = 0;
+  double fused_gemm_us = 0;
+  bool split4_bit_exact = false;
+  bool unfused_equiv = false;
+  bool zk_verified = false;
+  double max_rl = 1.0;
+};
+
+static Split4Result bench_fused_toa_wqb_cat4_split4(const char* name, int M, int N_slice, int K,
+                                                    const uint8_t parent108[108], const uint8_t proposed76[76],
+                                                    const uint32_t* d_ka, const uint8_t target32[32],
+                                                    PingPongWs& ws, int warmup, int iters, bool verify_zk) {
+  const int N = 4 * N_slice;
+  const size_t bb_slice = size_t(N_slice) * size_t(K);
+  const size_t sb_slice = size_t(N_slice / 32) * size_t(K / 32);
+  std::mt19937 rng(9500u + uint32_t(M ^ N));
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<uint8_t> h_l1_cat4(4 * bb_slice);
+  std::vector<uint8_t> h_sc_cat4(4 * sb_slice, 127u);
+  for (size_t i = 0; i < h_l1_cat4.size(); ++i) h_l1_cat4[i] = f32_to_e4m3(dist(rng) * 2.0f);
+
+  PreparedSliceB B_sl[4], B_cat4;
+  for (int s = 0; s < 4; ++s) {
+    B_sl[s].init_from_l1(N_slice, K, h_l1_cat4.data() + size_t(s) * bb_slice,
+                         h_sc_cat4.data() + size_t(s) * sb_slice, parent108, false);
+  }
+  B_cat4.init_from_l1(N, K, h_l1_cat4.data(), h_sc_cat4.data(), parent108, verify_zk);
+
+  uint8_t *d_x = nullptr, *d_xs = nullptr;
+  fill_fp8_input(M, K, 9600u + uint32_t(M ^ K), d_x, d_xs);
+
+  __nv_bfloat16 *d_ref[4] = {}, *d_f[4] = {}, *d_mono = nullptr;
+  for (int s = 0; s < 4; ++s) {
+    CUDA_CHECK(cudaMalloc(&d_ref[s], size_t(M) * size_t(N_slice) * 2));
+    CUDA_CHECK(cudaMalloc(&d_f[s], size_t(M) * size_t(N_slice) * 2));
+  }
+  CUDA_CHECK(cudaMalloc(&d_mono, size_t(M) * size_t(N) * 2));
+
+  uint8_t bnd_h[32];
+  pearl_v4_compute_bound(target32, 4, 128, K, bnd_h);
+  uint32_t* d_bnd = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_bnd, 32));
+  CUDA_CHECK(cudaMemcpy(d_bnd, bnd_h, 32, cudaMemcpyHostToDevice));
+
+  auto run_unfused = [&] {
+    pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0],
+                                         d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st,
+                                         B_sl[0].d_seed_b, pearl::kHashId1024, 4, ws.d_ak[0]);
+    for (int s = 0; s < 4; ++s) {
+      if (s > 0) {
+        pearl::launch_finalize_a_keys(ws.d_rac[0], ws.d_ras[0], d_ka, B_sl[s].d_seed_b, M,
+                                      pearl::kHashId1024, 4, ws.d_ak[0], ws.st);
+      }
+      pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a, 0,
+                                B_sl[s].d_f_a, B_sl[s].d_f_b_t, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                                M, K, ws.st, true);
+      pearl::launch_infer_gemm_sm121(ws.d_ap[0], B_sl[s].d_b_prime, ws.d_apeel[0], B_sl[s].d_b_peel,
+                                     ws.d_inva[0], B_sl[s].d_inv_alpha_b, d_ref[s], M, N_slice, K,
+                                     ws.d_ak[0], B_sl[s].d_hb, d_bnd, uint32_t(s + 1), uint32_t(s), ws.h_hit,
+                                     ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.st);
+    }
+  };
+
+  auto run_fused_prep = [&] {
+    pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0],
+                                         d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st,
+                                         B_cat4.d_seed_b, pearl::kHashId1024, 4, ws.d_ak[0]);
+    pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a, 0,
+                              B_cat4.d_f_a, B_cat4.d_f_b_t, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                              M, K, ws.st, true);
+  };
+
+  auto run_fused_split4 = [&] {
+    run_fused_prep();
+    pearl::launch_infer_gemm_sm121_split4(
+        ws.d_ap[0], B_cat4.d_b_prime, ws.d_apeel[0], B_cat4.d_b_peel,
+        ws.d_inva[0], B_cat4.d_inv_alpha_b, d_f[0], d_f[1], d_f[2], d_f[3],
+        N_slice, N_slice, M, N, K,
+        ws.d_ak[0], B_cat4.d_hb, d_bnd, 10u, 10u, ws.h_hit,
+        ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.st);
+  };
+
+  auto rel_l2_bf16 = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) -> double {
+    if (a.size() != b.size() || a.empty()) return 1.0;
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      uint32_t ua = uint32_t(a[i]) << 16, ub = uint32_t(b[i]) << 16;
+      float fa, fb;
+      std::memcpy(&fa, &ua, 4);
+      std::memcpy(&fb, &ub, 4);
+      double d = double(fa) - double(fb);
+      err2 += d * d;
+      ref2 += double(fa) * double(fa);
+    }
+    return std::sqrt(err2 / std::max(ref2, 1e-12));
+  };
+
+  Split4Result res{};
+  std::memset(ws.h_hit, 0, sizeof(pearl::HitRecord));
+  run_unfused();
+  CUDA_CHECK(cudaStreamSynchronize(ws.st));
+
+  std::memset(ws.h_hit, 0, sizeof(pearl::HitRecord));
+  run_fused_prep();
+  pearl::launch_infer_gemm_sm121(ws.d_ap[0], B_cat4.d_b_prime, ws.d_apeel[0], B_cat4.d_b_peel,
+                                 ws.d_inva[0], B_cat4.d_inv_alpha_b, d_mono, M, N, K,
+                                 ws.d_ak[0], B_cat4.d_hb, d_bnd, 10u, 10u, ws.h_hit,
+                                 ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.st);
+  pearl::launch_infer_gemm_sm121_split4(
+      ws.d_ap[0], B_cat4.d_b_prime, ws.d_apeel[0], B_cat4.d_b_peel,
+      ws.d_inva[0], B_cat4.d_inv_alpha_b, d_f[0], d_f[1], d_f[2], d_f[3],
+      N_slice, N_slice, M, N, K,
+      ws.d_ak[0], B_cat4.d_hb, d_bnd, 10u, 10u, ws.h_hit,
+      ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.st);
+  CUDA_CHECK(cudaStreamSynchronize(ws.st));
+
+  std::vector<uint16_t> h_mono(size_t(M) * N);
+  CUDA_CHECK(cudaMemcpy(h_mono.data(), d_mono, h_mono.size() * 2, cudaMemcpyDeviceToHost));
+  size_t total_mism = 0;
+  double max_rl = 0.0;
+  for (int s = 0; s < 4; ++s) {
+    std::vector<uint16_t> h_ref(size_t(M) * N_slice), h_fs(size_t(M) * N_slice);
+    CUDA_CHECK(cudaMemcpy(h_ref.data(), d_ref[s], h_ref.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_fs.data(), d_f[s], h_fs.size() * 2, cudaMemcpyDeviceToHost));
+    for (int r = 0; r < M; ++r) {
+      const uint16_t* rm = h_mono.data() + size_t(r) * size_t(N) + size_t(s) * size_t(N_slice);
+      const uint16_t* rs = h_fs.data() + size_t(r) * size_t(N_slice);
+      for (int c = 0; c < N_slice; ++c) if (rs[c] != rm[c]) ++total_mism;
+    }
+    max_rl = std::max(max_rl, rel_l2_bf16(h_ref, h_fs));
+  }
+  res.split4_bit_exact = (total_mism == 0);
+  res.max_rl = max_rl;
+  res.unfused_equiv = (max_rl < 0.15);
+  if (!res.split4_bit_exact) {
+    std::fprintf(stderr, "  [FAIL] split4 routing mismatch on %s: mism=%zu\n", name, total_mism);
+  }
+
+  if (verify_zk) {
+    uint8_t easy_t[32], easy_b[32];
+    pearl_v4_nbits_to_target(0x1e0fffffu, easy_t);
+    pearl_v4_compute_bound(easy_t, 4, 128, K, easy_b);
+    CUDA_CHECK(cudaMemcpy(d_bnd, easy_b, 32, cudaMemcpyHostToDevice));
+    std::memset(ws.h_hit, 0, sizeof(pearl::HitRecord));
+    run_fused_split4();
+    CUDA_CHECK(cudaStreamSynchronize(ws.st));
+    if (ws.h_hit->found && !B_cat4.h_b_codes.empty()) {
+      const size_t ab = size_t(M) * size_t(K), asc = size_t(M) * size_t(K / 8);
+      std::vector<int8_t> hac(ab);
+      std::vector<uint16_t> has(asc);
+      CUDA_CHECK(cudaMemcpy(hac.data(), ws.d_snap_ac, ab, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(has.data(), ws.d_snap_as, asc * 2, cudaMemcpyDeviceToHost));
+      PearlV4ProofRequest req{};
+      req.proposed_header76 = proposed76;
+      req.ancestor_headers = parent108;
+      req.num_ancestors = 1;
+      req.ancestor_index = 0;
+      req.nbits_override = 0x1e0fffffu;
+      req.m = M; req.n = N; req.k = K; req.r = 32;
+      req.hash_id_a = pearl::kHashId1024;
+      req.hash_id_b = pearl::kHashId1024;
+      req.tile_rows = 4; req.tile_cols = 128;
+      req.tile_row_idx = ws.h_hit->tile_row;
+      req.tile_col_idx = ws.h_hit->tile_col;
+      req.a_codes = hac.data();
+      req.a_scales = has.data();
+      req.b_codes = B_cat4.h_b_codes.data();
+      req.b_scales = B_cat4.h_b_scales.data();
+      char *b64 = nullptr, *err = nullptr;
+      int rc = pearl_v4_build_and_verify_proof(&req, &b64, &err);
+      if (rc == 0) {
+        res.zk_verified = true;
+        pearl_v4_free_string(b64);
+      } else {
+        std::fprintf(stderr, "  [FAIL] zk-pow verify failed on cat4 %s: %s\n", name, err ? err : "(null)");
+        if (err) pearl_v4_free_string(err);
+      }
+    }
+    CUDA_CHECK(cudaMemcpy(d_bnd, bnd_h, 32, cudaMemcpyHostToDevice));
+  }
+
+  if (iters > 0) {
+    res.unfused_us = time_us(ws, warmup, iters, run_unfused);
+    res.fused_pq_us = time_us(ws, warmup, iters, [&] {
+      pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0],
+                                           d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st,
+                                           B_cat4.d_seed_b, pearl::kHashId1024, 4, ws.d_ak[0]);
+    });
+    res.fused_nq_us = time_us(ws, warmup, iters, [&] {
+      pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a, 0,
+                                B_cat4.d_f_a, B_cat4.d_f_b_t, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                                M, K, ws.st, true);
+    });
+    res.fused_gemm_us = time_us(ws, warmup, iters, [&] {
+      pearl::launch_infer_gemm_sm121_split4(
+          ws.d_ap[0], B_cat4.d_b_prime, ws.d_apeel[0], B_cat4.d_b_peel,
+          ws.d_inva[0], B_cat4.d_inv_alpha_b, d_f[0], d_f[1], d_f[2], d_f[3],
+          N_slice, N_slice, M, N, K,
+          ws.d_ak[0], B_cat4.d_hb, d_bnd, 10u, 10u, ws.h_hit,
+          ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.st);
+    });
+    res.fused_us = time_us(ws, warmup, iters, run_fused_split4);
+    const double saved = res.unfused_us - res.fused_us;
+    std::printf("%-24s | 4x unf: %7.1f us | cat4:  %7.1f us (pq=%5.1f nq=%5.1f gemm=%5.1f) | save: %+6.1f us (%+5.1f%%) | split4=%s equiv=%s (%.3f)%s\n",
+                name, res.unfused_us, res.fused_us, res.fused_pq_us, res.fused_nq_us, res.fused_gemm_us,
+                saved, 100.0 * saved / std::max(res.unfused_us, 1e-6),
+                res.split4_bit_exact ? "PASS" : "FAIL",
+                res.unfused_equiv ? "PASS" : "FAIL",
+                res.max_rl,
+                verify_zk ? (res.zk_verified ? " zk=PASS" : " zk=FAIL") : "");
+  }
+
+  CUDA_CHECK(cudaFree(d_x));
+  CUDA_CHECK(cudaFree(d_xs));
+  CUDA_CHECK(cudaFree(d_bnd));
+  CUDA_CHECK(cudaFree(d_mono));
+  for (int s = 0; s < 4; ++s) {
+    CUDA_CHECK(cudaFree(d_ref[s]));
+    CUDA_CHECK(cudaFree(d_f[s]));
+    B_sl[s].destroy();
+  }
+  B_cat4.destroy();
+  return res;
+}
+
 static void bench_decode_shape(const char* name, int M, int N, int K,
                                const uint8_t parent108[108], const uint32_t* d_ka,
                                const uint8_t target32[32], PingPongWs& ws, int warmup, int iters) {
@@ -1194,24 +1423,41 @@ static bool verify_pearl_runtime_e2e(const uint8_t parent108[108], const uint8_t
     make_w(512, 5120, 102, w_wkv, s_wkv);
     uint8_t *w_wob[3], *s_wob[3];
     for (int k = 0; k < 3; ++k) make_w(5120, 2048, 200 + k, w_wob[k], s_wob[k]);
+    uint8_t *w_cat4 = nullptr, *s_cat4 = nullptr;
+    make_w(2048, 1280, 250, w_cat4, s_cat4);
 
     int h_wqa = rt.register_infer_layer_l1_fp8(0, w_wqa, s_wqa, 1280, 5120, st);
     int h_wkv = rt.register_infer_layer_l1_fp8(0, w_wkv, s_wkv, 512, 5120, st);
     int h_wq_wkv = rt.register_infer_layer_l1_fp8_cat2(0, w_wqa, s_wqa, 1280, w_wkv, s_wkv, 512, 5120, st);
+    int h_cat4 = rt.register_infer_layer_fp8_cat4("L0_toa_wqb", w_cat4, reinterpret_cast<const uint32_t*>(s_cat4),
+                                                  2048, 1280, 512);
     int h_wob[3];
     for (int k = 0; k < 3; ++k) h_wob[k] = rt.register_infer_layer_l1_fp8(0, w_wob[k], s_wob[k], 5120, 2048, st);
 
     bool ready = rt.wait_initial_ready(5.0);
-    bool ok = ready && h_wqa >= 0 && h_wkv >= 0 && h_wq_wkv >= 0 && h_wob[0] >= 0 && h_wob[1] >= 0 && h_wob[2] >= 0;
+    rt.wait_prep_quiesce();
+    const void *bp_ptr = nullptr, *bpeel_ptr = nullptr;
+    size_t bp_bytes = 0, bpeel_bytes = 0;
+    bool ptrs_ok = rt.get_layer_b_ptrs(h_wqa, &bp_ptr, &bp_bytes, &bpeel_ptr, &bpeel_bytes) &&
+                   bp_ptr != nullptr && bp_bytes == size_t(1280) * 5120 &&
+                   bpeel_ptr != nullptr && bpeel_bytes == size_t(1280) * 128 &&
+                   rt.decode_layer_stride() == cfg.infer_decode_stride &&
+                   rt.decode_max_m() == cfg.infer_decode_max_m &&
+                   rt.fuse_toa_wqb() == cfg.fuse_toa_wqb;
+    bool ok = ready && ptrs_ok && h_wqa >= 0 && h_wkv >= 0 && h_wq_wkv >= 0 && h_cat4 >= 0 &&
+              h_wob[0] >= 0 && h_wob[1] >= 0 && h_wob[2] >= 0;
 
     const int M = 256;
     uint8_t *dx5120 = nullptr, *dxs5120 = nullptr;
     fill_fp8_input(M, 5120, 301, dx5120, dxs5120);
+    uint8_t *dx1280 = nullptr, *dxs1280 = nullptr;
+    fill_fp8_input(M, 1280, 350, dx1280, dxs1280);
     uint8_t *dx2048[3], *dxs2048[3];
     for (int k = 0; k < 3; ++k) fill_fp8_input(M, 2048, 400 + k, dx2048[k], dxs2048[k]);
 
     __nv_bfloat16 *d_oqa = nullptr, *d_okv = nullptr, *d_oqa_f = nullptr, *d_okv_f = nullptr;
     __nv_bfloat16 *d_part = nullptr, *d_sub = nullptr;
+    __nv_bfloat16 *d_cat4_out[4] = {};
     CUDA_CHECK(cudaMalloc(&d_oqa, size_t(M) * 1280 * 2));
     CUDA_CHECK(cudaMalloc(&d_okv, size_t(M) * 512 * 2));
     CUDA_CHECK(cudaMalloc(&d_oqa_f, size_t(M) * 1280 * 2));
@@ -1219,6 +1465,7 @@ static bool verify_pearl_runtime_e2e(const uint8_t parent108[108], const uint8_t
     CUDA_CHECK(cudaMalloc(&d_part, size_t(4) * size_t(M) * 5120 * 2));
     CUDA_CHECK(cudaMemset(d_part, 0, size_t(4) * size_t(M) * 5120 * 2));
     CUDA_CHECK(cudaMalloc(&d_sub, size_t(M) * 5120 * 2));
+    for (int s = 0; s < 4; ++s) CUDA_CHECK(cudaMalloc(&d_cat4_out[s], size_t(M) * 512 * 2));
 
     if (ok) {
       int hs[2] = {h_wqa, h_wkv};
@@ -1229,6 +1476,11 @@ static bool verify_pearl_runtime_e2e(const uint8_t parent108[108], const uint8_t
       bool b_s2 = rt.try_infer_gemm_fp8_split2(h_wq_wkv, dx5120, dxs5120, d_oqa_f, d_okv_f,
                                                1280, M, 1792, 5120, st, true);
       ok = ok && b_s2;
+
+      bool b_s4 = rt.try_infer_gemm_fp8_split4(h_cat4, M, dx1280, dxs1280,
+                                               d_cat4_out[0], d_cat4_out[1], d_cat4_out[2], d_cat4_out[3],
+                                               512, st);
+      ok = ok && b_s4;
 
       pearl::PearlRuntime::InferFp8Slice sl[3];
       for (int k = 0; k < 3; ++k) {
@@ -1241,7 +1493,7 @@ static bool verify_pearl_runtime_e2e(const uint8_t parent108[108], const uint8_t
       }
       bool b2 = rt.try_infer_gemm_fp8_pipelined(sl, 3, M, st);
       ok = ok && b2;
-      if (!b1 || !b_s2 || !b2) std::fprintf(stderr, "  [debug] overlap=%d ready=%d b1=%d b_s2=%d b2=%d\n", int(overlap), int(ready), int(b1), int(b_s2), int(b2));
+      if (!b1 || !b_s2 || !b_s4 || !b2) std::fprintf(stderr, "  [debug] overlap=%d ready=%d b1=%d b_s2=%d b_s4=%d b2=%d\n", int(overlap), int(ready), int(b1), int(b_s2), int(b_s4), int(b2));
       CUDA_CHECK(cudaStreamSynchronize(st));
 
       out_wqa.resize(size_t(M) * 1280);
@@ -1265,21 +1517,24 @@ static bool verify_pearl_runtime_e2e(const uint8_t parent108[108], const uint8_t
       CUDA_CHECK(cudaStreamSynchronize(st));
       cpu_ns_per_call = double(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()) / double(kCalls);
       auto st_snap = rt.stats();
-      ok = ok && (st_snap.infer_calls == uint64_t(2 + 1 + 3 + kCalls));
+      ok = ok && (st_snap.infer_calls == uint64_t(2 + 1 + 1 + 3 + kCalls));
     }
 
     rt.stop();
     CUDA_CHECK(cudaStreamDestroy(st));
     CUDA_CHECK(cudaFree(w_wqa)); CUDA_CHECK(cudaFree(s_wqa));
     CUDA_CHECK(cudaFree(w_wkv)); CUDA_CHECK(cudaFree(s_wkv));
+    CUDA_CHECK(cudaFree(w_cat4)); CUDA_CHECK(cudaFree(s_cat4));
     for (int k = 0; k < 3; ++k) {
       CUDA_CHECK(cudaFree(w_wob[k])); CUDA_CHECK(cudaFree(s_wob[k]));
       CUDA_CHECK(cudaFree(dx2048[k])); CUDA_CHECK(cudaFree(dxs2048[k]));
     }
     CUDA_CHECK(cudaFree(dx5120)); CUDA_CHECK(cudaFree(dxs5120));
+    CUDA_CHECK(cudaFree(dx1280)); CUDA_CHECK(cudaFree(dxs1280));
     CUDA_CHECK(cudaFree(d_oqa)); CUDA_CHECK(cudaFree(d_okv));
     CUDA_CHECK(cudaFree(d_oqa_f)); CUDA_CHECK(cudaFree(d_okv_f));
     CUDA_CHECK(cudaFree(d_part)); CUDA_CHECK(cudaFree(d_sub));
+    for (int s = 0; s < 4; ++s) CUDA_CHECK(cudaFree(d_cat4_out[s]));
     return ok;
   };
 
@@ -1353,22 +1608,27 @@ int main(int argc, char** argv) {
   ws.init();
 
   if (verify_only) {
-    std::printf("=== Pearl V4 2-Stream Ping-Pong + Fused [wq_a; wkv] split2 Correctness & Rust zk-pow Verification ===\n");
+    std::printf("=== Pearl V4 v0.7.0 Correctness & Rust zk-pow Verification (split2 + cat4 split4 + PDL + mid-M cliffs) ===\n");
     auto r1 = bench_shared_a_batch("wq_a+wkv (512)", 512, {1280, 512}, 5120, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
     auto r2 = bench_shared_a_batch("TOA wq_b 4x (512)", 512, {8192, 8192, 8192, 8192}, 1280, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
-    auto r3 = bench_pipelined_indep_a("wo_b 3x sum4 (512)", 512, 5120, 2048, 3, true, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
+    auto r3 = bench_pipelined_indep_a("wo_b 3x sum4 (1536)", 1536, 5120, 2048, 3, true, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
     auto r4 = bench_fused_wq_wkv_split2("fused [wq_a;wkv] (512)", 512, 1280, 512, 5120, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
+    auto r5 = bench_fused_toa_wqb_cat4_split4("cat4 TOA wq_b (2056)", 2056, 8192, 1280, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
     bool rt_ok = verify_pearl_runtime_e2e(parent108, proposed76);
     std::printf("  wq_a+wkv bit-exact: %s | zk-pow: %s\n", r1.bit_exact ? "PASS" : "FAIL", r1.zk_verified ? "PASS" : "FAIL");
     std::printf("  TOA wq_b 4x bit-exact: %s | zk-pow: %s\n", r2.bit_exact ? "PASS" : "FAIL", r2.zk_verified ? "PASS" : "FAIL");
-    std::printf("  wo_b 3x sum4 bit-exact: %s | zk-pow: %s\n", r3.bit_exact ? "PASS" : "FAIL", r3.zk_verified ? "PASS" : "FAIL");
+    std::printf("  wo_b 3x sum4 (Qh=1536) bit-exact: %s | zk-pow: %s\n", r3.bit_exact ? "PASS" : "FAIL", r3.zk_verified ? "PASS" : "FAIL");
     std::printf("  fused [wq_a;wkv] split2: bit-exact=%s equiv=%s (%.3f/%.3f) | zk-pow: %s\n",
                 r4.split2_bit_exact ? "PASS" : "FAIL", r4.unfused_equiv ? "PASS" : "FAIL",
                 r4.rl_qa, r4.rl_kv, r4.zk_verified ? "PASS" : "FAIL");
+    std::printf("  fused cat4 TOA wq_b split4 (Q=2056): bit-exact=%s equiv=%s (%.3f) | zk-pow: %s\n",
+                r5.split4_bit_exact ? "PASS" : "FAIL", r5.unfused_equiv ? "PASS" : "FAIL",
+                r5.max_rl, r5.zk_verified ? "PASS" : "FAIL");
     ws.destroy();
     CUDA_CHECK(cudaFree(d_ka));
     return (r1.bit_exact && r1.zk_verified && r2.bit_exact && r2.zk_verified &&
-            r3.bit_exact && r3.zk_verified && r4.split2_bit_exact && r4.unfused_equiv && r4.zk_verified && rt_ok) ? 0 : 1;
+            r3.bit_exact && r3.zk_verified && r4.split2_bit_exact && r4.unfused_equiv && r4.zk_verified &&
+            r5.split4_bit_exact && r5.unfused_equiv && r5.zk_verified && rt_ok) ? 0 : 1;
   }
 
   std::printf("==========================================================================================================================\n");
@@ -1377,11 +1637,14 @@ int main(int argc, char** argv) {
   std::printf("%-20s %14s | %-21s | %-5s | %-6s | %-21s | %s\n",
               "Shape", "M x N x K", "pq_merkle (pq+mrk) us", "fin", "noisyq", "infer_gemm (peel) us", "total us");
   std::printf("--------------------------------------------------------------------------------------------------------------------------\n");
-  // Full prefill shapes (Q=3072, Qh=1536)
+  // Full prefill shapes (Q=3072, Q=2056, Q=1680, Qh=1536)
   bench_single_shape("wq_a (Q=3072)",       3072, 1280, 5120, parent108, d_ka, target32, ws, warmup, iters);
   bench_single_shape("wkv  (Q=3072)",       3072,  512, 5120, parent108, d_ka, target32, ws, warmup, iters);
   bench_single_shape("TOA wq_b (Q=3072)",   3072, 8192, 1280, parent108, d_ka, target32, ws, warmup, iters);
+  bench_single_shape("TOA wq_b (Q=2056)",   2056, 8192, 1280, parent108, d_ka, target32, ws, warmup, iters);
+  bench_single_shape("TOA wq_b (Q=1680)",   1680, 8192, 1280, parent108, d_ka, target32, ws, warmup, iters);
   bench_single_shape("wo_b (Qh=1536)",      1536, 5120, 2048, parent108, d_ka, target32, ws, warmup, iters);
+  bench_single_shape("wo_b (Q=2056)",       2056, 5120, 2048, parent108, d_ka, target32, ws, warmup, iters);
   bench_single_shape("wo_b (Q=3072)",       3072, 5120, 2048, parent108, d_ka, target32, ws, warmup, iters);
   bench_single_shape("sh13 (Q=3072)",       3072, 1152, 5120, parent108, d_ka, target32, ws, warmup, iters);
   std::printf("--------------------------------------------------------------------------------------------------------------------------\n");
@@ -1412,6 +1675,13 @@ int main(int argc, char** argv) {
   auto s2_512 = bench_fused_wq_wkv_split2("fused [wq_a;wkv] (512)", 512, 1280, 512, 5120, parent108, proposed76, d_ka, target32, ws, warmup, iters, true);
 
   std::printf("\n==========================================================================================================================\n");
+  std::printf("Fused TOA wq_b cat4 split4 (N=4x8192=32768, K=1280) vs Unfused 4x TOA wq_b\n");
+  std::printf("==========================================================================================================================\n");
+  auto s4_3k = bench_fused_toa_wqb_cat4_split4("cat4 TOA wq_b (3072)", 3072, 8192, 1280, parent108, proposed76, d_ka, target32, ws, warmup, iters, true);
+  auto s4_2k = bench_fused_toa_wqb_cat4_split4("cat4 TOA wq_b (2056)", 2056, 8192, 1280, parent108, proposed76, d_ka, target32, ws, warmup, iters, true);
+  auto s4_512 = bench_fused_toa_wqb_cat4_split4("cat4 TOA wq_b (512)", 512, 8192, 1280, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
+
+  std::printf("\n==========================================================================================================================\n");
   std::printf("Decode Shapes (M = 4, 8, 12)\n");
   std::printf("==========================================================================================================================\n");
   for (int m : {4, 8, 12}) {
@@ -1438,7 +1708,10 @@ int main(int argc, char** argv) {
 
   bool all_ok = ov_qkv_3k.bit_exact && ov_wqb_3k.bit_exact && ov_wob3_h.bit_exact && ov_wob3_h.zk_verified &&
                 s2_3k.split2_bit_exact && s2_3k.unfused_equiv && s2_3k.zk_verified &&
-                s2_512.split2_bit_exact && s2_512.unfused_equiv && s2_512.zk_verified;
+                s2_512.split2_bit_exact && s2_512.unfused_equiv && s2_512.zk_verified &&
+                s4_3k.split4_bit_exact && s4_3k.unfused_equiv && s4_3k.zk_verified &&
+                s4_2k.split4_bit_exact && s4_2k.unfused_equiv && s4_2k.zk_verified &&
+                s4_512.split4_bit_exact && s4_512.unfused_equiv;
   ws.destroy();
   CUDA_CHECK(cudaFree(d_ka));
   return all_ok ? 0 : 1;

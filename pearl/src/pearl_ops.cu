@@ -132,6 +132,16 @@ inline bool ops_pdl_enabled() {
   return on;
 }
 
+inline bool nq_bk128_mid_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_NQ_BK128_MID")) {
+      return std::atoi(v) != 0;
+    }
+    return true;
+  }();
+  return on;
+}
+
 template <typename... KArgs, typename... Args>
 inline void launch_pdl_ops(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t st,
                            Args... args) {
@@ -873,14 +883,17 @@ __device__ __forceinline__ void merkle_reduce_chunk64_warp(
   const size_t base = chunk_idx * 64ull;
   const int len = (int)((n_in - base < 64ull) ? (n_in - base) : 64ull);
 
-  if (len <= 1) {
-    if (tid < 8) out_cvs[chunk_idx * 8ull + tid] = in_cvs[base * 8ull + tid];
-    return;
-  }
-
   uint32_t key[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) key[i] = __ldg(key8 + i);
+
+  ops_pdl_wait();
+
+  if (len <= 1) {
+    ops_pdl_launch_dependents();
+    if (tid < 8) out_cvs[chunk_idx * 8ull + tid] = in_cvs[base * 8ull + tid];
+    return;
+  }
 
   // Level 0: load directly from GMEM (uint4 vectorized) and compress len -> next (<= 32) into sh
   int cur = len;
@@ -934,6 +947,7 @@ __device__ __forceinline__ void merkle_reduce_chunk64_warp(
     cur = next;
   }
 
+  ops_pdl_launch_dependents();
   if (tid < 8) out_cvs[chunk_idx * 8ull + tid] = sh[0][tid];
 }
 
@@ -948,16 +962,20 @@ __device__ __forceinline__ void merkle_reduce_chunk256_cta(
   const size_t base = chunk_idx * 256ull;
   const int len = (int)((n_in - base < 256ull) ? (n_in - base) : 256ull);
 
-  if (len <= 1) {
-    if (tid < 8) out_cvs[chunk_idx * 8ull + tid] = in_cvs[base * 8ull + tid];
-    return;
-  }
   if (tid < 8) skey[tid] = __ldg(key8 + tid);
   __syncthreads();
 
   uint32_t key[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) key[i] = skey[i];
+
+  ops_pdl_wait();
+
+  if (len <= 1) {
+    ops_pdl_launch_dependents();
+    if (tid < 8) out_cvs[chunk_idx * 8ull + tid] = in_cvs[base * 8ull + tid];
+    return;
+  }
 
   int cur = len;
   int next = (cur + 1) >> 1;
@@ -1009,6 +1027,7 @@ __device__ __forceinline__ void merkle_reduce_chunk256_cta(
     cur = next;
   }
 
+  ops_pdl_launch_dependents();
   if (tid < 8) out_cvs[chunk_idx * 8ull + tid] = sh[0][tid];
 }
 
@@ -1199,6 +1218,11 @@ __global__ void k_merkle_finish_pair_and_finalize_a_keys(
 #pragma unroll
   for (int i = 0; i < 8; ++i) key[i] = skey[i];
 
+  // Wait for upstream leaf/reduce CVs, then immediately release dependent k_noisy_quant across the other 47 SMs
+  // so it prefetches f_self/f_other & computes alpha/beta while this 1 CTA finishes Merkle root + finalize_a_keys!
+  ops_pdl_wait();
+  ops_pdl_launch_dependents();
+
   // Step 0: load from GMEM (or existing single-leaf root) into sh_a / sh_b
   if (!is_b) {
     if (na <= 1) {
@@ -1340,6 +1364,8 @@ __global__ void k_finalize_a_keys(const uint32_t* __restrict__ root_codes8,
                                   DeviceAKeys* __restrict__ out) {
   __shared__ uint32_t sSeedA[8];
   const int tid = threadIdx.x;
+  ops_pdl_wait();
+  ops_pdl_launch_dependents();
   if (tid == 0) {
     uint32_t key_a[8];
     uint32_t ha_msg[16];
@@ -1606,6 +1632,7 @@ void k_prequant_row_fp8_merkle_stream(
   const int tid = threadIdx.x;  // 0..127
   if (tid < 8) sKey[tid] = __ldg(key8 + tid);
   __syncthreads();
+  ops_pdl_wait();
 
   const int row_base = blockIdx.x * RTILE;
   const size_t my_c_leaf = (size_t)blockIdx.x * (size_t)C_LEAVES + (size_t)tid;
@@ -1673,6 +1700,7 @@ void k_prequant_row_fp8_merkle_stream(
 
     if (ch == 3) __threadfence_block();
     __syncthreads();
+    if (ch == 3) ops_pdl_launch_dependents();
 
     if (c_active) {
       const uint4* src_u4 = sCodes_u4 + tid * CHUNK_U4;
@@ -1766,6 +1794,7 @@ void k_prequant_row_fp8_merkle_leaves(
     for (int i = tid; i < C_LEAVES * 64; i += 128) sCodes_u4[i] = z4;
     __syncthreads();
   }
+  ops_pdl_wait();
 
   const float inv_127 = __frcp_rn(127.0f);
   const float min_amax = 7.888609052210118e-31f;
@@ -1819,6 +1848,7 @@ void k_prequant_row_fp8_merkle_leaves(
 
   __threadfence_block();
   __syncthreads();
+  ops_pdl_launch_dependents();
 
   if (tid < C_LEAVES) {
     const size_t g_leaf = (size_t)blockIdx.x * (size_t)C_LEAVES + (size_t)tid;
@@ -1922,22 +1952,12 @@ void k_noisy_quant_tc_peel_a_bk128(
   __shared__ alignas(16) uint8_t sF[2][128][32];
   __shared__ alignas(16) uint8_t sF_o[2][2][32][64];
 
-  // 1. Each warp generates its own 16 E lines and (alpha, beta, strip_state) in parallel across all SMSPs
+  // 1. Pre-PDL phase: compute (alpha, beta, inv_alpha, strip_state) from Stage-1 (sumsq, amax)
+  //    and prefetch stage-0 f_self/f_other into SMEM while finish_pair / finalize_a_keys completes on 1 SM!
   if (lane < 16) {
     const int lr = wid * 16 + lane;
     const int r = cta_row0 + lr;
     if (r < rows) {
-      uint32_t key[8];
-#pragma unroll
-      for (int i = 0; i < 8; ++i) key[i] = __ldg(noise_key8 + i);
-      generate_noise_line_32(key, side, 0u, uint32_t(r), sE[lr]);
-      if (e_out) {
-        const uint4* src = reinterpret_cast<const uint4*>(sE[lr]);
-        uint4* dst = reinterpret_cast<uint4*>(e_out + (size_t)r * 32ull);
-        dst[0] = src[0];
-        dst[1] = src[1];
-      }
-
       const float delta_r = bf16_to_f32(0x4035u);
       const float delta_over_std = bf16_to_f32(0x3835u);
       float l2 = fmaxf(round_l2_grid(sqrtf(sumsq[r] / float(k))), kNormFloor);
@@ -1956,8 +1976,6 @@ void k_noisy_quant_tc_peel_a_bk128(
       int exp_unbiased = int((__float_as_uint(s) >> 23) & 0xFFu) - 127 - kStripExpOffset + kE4M3Bias;
       sStripExpOr1[lr] = uint8_t(((exp_unbiased & 0xF) << 3) | 1);
     } else {
-#pragma unroll
-      for (int i = 0; i < 32; ++i) sE[lr][i] = 0;
       sAlpha[lr] = 1.0f;
       sBeta[lr] = 0.0f;
       sStripBound[lr] = 0;
@@ -2021,6 +2039,28 @@ void k_noisy_quant_tc_peel_a_bk128(
   const int n_k128 = k >> 7;
   const int nblocks = k >> 3;
   if (n_k128 > 0) load_f_stage(0, 0);
+
+  // Wait for finish_pair / finalize_a_keys to finish writing noise_key8, then generate E lines (0 extra live regs!).
+  ops_pdl_wait();
+  if (lane < 16) {
+    const int lr = wid * 16 + lane;
+    const int r = cta_row0 + lr;
+    if (r < rows) {
+      uint32_t key[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) key[i] = __ldg(noise_key8 + i);
+      generate_noise_line_32(key, side, 0u, uint32_t(r), sE[lr]);
+      if (e_out) {
+        const uint4* src = reinterpret_cast<const uint4*>(sE[lr]);
+        uint4* dst = reinterpret_cast<uint4*>(e_out + (size_t)r * 32ull);
+        dst[0] = src[0];
+        dst[1] = src[1];
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 32; ++i) sE[lr][i] = 0;
+    }
+  }
 
   const int g = lane >> 2;  // 0..7
   const int t = lane & 3;   // 0..3
@@ -2224,6 +2264,9 @@ void k_noisy_quant_tc_peel_a_bk128(
     }
   }
 
+  // Release downstream TMA GEMM to launch & initialize mbarriers while peel_out epilogue drains!
+  ops_pdl_launch_dependents();
+
   // Epilogue: each warp writes all 64 BF16 peel columns [beta * E, A' @ F_B] for its 16 rows
   if (v0) {
     __nv_bfloat16* dst = peel_out + (size_t)r0 * 64ull;
@@ -2291,21 +2334,10 @@ void k_noisy_quant_sm121_impl(
   constexpr int PEEL_D1 = SCALAR_PEEL_B ? 32 : 1;
   __shared__ float sPeel[PEEL_D0][PEEL_D1];
 
-  // 1. First 16 threads generate E lines and compute exact (alpha, beta, strip_state)
+  // 1. Pre-PDL phase: compute exact (alpha, beta, strip_state) & prefetch stage 0
   if (tid < 16) {
     int r = row0 + tid;
     if (r < rows) {
-      uint32_t key[8];
-#pragma unroll
-      for (int i = 0; i < 8; ++i) key[i] = __ldg(noise_key8 + i);
-      generate_noise_line_32(key, side, 0u, uint32_t(r), sE[tid]);
-      if (e_out) {
-        const uint4* src = reinterpret_cast<const uint4*>(sE[tid]);
-        uint4* dst = reinterpret_cast<uint4*>(e_out + (size_t)r * 32ull);
-        dst[0] = src[0];
-        dst[1] = src[1];
-      }
-
       const float delta_r = bf16_to_f32(0x4035u);
       const float delta_over_std = bf16_to_f32(0x3835u);
       float l2 = fmaxf(round_l2_grid(sqrtf(sumsq[r] / float(k))), kNormFloor);
@@ -2324,8 +2356,6 @@ void k_noisy_quant_sm121_impl(
       int exp_unbiased = int((__float_as_uint(s) >> 23) & 0xFFu) - 127 - kStripExpOffset + kE4M3Bias;
       sStripExpOr1[tid] = uint8_t(((exp_unbiased & 0xF) << 3) | 1);
     } else {
-#pragma unroll
-      for (int i = 0; i < 32; ++i) sE[tid][i] = 0;
       sAlpha[tid] = 1.0f;
       sBeta[tid] = 0.0f;
       sStripBound[tid] = 0;
@@ -2374,6 +2404,27 @@ void k_noisy_quant_sm121_impl(
   };
 
   if (n_k64 > 0) load_stage(0, 0);
+  if constexpr (TC_PEEL_A) {
+    ops_pdl_wait();
+  }
+  if (tid < 16) {
+    int r = row0 + tid;
+    if (r < rows) {
+      uint32_t key[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) key[i] = __ldg(noise_key8 + i);
+      generate_noise_line_32(key, side, 0u, uint32_t(r), sE[tid]);
+      if (e_out) {
+        const uint4* src = reinterpret_cast<const uint4*>(sE[tid]);
+        uint4* dst = reinterpret_cast<uint4*>(e_out + (size_t)r * 32ull);
+        dst[0] = src[0];
+        dst[1] = src[1];
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 32; ++i) sE[tid][i] = 0;
+    }
+  }
   ops_cp_async_wait<0>();
   __syncthreads();
 
@@ -2508,6 +2559,7 @@ void k_noisy_quant_sm121_impl(
   }
 
   if constexpr (TC_PEEL_A) {
+    ops_pdl_launch_dependents();
     int col_p = wid * 8 + 2 * t;
     if (r0 < rows) {
       __nv_bfloat16* dst = peel_out + (size_t)r0 * 64ull;
@@ -4075,31 +4127,33 @@ static void launch_merkle_reduce_and_finish_pair(
   uint32_t *src_b = buf_b0, *dst_b = buf_b1;
 
   // Multi-level dual-tree reduction: 64x (1-warp, <=16384 leaves -> <=256 in 1 launch!) or 256x (<=65536 -> <=256 in 1 launch!)
+  // PDL-chained across reduce -> finish_pair -> noisy_quant when PEARL_PDL=1!
   while (cur_a > 256ull || cur_b > 256ull) {
     const size_t max_cur = (cur_a > cur_b) ? cur_a : cur_b;
     if (max_cur <= 16384ull) {
       const size_t blocks_a = (cur_a > 256ull) ? ((cur_a + 63ull) >> 6) : 0ull;
       const size_t blocks_b = (cur_b > 256ull) ? ((cur_b + 63ull) >> 6) : 0ull;
-      k_merkle_reduce_64_pair<<<(int)(blocks_a + blocks_b), 32, 0, st>>>(
-          src_a, dst_a, cur_a, blocks_a, src_b, dst_b, cur_b, d_key8);
+      launch_pdl_ops(k_merkle_reduce_64_pair, dim3((unsigned int)(blocks_a + blocks_b)), dim3(32), 0, st,
+                     src_a, dst_a, cur_a, blocks_a, src_b, dst_b, cur_b, d_key8);
       if (blocks_a > 0ull) { cur_a = blocks_a; std::swap(src_a, dst_a); }
       if (blocks_b > 0ull) { cur_b = blocks_b; std::swap(src_b, dst_b); }
     } else {
       const size_t blocks_a = (cur_a > 256ull) ? ((cur_a + 255ull) >> 8) : 0ull;
       const size_t blocks_b = (cur_b > 256ull) ? ((cur_b + 255ull) >> 8) : 0ull;
-      k_merkle_reduce_256_pair<<<(int)(blocks_a + blocks_b), 128, 0, st>>>(
-          src_a, dst_a, cur_a, blocks_a, src_b, dst_b, cur_b, d_key8);
+      launch_pdl_ops(k_merkle_reduce_256_pair, dim3((unsigned int)(blocks_a + blocks_b)), dim3(128), 0, st,
+                     src_a, dst_a, cur_a, blocks_a, src_b, dst_b, cur_b, d_key8);
       if (blocks_a > 0ull) { cur_a = blocks_a; std::swap(src_a, dst_a); }
       if (blocks_b > 0ull) { cur_b = blocks_b; std::swap(src_b, dst_b); }
     }
   }
 
   if (cur_a > 1ull || cur_b > 1ull) {
-    k_merkle_finish_pair_and_finalize_a_keys<<<1, 256, 0, st>>>(
-        src_a, (int)cur_a, d_root_a8, src_b, (int)cur_b, d_root_b8, d_key8,
-        d_seed_b8, m_rows, hash_id_a, h, d_a_keys_out);
+    launch_pdl_ops(k_merkle_finish_pair_and_finalize_a_keys, dim3(1), dim3(256), 0, st,
+                   src_a, (int)cur_a, d_root_a8, src_b, (int)cur_b, d_root_b8, d_key8,
+                   d_seed_b8, m_rows, hash_id_a, h, d_a_keys_out);
   } else if (d_a_keys_out != nullptr) {
-    k_finalize_a_keys<<<1, 2, 0, st>>>(d_root_a8, d_root_b8, d_key8, d_seed_b8, m_rows, hash_id_a, h, d_a_keys_out);
+    launch_pdl_ops(k_finalize_a_keys, dim3(1), dim3(2), 0, st,
+                   d_root_a8, d_root_b8, d_key8, d_seed_b8, m_rows, hash_id_a, h, d_a_keys_out);
   }
 }
 
@@ -4151,42 +4205,48 @@ void launch_prequant_row_fp8_merkle(const uint8_t* d_row_fp8, const uint8_t* d_u
 
   bool fused = false;
   if (rows > 0 && k == 1280) {
-    if (rows >= 2048) {
+    if (rows >= 2560) {
       // RTILE=32 -> 40 code leaves + 10 scale leaves, 40 KB SMEM -> 2 CTAs/SM (1 exact wave on M=3072)
       int blocks = (rows + 31) / 32;
-      k_prequant_row_fp8_merkle_leaves<32, 1280><<<blocks, 128, 0, st>>>(
-          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+      launch_pdl_ops(k_prequant_row_fp8_merkle_leaves<32, 1280>, dim3(blocks), dim3(128), 0, st,
+                     d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
     } else {
-      // Small/medium M (e.g. M=512, Qh=1536): RTILE=16 doubles CTA count & occupancy (20 KB SMEM, 4 CTAs/SM)
+      // Small/medium M (incl. Qh=1536, Q=1680, Q=2056): RTILE=16 avoids the 65-CTA wave-2 cliff (20 KB SMEM, 4 CTAs/SM)
       int blocks = (rows + 15) / 16;
-      k_prequant_row_fp8_merkle_leaves<16, 1280><<<blocks, 128, 0, st>>>(
-          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+      launch_pdl_ops(k_prequant_row_fp8_merkle_leaves<16, 1280>, dim3(blocks), dim3(128), 0, st,
+                     d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
     }
     fused = true;
   } else if (rows > 0 && k == 2048) {
-    if (rows >= 2048) {
+    if (rows >= 2560) {
       // Streaming 256B-chunk RTILE=32 -> 64 code leaves + 16 scale leaves, 16 KB SMEM -> 6 CTAs/SM
       int blocks = (rows + 31) / 32;
-      k_prequant_row_fp8_merkle_stream<32, 2048><<<blocks, 128, 0, st>>>(
-          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+      launch_pdl_ops(k_prequant_row_fp8_merkle_stream<32, 2048>, dim3(blocks), dim3(128), 0, st,
+                     d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+    } else if (rows >= 1024) {
+      // Streaming 256B-chunk RTILE=16 -> 32 code leaves + 8 scale leaves, 8 KB SMEM:
+      // exact 96 CTAs = 2 waves on Qh=1536 and 129 CTAs on Q=2056 (eliminates 65-CTA wave-2 cliff!)
+      int blocks = (rows + 15) / 16;
+      launch_pdl_ops(k_prequant_row_fp8_merkle_stream<16, 2048>, dim3(blocks), dim3(128), 0, st,
+                     d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
     } else {
-      // Small/medium M (e.g. M=512, Qh=1536): RTILE=8 -> 64..192 CTAs (saturates all 48 SMs, 16 KB SMEM)
+      // Small M (e.g. M=512): RTILE=8 -> 64 CTAs (saturates all 48 SMs, 16 KB SMEM)
       int blocks = (rows + 7) / 8;
-      k_prequant_row_fp8_merkle_leaves<8, 2048><<<blocks, 128, 0, st>>>(
-          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+      launch_pdl_ops(k_prequant_row_fp8_merkle_leaves<8, 2048>, dim3(blocks), dim3(128), 0, st,
+                     d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
     }
     fused = true;
   } else if (rows > 0 && k == 5120) {
     if (rows >= 2048) {
       // Streaming 256B-chunk RTILE=16 -> 80 code leaves + 20 scale leaves, 20 KB SMEM -> 4 CTAs/SM (1 exact wave on M=3072)
       int blocks = (rows + 15) / 16;
-      k_prequant_row_fp8_merkle_stream<16, 5120><<<blocks, 128, 0, st>>>(
-          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+      launch_pdl_ops(k_prequant_row_fp8_merkle_stream<16, 5120>, dim3(blocks), dim3(128), 0, st,
+                     d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
     } else {
       // Small/medium M (e.g. M=512): RTILE=8 -> 64 CTAs (fills all 48 SMs instead of 32 CTAs!)
       int blocks = (rows + 7) / 8;
-      k_prequant_row_fp8_merkle_leaves<8, 5120><<<blocks, 128, 0, st>>>(
-          d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
+      launch_pdl_ops(k_prequant_row_fp8_merkle_leaves<8, 5120>, dim3(blocks), dim3(128), 0, st,
+                     d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_sumsq, d_amax, d_key8, out_a, la, out_b, lb, rows);
     }
     fused = true;
   }
@@ -4242,7 +4302,8 @@ void launch_finalize_a_keys(const uint32_t* d_root_codes8, const uint32_t* d_roo
                             const uint32_t* d_key_a8, const uint32_t* d_seed_b8,
                             uint32_t m, uint8_t hash_id_a, uint32_t h,
                             DeviceAKeys* d_out, cudaStream_t st) {
-  k_finalize_a_keys<<<1, 2, 0, st>>>(d_root_codes8, d_root_scales8, d_key_a8, d_seed_b8, m, hash_id_a, h, d_out);
+  launch_pdl_ops(k_finalize_a_keys, dim3(1), dim3(2), 0, st,
+                 d_root_codes8, d_root_scales8, d_key_a8, d_seed_b8, m, hash_id_a, h, d_out);
 }
 
 void launch_generate_noise_lines(const uint32_t* d_noise_key8, uint8_t side, uint8_t factor,
@@ -4269,30 +4330,46 @@ void launch_noisy_quant(const int8_t* d_codes, const uint16_t* d_scales,
   const bool tc_peel_a = (d_peel_out != nullptr && d_f_other != nullptr && side == 0);
   const bool scalar_peel_b = (d_peel_out != nullptr && d_f_other != nullptr && side != 0);
   if (tc_peel_a) {
-    // Measured on GB10 sm_121a: BK=128 WARPS=4 wins -67 to -75 us on Q=3072 K=5120 and -20 us on K=1280,
-    // whereas WARPS=1/2 on rows < 2304 under-fills 48 SMs vs legacy 8-CTA/SM k_noisy_quant_sm121_impl.
+    // Measured on GB10 sm_121a:
+    //   - rows >= 2304: BK=128 WARPS=4 (64 rows/CTA, 128 threads -> 48 CTAs = 1 CTA/SM on Q=3072)
+    //   - 1024 <= rows < 2304 (PEARL_NQ_BK128_MID=1): BK=128 WARPS=2 (32 rows/CTA, 64 threads ->
+    //     exact 48 CTAs on Qh=1536, 53 CTAs on Q=1680, 65 CTAs on Q=2056)
+    //   - rows < 1024: legacy 8-CTA/SM k_noisy_quant_sm121_impl (16 rows/CTA, 128 threads)
     if ((k & 127) == 0 && k > 0 && rows >= 2304) {
       int blocks = (rows + 63) / 64;
       if (f_other_tiled_t) {
-        k_noisy_quant_tc_peel_a_bk128<4, true><<<blocks, 128, 0, st>>>(
-            d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
-            d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
+        launch_pdl_ops(k_noisy_quant_tc_peel_a_bk128<4, true>, dim3(blocks), dim3(128), 0, st,
+                       d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
+                       d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
       } else {
-        k_noisy_quant_tc_peel_a_bk128<4, false><<<blocks, 128, 0, st>>>(
-            d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
-            d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
+        launch_pdl_ops(k_noisy_quant_tc_peel_a_bk128<4, false>, dim3(blocks), dim3(128), 0, st,
+                       d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
+                       d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
+      }
+      return;
+    }
+    if ((k & 127) == 0 && k > 0 && rows >= 1024 && nq_bk128_mid_enabled()) {
+      int blocks = (rows + 31) / 32;
+      if (f_other_tiled_t) {
+        launch_pdl_ops(k_noisy_quant_tc_peel_a_bk128<2, true>, dim3(blocks), dim3(64), 0, st,
+                       d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
+                       d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
+      } else {
+        launch_pdl_ops(k_noisy_quant_tc_peel_a_bk128<2, false>, dim3(blocks), dim3(64), 0, st,
+                       d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
+                       d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
       }
       return;
     }
     int blocks = (rows + 15) / 16;
     if (f_other_tiled_t) {
-      k_noisy_quant_sm121_impl<true, false, true><<<blocks, 128, 0, st>>>(
-          d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
-          d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
+      launch_pdl_ops(k_noisy_quant_sm121_impl<true, false, true>, dim3(blocks), dim3(128), 0, st,
+                     d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
+                     d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
     } else {
-      k_noisy_quant_sm121_impl<true, false, false><<<blocks, 128, 0, st>>>(
-          d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
-          d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
+      launch_pdl_ops(k_noisy_quant_sm121_impl<true, false, false>, dim3(blocks), dim3(128), 0, st,
+                     d_codes, d_scales, d_sumsq, d_amax, d_noise_key8, side,
+                     d_f_self, d_f_other, d_prime_out, d_e_out, d_inv_alpha_out, d_peel_out, rows, k);
     }
   } else if (scalar_peel_b) {
     int blocks = (rows + 15) / 16;
@@ -4309,6 +4386,7 @@ void launch_noisy_quant(const int8_t* d_codes, const uint16_t* d_scales,
 
 void warm_ops_smem_attributes() {
   (void)ops_pdl_enabled();
+  (void)nq_bk128_mid_enabled();
   (void)dec_prep_mode();
   cudaFuncSetAttribute(k_decode_prep_a_impl<false, false>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kDecPrepSmemLegacy);

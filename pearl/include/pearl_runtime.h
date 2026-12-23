@@ -33,7 +33,7 @@ struct RuntimeConfig {
   double idle_watts = 20.0;  // derived from idle_power_pct * max_power_w / 100 (or -1 if pct >= 100)
   double max_temp_c = 78.0;  // per-rank thermal guard ceiling (cools hot Sparks without stalling cool ones)
   double idle_resume_ms = 250.0;      // turn-gap hysteresis after inference before resuming idle mining
-  double stale_job_timeout_s = 180.0; // auto-pause idle mining if no fresh gateway job arrives
+  double stale_job_timeout_s = 480.0; // auto-pause idle mining if no fresh gateway job arrives
 
   // Idle matrix dimensions (M=4096 gives +2-4% higher E2E V3/V4 throughput with 2-stream ping-pong overlap!)
   int idle_m = 4096;
@@ -50,12 +50,13 @@ struct RuntimeConfig {
   bool infer_wob = true;
   bool infer_shared = false;          // shared FP8 expert [w1; w3] (PEARL_INFER_SHARED=1, default 0 until A/B verified)
   bool fuse_wq_wkv = true;            // fused [wq_a; wkv] cat2 InferLayer (1792x5120, PEARL_FUSE_WQ_WKV, default 1)
+  bool fuse_toa_wqb = true;           // fused 4x TOA wq_b cat4 InferLayer (32768x1280, PEARL_FUSE_TOA_WQB, default 1)
   bool infer_decode = true;
   int infer_decode_stride = 2;
   int infer_decode_max_m = 12;        // skip c=4+ batched R>=16 decode to avoid latency dilation
   bool register_late_layers = false;  // L=20..39 skipped by CED during prefill (~1.05 GiB VRAM saved!)
   int infer_overlap = 1;              // 2-stream overlap policy: 0=off, 1=shape-aware (default), 2=force all (PEARL_INFER_OVERLAP)
-  bool infer_prep_hiprio = true;      // high-priority infer_prep_st hides lean Wave-2 A-prep behind GEMMs (+131..+350 us/batch)
+  bool infer_prep_hiprio = false;     // normal-priority infer_prep_st avoids preempting GEMM warps on GB10 (PEARL_INFER_PREP_HIPRIO)
 };
 
 struct MiningStats {
@@ -124,6 +125,13 @@ class PearlRuntime {
                                        const uint8_t* d_l1_fp8_1, const uint8_t* d_ue8m0_1, int n1,
                                        int k, cudaStream_t st);
 
+  // Register a contiguous 4x-stacked Mia L1 FP8 weight matrix (e.g. TOA wq_b 32768x1280 with n_slice=8192)
+  // as a single logical [n_total, k] Pearl V4 InferLayer (1 A-prep + 1 NoisyQuant + 1 TMA split4 GEMM!).
+  int register_infer_layer_fp8_cat4(const std::string& name, const uint8_t* d_b_fp8, const uint32_t* d_b_scale,
+                                    int n_total, int k, int n_slice = 8192);
+  int register_infer_layer_fp8_cat4(const std::string& name, const uint8_t* d_b_fp8, const uint8_t* d_b_scale,
+                                    int n_total, int k, int n_slice = 8192);
+
   // Attempt to run a Pearl-mined V4 FP8 inference GEMM for a registered layer.
   // If reuse_prev_a is true and (d_x_bf16, m, k, header) match the immediately preceding call,
   // reuses prequantized A and its Merkle roots (zero extra prequant/Merkle overhead for shared inputs like wq_a+wkv!).
@@ -145,6 +153,22 @@ class PearlRuntime {
   bool try_infer_gemm_fp8_split2(int handle, const uint8_t* d_a_fp8, const uint8_t* d_a_ue8m0,
                                  __nv_bfloat16* d_out_0, __nv_bfloat16* d_out_1,
                                  int split_n, int m, int n, int k, cudaStream_t st,
+                                 bool is_prefill = true);
+
+  // Run a fused 4-output Pearl-mined V4 FP8 inference GEMM (e.g. cat4 TOA wq_b 32768x1280 with n_slice=8192).
+  // Single A-prep + single NoisyQuant + single TMA GEMM writing CTA-uniformly into d_out{0..3}[m, out_ld_per_slice].
+  bool try_infer_gemm_fp8_split4(int handle, int m, const void* d_x_bf16,
+                                 void* d_out0_bf16, void* d_out1_bf16,
+                                 void* d_out2_bf16, void* d_out3_bf16,
+                                 int out_ld_per_slice, cudaStream_t stream);
+  bool try_infer_gemm_fp8_split4(int handle, int m, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
+                                 void* d_out0_bf16, void* d_out1_bf16,
+                                 void* d_out2_bf16, void* d_out3_bf16,
+                                 int out_ld_per_slice, cudaStream_t stream);
+  bool try_infer_gemm_fp8_split4(int handle, const uint8_t* d_a_fp8, const uint8_t* d_a_ue8m0,
+                                 __nv_bfloat16* d_out_0, __nv_bfloat16* d_out_1,
+                                 __nv_bfloat16* d_out_2, __nv_bfloat16* d_out_3,
+                                 int split_stride, int m, int n, int k, cudaStream_t st,
                                  bool is_prefill = true);
 
   // Descriptor for one slice in a pipelined independent-A FP8 inference batch (e.g., wo_b grouped_pq 3-4 slices).
@@ -195,8 +219,19 @@ class PearlRuntime {
   // Wait up to timeout_s for initial V4 job + all registered layers to be prepared on prep_st.
   bool wait_initial_ready(double timeout_s = 15.0);
 
+  // Query prepared B-side device pointers & exact byte sizes (for L2 prefetching during decode).
+  // Returns true iff layer exists, b_ready == true, and d_b_prime != nullptr.
+  bool get_layer_b_ptrs(int handle, const void** b_prime_out, size_t* b_prime_bytes_out,
+                        const void** b_peel_out, size_t* b_peel_bytes_out) const;
+
+  // Block until any in-flight single-layer background B-prep on prep_st finishes (1 relaxed atomic load fast path).
+  void wait_prep_quiesce() const;
+
   // True if decode mining is enabled and configured.
   bool decode_enabled() const;
+  int decode_layer_stride() const;
+  int decode_max_m() const;
+  bool fuse_toa_wqb() const;
 
   // True if a live V3 or V4 mining job is active.
   bool has_job() const;

@@ -38,6 +38,16 @@ __device__ __forceinline__ uint4 ld_global_cs_u4(const void* src) {
   return v;
 }
 
+__device__ __forceinline__ void st_global_cs_u4(void* dst, uint4 v) {
+  asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n"
+               :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
+
+struct InferOut4 {
+  __nv_bfloat16* p[4];
+};
+
 __device__ __forceinline__ float bf16_lo_to_f32(uint32_t packed) {
   return __uint_as_float(packed << 16);
 }
@@ -134,6 +144,40 @@ inline bool gemm_pdl_enabled() {
     int major = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
     return major >= 9;
+  }();
+  return on;
+}
+
+inline bool epilogue_cs_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_EPILOGUE_CS")) {
+      return std::atoi(v) != 0;
+    }
+    return true;
+  }();
+  return on;
+}
+
+// Minimum BF16 output size to use streaming st.global.cs.v4.u32 (default 16 MiB:
+// keeps .wb for Qh=1536 wo_b p.part [15.0 MiB] and fused [wq_a; wkv] [10.5 MiB] so downstream L2 reads hit,
+// while streaming TOA wq_b [16..192 MiB] & wo_b Q>=2056 [20..30 MiB] past 24 MB L2!).
+inline size_t epilogue_cs_threshold_bytes() {
+  static const size_t thresh = []() -> size_t {
+    if (const char* v = std::getenv("PEARL_EPILOGUE_CS_MB")) {
+      int mb = std::atoi(v);
+      return (mb > 0) ? (size_t(mb) * 1024ull * 1024ull) : 0ull;
+    }
+    return 16ull * 1024ull * 1024ull;
+  }();
+  return thresh;
+}
+
+inline bool tail_bm64_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_TAIL_BM64")) {
+      return std::atoi(v) != 0;
+    }
+    return true;
   }();
   return on;
 }
@@ -321,22 +365,23 @@ __device__ __forceinline__ void issue_peel_cp_async(
   cp_async_commit();
 }
 
-// SMEM-staged 128-bit (uint4 / STG.E.128) coalesced BF162 + DO_SUM4 + dual-output split_n epilogue:
+// SMEM-staged 128-bit (uint4 / STG.E.128) coalesced BF162 + DO_SUM4 + streaming .cs + split2/split4 epilogue:
 //   - Reuses dead sMsg/sPa/sPb SMEM [0 .. BM*272-1] with padded row stride 136 bf16 (68 u32 = 17 uint4 = 272 B):
 //       * BM=64:  17,408 B <= 25,600 B (sInvA offset) -> strictly disjoint from sInvA/sInvB!
 //       * BM=128: 34,816 B <= 34,816 B (sInvA offset) -> strictly disjoint from sInvA/sInvB!
 //       * Zero SMEM bank conflicts on both STS.32 (Phase 1) and LDS.128 (Phase 2)!
-//   - Phase 2 flushes 256 contiguous bytes (2 full 128B cache lines) per half-warp via STG.E.128
-//     (eliminating 8x DRAM write amplification on TOA wq_b / wo_b) and turns DO_SUM4 into
-//     100%-coalesced 2-row-pipelined LDG.E.128.EF + STG.E.128 after acc[] registers are dead!
-//   - Dual-output split_n: CTA-uniform pointer/stride routing with zero warp divergence and zero overhead when split_n==0.
-template <int WARP_M_TILES, bool DO_SUM4>
+//   - Phase 2 flushes 256 contiguous bytes (2 full 128B cache lines) per half-warp via STG.E.128 (or
+//     st.global.cs.v4.u32 when USE_CS_STORE && !DO_SUM4 to avoid polluting GB10's 24 MB L2 on large outputs!),
+//     and turns DO_SUM4 into 100%-coalesced 2-row-pipelined LDG.E.128.EF + STG.E.128 after acc[] are dead!
+//   - SPLIT_MODE: 0 = single output (d_out4.p[0]), 1 = split2 at split_n = split_param,
+//                 2 = split4 at split_stride = split_param (e.g. 8192) into d_out4.p[col_cta / split_param]
+//                 with row stride out_ld_per_slice (100% CTA-uniform, zero warp divergence!).
+template <int WARP_M_TILES, bool DO_SUM4, bool USE_CS_STORE = false, int SPLIT_MODE = 0>
 __device__ __forceinline__ void store_bf162_epilogue(
     const float acc[WARP_M_TILES][8][4],
     uint8_t* smem_out,
     const float* sInvA, const float* sInvB,
-    __nv_bfloat16* __restrict__ D_out,
-    __nv_bfloat16* __restrict__ D_out_1, int split_n,
+    InferOut4 d_out4, int split_param, int out_ld_per_slice,
     const __nv_bfloat16* __restrict__ sum3_part, size_t sum3_slot,
     int m, int n, int row_cta, int col_cta, int wm, int wn, int g, int t, int tid) {
   constexpr int BM = WARP_M_TILES * 32;
@@ -349,6 +394,7 @@ __device__ __forceinline__ void store_bf162_epilogue(
   static_assert(FLUSH_ITERS % 2 == 0, "FLUSH_ITERS must be even for 2-row DO_SUM4 pipelining");
   static_assert(BM * ROW_STRIDE_U32 * 4 <= SMSG_BYTES + BM * 128 + 16384,
                 "sOut must stay strictly below sInvA/sInvB");
+  static_assert(SPLIT_MODE >= 0 && SPLIT_MODE <= 2, "SPLIT_MODE must be 0, 1, or 2");
 
   // Ensure all 4 warps finished peel ldmatrix from sPa/sPb before reusing [0 .. BM*272-1] as sOut.
   __syncthreads();
@@ -377,22 +423,33 @@ __device__ __forceinline__ void store_bf162_epilogue(
   }
   __syncthreads();
 
-  // CTA-uniform dual-output split_n routing (zero warp divergence, zero overhead when split_n == 0).
-  __nv_bfloat16* dst_ptr = D_out;
+  // CTA-uniform output routing (SPLIT_MODE 0=single, 1=split2, 2=split4; zero warp divergence!).
+  __nv_bfloat16* dst_ptr = d_out4.p[0];
   int ld_out = n;
+  int slice_n = n;
   int col_dst = col_cta;
-  if (D_out_1 != nullptr && split_n > 0 && split_n < n) {
-    if (col_cta < split_n) {
-      ld_out = split_n;
-    } else {
-      dst_ptr = D_out_1;
-      ld_out = n - split_n;
-      col_dst = col_cta - split_n;
+  if constexpr (SPLIT_MODE == 1) {
+    if (d_out4.p[1] != nullptr && split_param > 0 && split_param < n) {
+      if (col_cta < split_param) {
+        ld_out = split_param;
+        slice_n = split_param;
+      } else {
+        dst_ptr = d_out4.p[1];
+        ld_out = n - split_param;
+        slice_n = n - split_param;
+        col_dst = col_cta - split_param;
+      }
     }
+  } else if constexpr (SPLIT_MODE == 2) {
+    const int slice = col_cta / split_param;  // 0..3 CTA-uniform
+    dst_ptr = d_out4.p[slice & 3];
+    col_dst = col_cta - slice * split_param;
+    slice_n = split_param;
+    ld_out = (out_ld_per_slice > 0) ? out_ld_per_slice : split_param;
   }
 
-  // Phase 2: Coalesced 128-bit uint4 (STG.E.128) global flush from sOut.
-  bool u4_ok = (col_dst + 128 <= ld_out) && (col_cta + 128 <= n) &&
+  // Phase 2: Coalesced 128-bit uint4 (STG.E.128 / STG.E.128.CS) global flush from sOut.
+  bool u4_ok = (col_dst + 128 <= slice_n) && (col_dst + 128 <= ld_out) && (col_cta + 128 <= n) &&
                ((ld_out & 7) == 0) && ((col_dst & 7) == 0) &&
                ((reinterpret_cast<unsigned long long>(dst_ptr) & 15ull) == 0ull);
   if constexpr (DO_SUM4) {
@@ -431,11 +488,15 @@ __device__ __forceinline__ void store_bf162_epilogue(
 #pragma unroll
         for (int it = 0; it < FLUSH_ITERS; ++it) {
           const uint4 v = src_base[it * (8 * ROW_STRIDE_U4)];
-          *reinterpret_cast<uint4*>(dst_base + (size_t)it * dst_step) = v;
+          if constexpr (USE_CS_STORE) {
+            st_global_cs_u4(dst_base + (size_t)it * dst_step, v);
+          } else {
+            *reinterpret_cast<uint4*>(dst_base + (size_t)it * dst_step) = v;
+          }
         }
       }
     } else {
-      // Partial M-tail CTA: still 100%-coalesced STG.E.128 / LDG.E.128.EF on all in-bounds rows.
+      // Partial M-tail CTA: still 100%-coalesced STG.E.128 / STG.E.128.CS / LDG.E.128.EF on all in-bounds rows.
 #pragma unroll
       for (int it = 0; it < FLUSH_ITERS; ++it) {
         const int r_g = row_cta + r_tid + it * 8;
@@ -447,8 +508,12 @@ __device__ __forceinline__ void store_bf162_epilogue(
             const uint4 p1 = ld_global_cs_u4(sp + sum3_slot);
             const uint4 p2 = ld_global_cs_u4(sp + 2 * sum3_slot);
             v = sum4_bf162_u4(p0, p1, p2, v);
+            *reinterpret_cast<uint4*>(dst_base + (size_t)it * dst_step) = v;
+          } else if constexpr (USE_CS_STORE) {
+            st_global_cs_u4(dst_base + (size_t)it * dst_step, v);
+          } else {
+            *reinterpret_cast<uint4*>(dst_base + (size_t)it * dst_step) = v;
           }
-          *reinterpret_cast<uint4*>(dst_base + (size_t)it * dst_step) = v;
         }
       }
     }
@@ -457,7 +522,7 @@ __device__ __forceinline__ void store_bf162_epilogue(
     const int c2 = tid & 63;      // 0..63 -> bf16 cols [2*c2, 2*c2+1]
     const int r2_tid = tid >> 6;  // 0..1  -> 2 rows/iter
     const int col_in_cta = c2 * 2;
-    if (col_dst + col_in_cta + 1 < ld_out && col_cta + col_in_cta + 1 < n) {
+    if (col_dst + col_in_cta + 1 < slice_n && col_dst + col_in_cta + 1 < ld_out && col_cta + col_in_cta + 1 < n) {
 #pragma unroll 4
       for (int it = 0; it < BM / 2; ++it) {
         const int r_l = r2_tid + it * 2;
@@ -1794,12 +1859,12 @@ __global__ __launch_bounds__(128, 2) void k_pearl_mine_128x128x64_2x2_tma(
 //   - BM=128 (64x64/warp, 48 KB SMEM, 2 CTAs/SM):   ~155-160 TFLOP/s for m > 64!
 // Computes exact 4x128 Pearl V4 lottery hash + fused BF16 rank-64 peel + BF162 store.
 // ============================================================================
-template <int BM, int STAGES = 3, int GROUP = 8, bool DO_SUM4 = false>
+template <int BM, int STAGES = 3, int GROUP = 8, bool DO_SUM4 = false, bool USE_CS_STORE = false, int SPLIT_MODE = 0>
 __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
     const uint8_t* __restrict__ A, const uint8_t* __restrict__ B,
     const __nv_bfloat16* __restrict__ A_peel, const __nv_bfloat16* __restrict__ B_peel,
     const float* __restrict__ inv_alpha_a, const float* __restrict__ inv_alpha_b,
-    __nv_bfloat16* __restrict__ D_out,
+    InferOut4 d_out4,
     int m, int n, int k,
     const DeviceAKeys* __restrict__ d_a_keys, const uint32_t* __restrict__ d_hash_b8,
     const uint32_t* __restrict__ d_bound8,
@@ -1809,7 +1874,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
     uint16_t* __restrict__ d_snap_a_scales, const uint16_t* __restrict__ d_a_scales_src,
     const __nv_bfloat16* __restrict__ sum3_part = nullptr, size_t sum3_slot = 0,
     DecodeStats* __restrict__ d_dec_stats = nullptr,
-    __nv_bfloat16* __restrict__ D_out_1 = nullptr, int split_n = 0) {
+    int split_param = 0, int out_ld_per_slice = 0) {
   static_assert(BM == 64 || BM == 128, "BM must be 64 or 128");
   constexpr int WARP_M_TILES = BM / 32;  // 2 (32 rows/warp) or 4 (64 rows/warp)
   constexpr int WARP_M_ROWS = WARP_M_TILES * 16;
@@ -1878,6 +1943,9 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
     cp_async16(smem_u32(db + sm_o2), B + (size_t)rb2 * k + koff, rb2 < n);
     cp_async16(smem_u32(db + sm_o3), B + (size_t)rb3 * k + koff, rb3 < n);
   };
+
+  // Wait for upstream A-prep (k_noisy_quant) before reading A_prime!
+  gemm_pdl_wait();
 
 #pragma unroll
   for (int st = 0; st < STAGES - 1; ++st) {
@@ -2125,8 +2193,11 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
     }
   }
 
-  store_bf162_epilogue<WARP_M_TILES, DO_SUM4>(
-      acc, smem, sInvA, sInvB, D_out, D_out_1, split_n, sum3_part, sum3_slot,
+  // Release dependent kernel right after peel MMA before STG.E.128 epilogue drain!
+  gemm_pdl_launch_dependents();
+
+  store_bf162_epilogue<WARP_M_TILES, DO_SUM4, USE_CS_STORE, SPLIT_MODE>(
+      acc, smem, sInvA, sInvB, d_out4, split_param, out_ld_per_slice, sum3_part, sum3_slot,
       m, n, row_cta, col_cta, wm, wn, g, lane & 3, tid);
   if (mine_on && blockIdx.x == 0 && tid == 0 && d_dec_stats != nullptr) {
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->calls), 1ull);
@@ -2139,15 +2210,15 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
 // Blackwell sm_121a 3-Stage TMA 2D (SWIZZLE_64B) Inference-Fused NoisyGEMM:
 //   Supports BM=64 (36 KB + 64 B -> 2 CTAs/SM) & BM=128 (48 KB + 64 B -> 2 CTAs/SM)
 //   Disjoint 2-deep TMA prefetch, 32-reg interleaved K-loop, 4-lane parallel lottery fold,
-//   overlapped rank-64 peel cp.async, SMEM-staged STG.E.128 epilogue & adaptive L2 swizzle!
+//   overlapped rank-64 peel cp.async, SMEM-staged STG.E.128(.CS) epilogue, PDL & adaptive L2 swizzle!
 // ============================================================================
-template <int BM = 128, int STAGES = 3, int GROUP = 8, bool DO_SUM4 = false>
+template <int BM = 128, int STAGES = 3, int GROUP = 8, bool DO_SUM4 = false, bool USE_CS_STORE = false, int SPLIT_MODE = 0>
 __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
     const __grid_constant__ CUtensorMap tmap_a,
     const __grid_constant__ CUtensorMap tmap_b,
     const __nv_bfloat16* __restrict__ A_peel, const __nv_bfloat16* __restrict__ B_peel,
     const float* __restrict__ inv_alpha_a, const float* __restrict__ inv_alpha_b,
-    __nv_bfloat16* __restrict__ D_out,
+    InferOut4 d_out4,
     int m, int n, int k,
     const DeviceAKeys* __restrict__ d_a_keys, const uint32_t* __restrict__ d_hash_b8,
     const uint32_t* __restrict__ d_bound8,
@@ -2157,7 +2228,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
     uint16_t* __restrict__ d_snap_a_scales, const uint16_t* __restrict__ d_a_scales_src,
     const __nv_bfloat16* __restrict__ sum3_part = nullptr, size_t sum3_slot = 0,
     DecodeStats* __restrict__ d_dec_stats = nullptr,
-    __nv_bfloat16* __restrict__ D_out_1 = nullptr, int split_n = 0) {
+    int split_param = 0, int out_ld_per_slice = 0) {
   static_assert(BM == 64 || BM == 128, "k_pearl_infer_2x2_tma requires BM=64 or BM=128");
   constexpr int WARP_M_TILES = BM / 32;  // 2 (32 rows/warp) or 4 (64 rows/warp)
   constexpr int WARP_M_ROWS = WARP_M_TILES * 16;
@@ -2216,13 +2287,6 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
     }
   };
 
-  // 2-deep TMA prefetch (STAGES - 1): keeps wr_st strictly disjoint from the just-read stage `st`
-  // so Blackwell async-proxy TMA writes never race with generic-proxy ldmatrix reads on L2 hits!
-#pragma unroll
-  for (int s = 0; s < STAGES - 1; ++s) {
-    if (s < n_k64) issue_tma(s, s);
-  }
-
   const int la_r = lane & 15;
   const int la_k = (lane >> 4) & 1;
   const int lb_r = lane & 7;
@@ -2234,6 +2298,16 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
   // and sw64_tma(r, 2 + c) == sw64_tma(r, c) ^ 32 (for c in {0, 1}).
   const uint32_t sa_base0 = smem_u32(sA) + uint32_t(tma::sw64_tma(wm + la_r, la_k));
   const uint32_t sb_base0 = smem_u32(sB) + uint32_t(tma::sw64_tma(wn + lb_n + lb_r, lb_k));
+
+  // Wait for upstream A-prep (k_noisy_quant) before issuing TMA reads on A_prime!
+  gemm_pdl_wait();
+
+  // 2-deep TMA prefetch (STAGES - 1): keeps wr_st strictly disjoint from the just-read stage `st`
+  // so Blackwell async-proxy TMA writes never race with generic-proxy ldmatrix reads on L2 hits!
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) {
+    if (s < n_k64) issue_tma(s, s);
+  }
 
   int st = 0;
   int wr_st = STAGES - 1;
@@ -2445,8 +2519,11 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
     }
   }
 
-  store_bf162_epilogue<WARP_M_TILES, DO_SUM4>(
-      acc, smem, sInvA, sInvB, D_out, D_out_1, split_n, sum3_part, sum3_slot,
+  // Release dependent kernel right after peel MMA before STG.E.128(.CS) epilogue drain!
+  gemm_pdl_launch_dependents();
+
+  store_bf162_epilogue<WARP_M_TILES, DO_SUM4, USE_CS_STORE, SPLIT_MODE>(
+      acc, smem, sInvA, sInvB, d_out4, split_param, out_ld_per_slice, sum3_part, sum3_slot,
       m, n, row_cta, col_cta, wm, wn, g, lane & 3, tid);
   if (mine_on && blockIdx.x == 0 && tid == 0 && d_dec_stats != nullptr) {
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->calls), 1ull);
@@ -2822,15 +2899,96 @@ __global__ __launch_bounds__(128, 2) void k_pearl_decode_16x128x64(
 // so CUDA graph capture never calls cudaFuncSetAttribute.
 static bool g_attr_mine_v4 = false;
 static bool g_attr_mine_v4_tma = false;
-static bool g_attr_infer_64 = false;
-static bool g_attr_infer_64s = false;
-static bool g_attr_infer_64_tma = false;
-static bool g_attr_infer_64s_tma = false;
-static bool g_attr_infer_128 = false;
-static bool g_attr_infer_128s = false;
-static bool g_attr_infer_128_tma = false;
-static bool g_attr_infer_128s_tma = false;
 static bool g_attr_decode = false;
+
+template <int BM, bool DO_SUM4, bool USE_CS_STORE, int SPLIT_MODE, bool IS_TMA>
+inline bool& infer_attr_ready() {
+  static bool ready = false;
+  return ready;
+}
+
+template <int BM, bool DO_SUM4, bool USE_CS_STORE, int SPLIT_MODE>
+inline void warm_infer_gemm_attr() {
+  constexpr int kStages = 3;
+  constexpr int kGroup = 8;
+  constexpr size_t kSmem = kStages * (BM * 64 + 128 * 64);
+  constexpr size_t kSmemTma = kSmem + 64;
+  cudaFuncSetAttribute(k_pearl_infer_2x2<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem);
+  infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, false>() = true;
+  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemTma);
+  infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, true>() = true;
+}
+
+template <int BM, bool DO_SUM4, bool USE_CS_STORE, int SPLIT_MODE>
+inline void dispatch_infer_gemm_t(
+    const uint8_t* d_a_prime, const uint8_t* d_b_prime,
+    const __nv_bfloat16* d_a_peel, const __nv_bfloat16* d_b_peel,
+    const float* d_inv_alpha_a, const float* d_inv_alpha_b,
+    InferOut4 d_out4, int split_param, int out_ld_per_slice,
+    int m, int n, int k,
+    const DeviceAKeys* d_a_keys, const uint32_t* d_hash_b8, const uint32_t* d_bound8,
+    uint32_t nonce_id, uint32_t layer_id, HitRecord* d_hit,
+    int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
+    uint16_t* d_snapshot_a_scales, const uint16_t* d_a_scales_src,
+    cudaStream_t st, const __nv_bfloat16* d_sum3_part, size_t sum3_slot,
+    DecodeStats* d_dec_stats) {
+  constexpr int kStages = 3;
+  constexpr int kGroup = 8;
+  const int grid = ((m + BM - 1) / BM) * ((n + 127) / 128);
+  if (tma::enabled()) {
+    CUtensorMap tmap_a, tmap_b;
+    if (tma::get_tmap_2d_u8_sw64(d_a_prime, m, k, 64u, uint32_t(BM), tmap_a) &&
+        tma::get_tmap_2d_u8_sw64(d_b_prime, n, k, 64u, 128u, tmap_b)) {
+      constexpr size_t kSmemTma = kStages * (BM * 64 + 128 * 64) + 64;
+      bool& attr = infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, true>();
+      if (!attr) {
+        cudaFuncSetAttribute(k_pearl_infer_2x2_tma<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemTma);
+        attr = true;
+      }
+      launch_pdl_gemm(k_pearl_infer_2x2_tma<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
+                      dim3(grid), dim3(128), kSmemTma, st,
+                      tmap_a, tmap_b, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out4,
+                      m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+                      d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+                      d_sum3_part, sum3_slot, d_dec_stats, split_param, out_ld_per_slice);
+      return;
+    }
+  }
+  constexpr size_t kSmem = kStages * (BM * 64 + 128 * 64);
+  bool& attr = infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, false>();
+  if (!attr) {
+    cudaFuncSetAttribute(k_pearl_infer_2x2<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem);
+    attr = true;
+  }
+  launch_pdl_gemm(k_pearl_infer_2x2<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
+                  dim3(grid), dim3(128), kSmem, st,
+                  d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out4,
+                  m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+                  d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+                  d_sum3_part, sum3_slot, d_dec_stats, split_param, out_ld_per_slice);
+}
+
+inline bool select_infer_bm64(int m, int n) {
+  // Use BM=64 for:
+  //   1) small-M (m <= 64)
+  //   2) narrow-N 512-row interleaved prefill chunks (wq_a N=1280, wkv N=512)
+  //   3) tail-heavy M (m > 512 && 0 < (m % 128) <= 32, e.g. Q=2056, Q=1680) when PEARL_TAIL_BM64=1
+  //      to cut wasted tail MMA work in half!
+  const int m_rem128 = m & 127;
+  const bool tail_heavy = tail_bm64_enabled() && (m > 512) && (m_rem128 > 0) && (m_rem128 <= 32);
+  return (m <= 64) || (m <= 512 && n <= 2048) || tail_heavy;
+}
+
+inline bool select_epilogue_cs(bool do_sum4, int m, int n) {
+  if (do_sum4 || !epilogue_cs_enabled()) return false;
+  const size_t out_bytes = (size_t)m * (size_t)n * 2ull;
+  const size_t thresh = epilogue_cs_threshold_bytes();
+  return (thresh == 0ull) ? true : (out_bytes >= thresh);
+}
 
 }  // namespace
 
@@ -2964,124 +3122,138 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                              DecodeStats* d_dec_stats,
                              __nv_bfloat16* d_out_1,
                              int split_n) {
-  constexpr int kStages = 3;
-  constexpr int kGroup = 8;
-  // Use BM=64 for small-M AND narrow-N 512-row interleaved prefill chunks (wq_a N=1280, wkv N=512)
-  // so GB10 SMs stay saturated with 2x CTA wave occupancy instead of 40-CTA tail waves!
-  if (m <= 64 || (m <= 512 && n <= 2048)) {
-    int grid = ((m + 63) / 64) * ((n + 127) / 128);
-    if (tma::enabled()) {
-      CUtensorMap tmap_a, tmap_b;
-      if (tma::get_tmap_2d_u8_sw64(d_a_prime, m, k, 64u, 64u, tmap_a) &&
-          tma::get_tmap_2d_u8_sw64(d_b_prime, n, k, 64u, 128u, tmap_b)) {
-        constexpr size_t kSmem64Tma = kStages * (64 * 64 + 128 * 64) + 64;  // 36,928 B (2 CTAs/SM!)
-        if (d_sum3_part) {
-          if (!g_attr_infer_64s_tma) {
-            cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, kGroup, true>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64Tma);
-            g_attr_infer_64s_tma = true;
-          }
-          k_pearl_infer_2x2_tma<64, kStages, kGroup, true><<<grid, 128, kSmem64Tma, st>>>(
-              tmap_a, tmap_b, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
-              m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
-              d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-              d_sum3_part, sum3_slot, d_dec_stats, d_out_1, split_n);
-        } else {
-          if (!g_attr_infer_64_tma) {
-            cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, kGroup, false>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64Tma);
-            g_attr_infer_64_tma = true;
-          }
-          k_pearl_infer_2x2_tma<64, kStages, kGroup, false><<<grid, 128, kSmem64Tma, st>>>(
-              tmap_a, tmap_b, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
-              m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
-              d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-              nullptr, 0, d_dec_stats, d_out_1, split_n);
-        }
-        return;
-      }
-    }
-    constexpr size_t kSmem64 = kStages * (64 * 64 + 128 * 64);  // 36 KB (2 CTAs/SM, zero wasted warps!)
-    if (d_sum3_part) {
-      if (!g_attr_infer_64s) {
-        cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, kGroup, true>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64);
-        g_attr_infer_64s = true;
-      }
-      k_pearl_infer_2x2<64, kStages, kGroup, true><<<grid, 128, kSmem64, st>>>(
-          d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
+  const InferOut4 out4 = {{d_out, d_out_1, nullptr, nullptr}};
+  const bool do_sum4 = (d_sum3_part != nullptr);
+  const bool is_split2 = (!do_sum4 && d_out_1 != nullptr && split_n > 0 && split_n < n);
+  const bool use_bm64 = select_infer_bm64(m, n);
+  const bool use_cs = select_epilogue_cs(do_sum4, m, n);
+
+  if (use_bm64) {
+    if (do_sum4) {
+      dispatch_infer_gemm_t<64, true, false, 0>(
+          d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4, 0, 0,
           m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
           d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-          d_sum3_part, sum3_slot, d_dec_stats, d_out_1, split_n);
+          st, d_sum3_part, sum3_slot, d_dec_stats);
+    } else if (is_split2) {
+      if (use_cs) {
+        dispatch_infer_gemm_t<64, false, true, 1>(
+            d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4, split_n, 0,
+            m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+            d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+            st, nullptr, 0, d_dec_stats);
+      } else {
+        dispatch_infer_gemm_t<64, false, false, 1>(
+            d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4, split_n, 0,
+            m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+            d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+            st, nullptr, 0, d_dec_stats);
+      }
     } else {
-      if (!g_attr_infer_64) {
-        cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, kGroup, false>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64);
-        g_attr_infer_64 = true;
+      if (use_cs) {
+        dispatch_infer_gemm_t<64, false, true, 0>(
+            d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4, 0, 0,
+            m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+            d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+            st, nullptr, 0, d_dec_stats);
+      } else {
+        dispatch_infer_gemm_t<64, false, false, 0>(
+            d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4, 0, 0,
+            m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+            d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+            st, nullptr, 0, d_dec_stats);
       }
-      k_pearl_infer_2x2<64, kStages, kGroup, false><<<grid, 128, kSmem64, st>>>(
-          d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
-          m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
-          d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-          nullptr, 0, d_dec_stats, d_out_1, split_n);
     }
     return;
   }
-  int grid = ((m + 127) / 128) * ((n + 127) / 128);
-  if (tma::enabled()) {
-    CUtensorMap tmap_a, tmap_b;
-    if (tma::get_tmap_2d_u8_sw64(d_a_prime, m, k, 64u, 128u, tmap_a) &&
-        tma::get_tmap_2d_u8_sw64(d_b_prime, n, k, 64u, 128u, tmap_b)) {
-      constexpr size_t kSmem128Tma = kStages * (128 * 64 + 128 * 64) + 64;  // 49,216 B (2 CTAs/SM!)
-      if (d_sum3_part) {
-        if (!g_attr_infer_128s_tma) {
-          cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, kGroup, true>,
-                               cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
-          g_attr_infer_128s_tma = true;
-        }
-        k_pearl_infer_2x2_tma<128, kStages, kGroup, true><<<grid, 128, kSmem128Tma, st>>>(
-            tmap_a, tmap_b, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
-            m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
-            d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-            d_sum3_part, sum3_slot, d_dec_stats, d_out_1, split_n);
-      } else {
-        if (!g_attr_infer_128_tma) {
-          cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, kGroup, false>,
-                               cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
-          g_attr_infer_128_tma = true;
-        }
-        k_pearl_infer_2x2_tma<128, kStages, kGroup, false><<<grid, 128, kSmem128Tma, st>>>(
-            tmap_a, tmap_b, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
-            m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
-            d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-            nullptr, 0, d_dec_stats, d_out_1, split_n);
-      }
-      return;
+
+  if (do_sum4) {
+    dispatch_infer_gemm_t<128, true, false, 0>(
+        d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4, 0, 0,
+        m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+        d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+        st, d_sum3_part, sum3_slot, d_dec_stats);
+  } else if (is_split2) {
+    if (use_cs) {
+      dispatch_infer_gemm_t<128, false, true, 1>(
+          d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4, split_n, 0,
+          m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+          d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+          st, nullptr, 0, d_dec_stats);
+    } else {
+      dispatch_infer_gemm_t<128, false, false, 1>(
+          d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4, split_n, 0,
+          m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+          d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+          st, nullptr, 0, d_dec_stats);
+    }
+  } else {
+    if (use_cs) {
+      dispatch_infer_gemm_t<128, false, true, 0>(
+          d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4, 0, 0,
+          m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+          d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+          st, nullptr, 0, d_dec_stats);
+    } else {
+      dispatch_infer_gemm_t<128, false, false, 0>(
+          d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4, 0, 0,
+          m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+          d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+          st, nullptr, 0, d_dec_stats);
     }
   }
-  constexpr size_t kSmem128 = kStages * (128 * 64 + 128 * 64);  // 48 KB (2 CTAs/SM, peak 2x2 single-sync!)
-  if (d_sum3_part) {
-    if (!g_attr_infer_128s) {
-      cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, kGroup, true>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128);
-      g_attr_infer_128s = true;
+}
+
+void launch_infer_gemm_sm121_split4(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
+                                    const __nv_bfloat16* d_a_peel, const __nv_bfloat16* d_b_peel,
+                                    const float* d_inv_alpha_a, const float* d_inv_alpha_b,
+                                    __nv_bfloat16* d_out_0, __nv_bfloat16* d_out_1,
+                                    __nv_bfloat16* d_out_2, __nv_bfloat16* d_out_3,
+                                    int split_stride, int out_ld_per_slice,
+                                    int m, int n, int k,
+                                    const DeviceAKeys* d_a_keys, const uint32_t* d_hash_b8,
+                                    const uint32_t* d_bound8,
+                                    uint32_t nonce_id, uint32_t layer_id,
+                                    HitRecord* d_hit,
+                                    int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
+                                    uint16_t* d_snapshot_a_scales, const uint16_t* d_a_scales_src,
+                                    cudaStream_t st,
+                                    DecodeStats* d_dec_stats) {
+  const InferOut4 out4 = {{d_out_0, d_out_1, d_out_2, d_out_3}};
+  const bool use_bm64 = select_infer_bm64(m, n);
+  const bool use_cs = select_epilogue_cs(false, m, n);
+  if (use_bm64) {
+    if (use_cs) {
+      dispatch_infer_gemm_t<64, false, true, 2>(
+          d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4,
+          split_stride, out_ld_per_slice,
+          m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+          d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+          st, nullptr, 0, d_dec_stats);
+    } else {
+      dispatch_infer_gemm_t<64, false, false, 2>(
+          d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4,
+          split_stride, out_ld_per_slice,
+          m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+          d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+          st, nullptr, 0, d_dec_stats);
     }
-    k_pearl_infer_2x2<128, kStages, kGroup, true><<<grid, 128, kSmem128, st>>>(
-        d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
+    return;
+  }
+  if (use_cs) {
+    dispatch_infer_gemm_t<128, false, true, 2>(
+        d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4,
+        split_stride, out_ld_per_slice,
         m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
         d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-        d_sum3_part, sum3_slot, d_dec_stats, d_out_1, split_n);
+        st, nullptr, 0, d_dec_stats);
   } else {
-    if (!g_attr_infer_128) {
-      cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, kGroup, false>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128);
-      g_attr_infer_128 = true;
-    }
-    k_pearl_infer_2x2<128, kStages, kGroup, false><<<grid, 128, kSmem128, st>>>(
-        d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
+    dispatch_infer_gemm_t<128, false, false, 2>(
+        d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, out4,
+        split_stride, out_ld_per_slice,
         m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
         d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-        nullptr, 0, d_dec_stats, d_out_1, split_n);
+        st, nullptr, 0, d_dec_stats);
   }
 }
 
@@ -3114,45 +3286,36 @@ void launch_decode_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime
 
 void warm_gemm_smem_attributes() {
   constexpr int kStages = 3;
-  constexpr int kGroup = 8;
   constexpr int kDecStages = 4;
-  constexpr size_t kSmem64 = kStages * (64 * 64 + 128 * 64);
-  constexpr size_t kSmem64Tma = kSmem64 + 64;
   constexpr size_t kSmem128 = kStages * (128 * 64 + 128 * 64);
   constexpr size_t kSmem128Tma = kSmem128 + 64;
   constexpr size_t kSmemDec = kDecStages * (16 * 64 + 128 * 64);
   (void)tma::enabled();
   (void)gemm_pdl_enabled();
+  (void)epilogue_cs_enabled();
+  (void)epilogue_cs_threshold_bytes();
+  (void)tail_bm64_enabled();
   cudaFuncSetAttribute(k_pearl_mine_128x128x64_2x2<kStages, 16>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128);
   g_attr_mine_v4 = true;
   cudaFuncSetAttribute(k_pearl_mine_128x128x64_2x2_tma<kStages, 16>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
   g_attr_mine_v4_tma = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, kGroup, false>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64);
-  g_attr_infer_64 = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, kGroup, true>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64);
-  g_attr_infer_64s = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, kGroup, false>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64Tma);
-  g_attr_infer_64_tma = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, kGroup, true>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64Tma);
-  g_attr_infer_64s_tma = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, kGroup, false>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128);
-  g_attr_infer_128 = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, kGroup, true>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128);
-  g_attr_infer_128s = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, kGroup, false>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
-  g_attr_infer_128_tma = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, kGroup, true>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
-  g_attr_infer_128s_tma = true;
+  // Warm all (BM in {64,128}) x (SPLIT_MODE in {0,1,2}) x (DO_SUM4 / USE_CS_STORE) variants
+  warm_infer_gemm_attr<64, false, false, 0>();
+  warm_infer_gemm_attr<64, false, true, 0>();
+  warm_infer_gemm_attr<64, true, false, 0>();
+  warm_infer_gemm_attr<64, false, false, 1>();
+  warm_infer_gemm_attr<64, false, true, 1>();
+  warm_infer_gemm_attr<64, false, false, 2>();
+  warm_infer_gemm_attr<64, false, true, 2>();
+  warm_infer_gemm_attr<128, false, false, 0>();
+  warm_infer_gemm_attr<128, false, true, 0>();
+  warm_infer_gemm_attr<128, true, false, 0>();
+  warm_infer_gemm_attr<128, false, false, 1>();
+  warm_infer_gemm_attr<128, false, true, 1>();
+  warm_infer_gemm_attr<128, false, false, 2>();
+  warm_infer_gemm_attr<128, false, true, 2>();
   cudaFuncSetAttribute(k_pearl_decode_16x128x64<kDecStages>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemDec);
   g_attr_decode = true;

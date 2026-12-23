@@ -268,6 +268,25 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                              __nv_bfloat16* d_out_1 = nullptr,
                              int split_n = 0);
 
+// 11b. Fused 4-output Inference SM121 FP8 NoisyGEMM (e.g. cat4 TOA wq_b 32768x1280 with split_stride=8192).
+//      Routes cols [s * split_stride, (s + 1) * split_stride) -> d_out_s [m, out_ld_per_slice] CTA-uniformly
+//      with zero warp divergence and streaming STG.E.128.CS epilogue when PEARL_EPILOGUE_CS=1.
+void launch_infer_gemm_sm121_split4(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
+                                    const __nv_bfloat16* d_a_peel, const __nv_bfloat16* d_b_peel,
+                                    const float* d_inv_alpha_a, const float* d_inv_alpha_b,
+                                    __nv_bfloat16* d_out_0, __nv_bfloat16* d_out_1,
+                                    __nv_bfloat16* d_out_2, __nv_bfloat16* d_out_3,
+                                    int split_stride, int out_ld_per_slice,
+                                    int m, int n, int k,
+                                    const DeviceAKeys* d_a_keys, const uint32_t* d_hash_b8,
+                                    const uint32_t* d_bound8,
+                                    uint32_t nonce_id, uint32_t layer_id,
+                                    HitRecord* d_hit,
+                                    int8_t* d_snapshot_a_codes, const int8_t* d_a_codes_src,
+                                    uint16_t* d_snapshot_a_scales, const uint16_t* d_a_scales_src,
+                                    cudaStream_t st,
+                                    DecodeStats* d_dec_stats = nullptr);
+
 // 12. Dedicated small-M (m = 4, 8, 12, 16) SM121 Decode Mining GEMM (BM=16, BN=128, BK=64, 1x4 warps).
 //     Saturates GB10 SMs & DRAM bandwidth with zero wasted M-tiles, exact 4x128 lottery, BF16 peel, CUDA-graph-safe!
 void launch_decode_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
