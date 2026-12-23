@@ -18,7 +18,7 @@
     <rect x="0" y="0" width="368" height="78" rx="12" fill="#131c2e" stroke="#1e3a5f"/>
     <text x="16" y="22" class="sans" font-size="11" font-weight="700" fill="#38bdf8">TODAY (LIVE 30D AVG · 105.1 E-MAC/s · D=67.8M)</text>
     <text x="16" y="49" class="mono" font-size="19" font-weight="700" fill="#f8fafc">Batch &amp; Idle ($0.18/hr)</text>
-    <text x="16" y="68" class="sans" font-size="11" fill="#94a3b8">91% power margin unattended · use Path 1 (idle-only) for live chat</text>
+    <text x="16" y="68" class="sans" font-size="11" fill="#94a3b8">78% electricity margin ($0.082 vs $0.018/1M TF) · Path 1 for chat</text>
     <rect x="386" y="0" width="368" height="78" rx="12" fill="#131c2e" stroke="#78350f"/>
     <text x="402" y="22" class="sans" font-size="11" font-weight="700" fill="#fbbf24">DUPLEX-ONLY SURVIVAL FLOOR (23% CHEAPER J/TF)</text>
     <text x="402" y="49" class="mono" font-size="19" font-weight="700" fill="#fef3c7">$0.35–$0.46/PRL @ 105E</text>

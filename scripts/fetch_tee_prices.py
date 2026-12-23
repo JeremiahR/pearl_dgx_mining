@@ -177,8 +177,20 @@ def load_prl_economics(prl_json: Path) -> Dict[str, Any]:
         s_date = p30.get("start_date") or "2026-11-23"
         e_date = p30.get("end_date") or "2026-12-23"
         net = doc.get("network") or {}
-        prl_day_per_tmac = float(net.get("prl_per_day_per_tmac_s") or 0.00865888)
-        net_emac = float(net.get("network_hashrate_emac_s") or 106.79)
+        raw_yield = net.get("prl_per_day_per_tmac")
+        if raw_yield is None:
+            raw_yield = net.get("prl_per_day_per_tmac_s")
+        if raw_yield is None or float(raw_yield) <= 0.0:
+            raise ValueError(
+                f"{prl_json} is missing a positive network.prl_per_day_per_tmac value"
+            )
+        prl_day_per_tmac = float(raw_yield)
+        raw_emac = net.get("network_hashrate_emac_s")
+        if raw_emac is None or float(raw_emac) <= 0.0:
+            raise ValueError(
+                f"{prl_json} is missing a positive network.network_hashrate_emac_s value"
+            )
+        net_emac = float(raw_emac)
         return {
             "prl_30d_avg_usd": round(price_30d, 6),
             "prl_window_range": f"{s_date}..{e_date}",
