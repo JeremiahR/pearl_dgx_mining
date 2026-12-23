@@ -78,15 +78,10 @@ __device__ __forceinline__ void e4m3x2_to_f32x2(uint16_t pair, float& lo, float&
   hi = f2.y;
 }
 
-// Compile-time precomputed BLAKE3 subkey & message blocks (in-register immediate folding in device code!)
+// Compile-time precomputed BLAKE3 subkey & message blocks (uses pearl_blake3.cuh kSeedASubkey)
 __device__ __forceinline__ void blake3_seed_a_from_words(
     const uint32_t ha[8], const uint32_t seed_b8[8], const uint32_t key_a[8],
     uint32_t m_rows, uint8_t hash_id_a, uint32_t h, uint32_t seed_a[8]) {
-  // Precomputed pearl_subkey("pearl/v4/FP8/seed-A", 19, nullptr)
-  const uint32_t kSeedASubkey[8] = {
-      0xeae10f06u, 0x3beb8204u, 0x7f92fb2cu, 0xdde5f7bcu,
-      0x92811148u, 0xca5db4fcu, 0xae8fa534u, 0x999246c0u,
-  };
   uint32_t m0[16], m1[16];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -98,28 +93,61 @@ __device__ __forceinline__ void blake3_seed_a_from_words(
   m1[9] = uint32_t(hash_id_a) | ((h & 0xFFFFFFu) << 8);
   m1[10] = h >> 24;
   m1[11] = 0u; m1[12] = 0u; m1[13] = 0u; m1[14] = 0u; m1[15] = 0u;
-
-  uint32_t cv[8];
-  blake3_compress(kSeedASubkey, m0, 0ull, 64u, B3F_KEYED_HASH | B3F_CHUNK_START, cv);
-  blake3_compress(cv, m1, 0ull, 41u, B3F_KEYED_HASH | B3F_CHUNK_END | B3F_ROOT, seed_a);
+  blake3_hash_2blocks_keyed_words(m0, m1, 41u, kSeedASubkey, seed_a);
 }
 
 __device__ __forceinline__ void blake3_subkey_noise_line(const uint32_t seed_a[8], uint32_t out[8]) {
-  // "pearl/v4/FP8/noise-line" (23 bytes)
-  const uint32_t msg[16] = {
-      0x72616570u, 0x34762f6cu, 0x3850462fu, 0x696f6e2fu,
-      0x6c2d6573u, 0x00656e69u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-  };
-  blake3_compress(seed_a, msg, 0ull, 23u, B3F_SINGLE_BLOCK_KEYED, out);
+  pearl_subkey_noise_line(seed_a, out);
 }
 
 __device__ __forceinline__ void blake3_subkey_jackpot(const uint32_t seed_a[8], uint32_t out[8]) {
-  // "pearl/v4/FP8/jackpot" (20 bytes)
-  const uint32_t msg[16] = {
-      0x72616570u, 0x34762f6cu, 0x3850462fu, 0x63616a2fu,
-      0x746f706bu, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-  };
-  blake3_compress(seed_a, msg, 0ull, 20u, B3F_SINGLE_BLOCK_KEYED, out);
+  pearl_subkey_jackpot(seed_a, out);
+}
+
+__device__ __forceinline__ void ops_pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void ops_pdl_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+inline bool ops_pdl_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_PDL")) {
+      if (std::atoi(v) == 0) return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    return major >= 9;
+  }();
+  return on;
+}
+
+template <typename... KArgs, typename... Args>
+inline void launch_pdl_ops(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t st,
+                           Args... args) {
+  if (ops_pdl_enabled()) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = st;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
+  } else {
+    kernel<<<grid, block, smem, st>>>(static_cast<KArgs>(args)...);
+  }
 }
 
 __device__ __forceinline__ uint32_t ops_smem_u32(const void* p) {
@@ -1884,11 +1912,19 @@ void k_noisy_quant_sm121_impl(
 }
 
 // ============================================================================
-// Track B1: Single-CTA Fused Decode A-Prep (m <= 16, m % 4 == 0, m*k <= 32768)
-// Collapses prequant_row_fp8 + dual Merkle + finalize_a_keys + noisy_quant_a into 1 launch!
+// Track T3: 128-Thread (4-Warp, 76-Reg, 0-Spill) Single-CTA Fused Decode A-Prep
+//   - Optional fused BF16 RMSNorm (FUSE_RMSNORM=true) eliminating separate rmsnorm launch & DRAM round-trip
+//   - Blackwell PDL: releases k_pearl_decode immediately onto other 47 SMs while prep executes!
+//   - Stage 1: vectorized e4m3x2_to_f32x2 (2x fewer E4M3->F32 cvts) + 32-bit int8 packing
+//   - Stage 2: 1040B leaf stride (ZERO SMEM bank conflicts!) + leaves spread across all 4 warps (4x sub-partition IPC!)
+//   - Stage 2b/3: parallel Warp-0 dual Merkle reduction (__syncwarp) + precomputed kSeedASubkey + 2-lane parallel (nka, jpk)
+//   - Stage 4: E noise lines spread across all 4 warps (4x faster!) + LDS.32/SHFL/PRMT for sFo (zero hot LDS.U8!)
+//     + m<=8 fast path skipping rows 8..15
 // ============================================================================
-__global__ void k_decode_prep_a_fp8(
+template <bool FUSE_RMSNORM>
+__global__ void k_decode_prep_a_impl(
     const uint8_t* __restrict__ row_fp8, const uint8_t* __restrict__ ue8m0_row,
+    const __nv_bfloat16* __restrict__ x_bf16, const __nv_bfloat16* __restrict__ norm_w, float eps,
     int8_t* __restrict__ codes_out, uint16_t* __restrict__ scales_out,
     const uint32_t* __restrict__ key_a8, const uint32_t* __restrict__ seed_b8,
     const uint8_t* __restrict__ f_a, const uint8_t* __restrict__ f_b,
@@ -1897,14 +1933,15 @@ __global__ void k_decode_prep_a_fp8(
     __nv_bfloat16* __restrict__ peel_out,
     int m, int k) {
   extern __shared__ __align__(16) uint8_t dsmem[];
-  int8_t* sCodes = reinterpret_cast<int8_t*>(dsmem);               // 32768 B
-  uint16_t* sScales = reinterpret_cast<uint16_t*>(dsmem + 32768);  //  8192 B
-  uint32_t* sCvsC = reinterpret_cast<uint32_t*>(dsmem + 40960);    //  1024 B (<=32 leaves x 8 u32)
-  uint32_t* sCvsS = reinterpret_cast<uint32_t*>(dsmem + 41984);    //   256 B (<=8 leaves x 8 u32)
-  uint8_t* sE_raw = dsmem + 42240;                                 //   512 B [16][32]
-  uint8_t* sPrime_raw = dsmem + 42752;                             //  1024 B [16][64]
-  uint8_t* sF_raw = dsmem + 43776;                                 //  4096 B [2][64][32]
-  uint8_t* sFo_raw = dsmem + 47872;                                //  6144 B [2][64][48]
+  // 1040B stride per 1024B Merkle leaf (+16B = +4 banks/lane -> ZERO bank conflicts for LDS.128!)
+  uint8_t* sCodes_raw = dsmem;                      // 32 * 1040 = 33,280 B
+  uint8_t* sScales_raw = dsmem + 33280;             //  8 * 1040 =  8,320 B
+  uint32_t* sCvsC = reinterpret_cast<uint32_t*>(dsmem + 41600);  // 1,024 B (<=32 leaves x 8 u32)
+  uint32_t* sCvsS = reinterpret_cast<uint32_t*>(dsmem + 42624);  //   256 B (<= 8 leaves x 8 u32)
+  uint8_t* sE_raw = dsmem + 42880;                  //   512 B [16][32]
+  uint8_t* sPrime_raw = dsmem + 43392;              // 1,024 B [16][64]
+  uint8_t* sF_raw = dsmem + 44416;                  // 4,096 B [2][64][32]
+  uint8_t* sFo_raw = dsmem + 48512;                 // 6,144 B [2][64][48] -> total 54,656 B <= 55,296 B
 
   __shared__ float sSumsq[16];
   __shared__ float sAmax[16];
@@ -1915,56 +1952,128 @@ __global__ void k_decode_prep_a_fp8(
   __shared__ uint32_t sKeyA[8];
   __shared__ uint32_t sNka[8];
 
-  const int tid = threadIdx.x;  // 0..127
+  const int tid = threadIdx.x;  // 0..127 (4 warps = 1 warp per SM sub-partition)
   const int wid = tid >> 5;     // 0..3
   const int lane = tid & 31;    // 0..31
   const int nblocks = k >> 3;
   const int k32 = k >> 5;
-  if (tid < 8) sKeyA[tid] = key_a8[tid];
+  const int n_k64 = k >> 6;
+  const int f_r = tid >> 1;     // 0..63
+  const int f_c16 = tid & 1;    // 0..1
 
-  // Stage 1: Row-FP8 prequant into SMEM + DRAM (for hit snapshot)
+  auto sF = [&](int stg, int r, int c) -> uint8_t& { return sF_raw[(stg * 64 + r) * 32 + c]; };
+  auto sFo = [&](int stg, int r, int c) -> uint8_t& { return sFo_raw[(stg * 64 + r) * 48 + c]; };
+  auto load_f_stage = [&](int stg, int k0) {
+    ops_cp_async16(ops_smem_u32(&sF(stg, f_r, f_c16 * 16)), f_a + (size_t)(k0 + f_r) * 32ull + f_c16 * 16, true);
+    ops_cp_async16(ops_smem_u32(&sFo(stg, f_r, f_c16 * 16)), f_b + (size_t)(k0 + f_r) * 32ull + f_c16 * 16, true);
+    ops_cp_async_commit();
+  };
+
+  // Pre-PDL: load immutable key_a8 & prefetch stage-0 F_A/F_B into SMEM, then release k_pearl_decode!
+  if (tid < 8) sKeyA[tid] = key_a8[tid];
+  if (n_k64 > 0) load_f_stage(0, 0);
+  ops_pdl_launch_dependents();
+  ops_pdl_wait();
+
+  auto sCodePtr = [&](int byte_off) -> uint8_t* {
+    return sCodes_raw + byte_off + ((byte_off >> 10) << 4);
+  };
+  auto sScalePtr = [&](int elem_idx) -> uint16_t* {
+    int boff = elem_idx << 1;
+    return reinterpret_cast<uint16_t*>(sScales_raw + boff + ((boff >> 10) << 4));
+  };
+
+  // Stage 1: Row-FP8 (or fused BF16 RMSNorm) prequant into bank-conflict-free SMEM + DRAM
   const float inv_127 = __frcp_rn(127.0f);
   const float min_amax = 7.888609052210118e-31f;
+  const float inv_k = 1.0f / float(k);
+
   for (int r = wid; r < m; r += 4) {
-    const uint64_t* x_row = reinterpret_cast<const uint64_t*>(row_fp8 + (size_t)r * k);
-    const uint8_t* sc_row = ue8m0_row + (size_t)r * k32;
     uint64_t* gc_row = reinterpret_cast<uint64_t*>(codes_out + (size_t)r * k);
     uint16_t* gs_row = scales_out + (size_t)r * nblocks;
-    uint64_t* sc_dst = reinterpret_cast<uint64_t*>(sCodes + r * k);
-    uint16_t* ss_dst = sScales + r * nblocks;
+    const int c_row_off = r * k;
+    const int s_row_off = r * nblocks;
+
+    float rms_inv = 1.0f;
+    if constexpr (FUSE_RMSNORM) {
+      const uint4* x4 = reinterpret_cast<const uint4*>(x_bf16 + (size_t)r * k);
+      float sq = 0.0f;
+      for (int b = lane; b < nblocks; b += 32) {
+        uint4 raw = x4[b];
+        const uint16_t* h = reinterpret_cast<const uint16_t*>(&raw);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          float xf = bf16_to_f32(h[j]);
+          sq = __fmaf_rn(xf, xf, sq);
+        }
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+      rms_inv = rsqrtf(sq * inv_k + eps);
+    }
+
+    const uint64_t* x_row = FUSE_RMSNORM ? nullptr : reinterpret_cast<const uint64_t*>(row_fp8 + (size_t)r * k);
+    const uint8_t* sc_row = FUSE_RMSNORM ? nullptr : (ue8m0_row + (size_t)r * k32);
+    const uint4* x4 = FUSE_RMSNORM ? reinterpret_cast<const uint4*>(x_bf16 + (size_t)r * k) : nullptr;
+    const uint4* w4 = FUSE_RMSNORM ? reinterpret_cast<const uint4*>(norm_w) : nullptr;
 
     float ssq = 0.0f;
     float rmax = 0.0f;
     for (int b = lane; b < nblocks; b += 32) {
-      uint64_t raw8 = x_row[b];
-      uint8_t s_byte = sc_row[b >> 2];
-      float a_scale = __uint_as_float(uint32_t(s_byte) << 23);
       float v[8];
       float bmax = min_amax;
+      if constexpr (FUSE_RMSNORM) {
+        uint4 raw = x4[b];
+        uint4 wv = w4[b];
+        const uint16_t* xh = reinterpret_cast<const uint16_t*>(&raw);
+        const uint16_t* wh = reinterpret_cast<const uint16_t*>(&wv);
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        uint8_t fb = uint8_t((raw8 >> (8 * j)) & 0xFFu);
-        v[j] = e4m3_to_f32(fb) * a_scale;
-        bmax = fmaxf(bmax, fabsf(v[j]));
+        for (int j = 0; j < 8; ++j) {
+          v[j] = rndb(bf16_to_f32(wh[j]) * (bf16_to_f32(xh[j]) * rms_inv));
+          bmax = fmaxf(bmax, fabsf(v[j]));
+        }
+      } else {
+        uint64_t raw8 = x_row[b];
+        uint8_t s_byte = sc_row[b >> 2];
+        float a_scale = __uint_as_float(uint32_t(s_byte) << 23);
+        uint32_t lo32 = uint32_t(raw8);
+        uint32_t hi32 = uint32_t(raw8 >> 32);
+        e4m3x2_to_f32x2(uint16_t(lo32), v[0], v[1]);
+        e4m3x2_to_f32x2(uint16_t(lo32 >> 16), v[2], v[3]);
+        e4m3x2_to_f32x2(uint16_t(hi32), v[4], v[5]);
+        e4m3x2_to_f32x2(uint16_t(hi32 >> 16), v[6], v[7]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          v[j] *= a_scale;
+          bmax = fmaxf(bmax, fabsf(v[j]));
+        }
       }
+
       uint16_t sc_h = f32_to_bf16_rn(__fmul_rn(bmax, inv_127));
       gs_row[b] = sc_h;
-      ss_dst[b] = sc_h;
+      *sScalePtr(s_row_off + b) = sc_h;
       float sc = bf16_to_f32(sc_h);
       float inv_sc = __frcp_rn(sc);
 
       int b_ssq = 0, b_amax = 0;
-      uint64_t packed = 0;
+      uint32_t p_lo = 0u, p_hi = 0u;
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        float qf = rintf(__fmul_rn(v[j], inv_sc));
-        int qi = max(-127, min(127, __float2int_rn(qf)));
-        packed |= uint64_t(uint8_t(int8_t(qi))) << (8 * j);
+      for (int j = 0; j < 4; ++j) {
+        int qi = max(-127, min(127, __float2int_rn(rintf(__fmul_rn(v[j], inv_sc)))));
+        p_lo |= uint32_t(uint8_t(int8_t(qi))) << (8 * j);
         b_ssq += qi * qi;
         b_amax = max(b_amax, qi < 0 ? -qi : qi);
       }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        int qi = max(-127, min(127, __float2int_rn(rintf(__fmul_rn(v[4 + j], inv_sc)))));
+        p_hi |= uint32_t(uint8_t(int8_t(qi))) << (8 * j);
+        b_ssq += qi * qi;
+        b_amax = max(b_amax, qi < 0 ? -qi : qi);
+      }
+      uint64_t packed = uint64_t(p_lo) | (uint64_t(p_hi) << 32);
       gc_row[b] = packed;
-      sc_dst[b] = packed;
+      *reinterpret_cast<uint64_t*>(sCodePtr(c_row_off + (b << 3))) = packed;
       ssq += float(b_ssq) * (sc * sc);
       rmax = fmaxf(rmax, float(b_amax) * fabsf(sc));
     }
@@ -1979,30 +2088,33 @@ __global__ void k_decode_prep_a_fp8(
   }
   __syncthreads();
 
-  // Stage 2: Dual 1024-byte Blake3 Merkle trees entirely inside SMEM
+  // Stage 2: Dual 1024-byte Blake3 Merkle leaves spread across ALL 4 warps (4x SM sub-partition IPC, ZERO bank conflicts!)
   const size_t bytes_c = (size_t)m * k;
   const size_t bytes_s = (size_t)m * (size_t)nblocks * 2ull;
   const int lc = (int)((bytes_c + 1023ull) / 1024ull);
   const int ls = (int)((bytes_s + 1023ull) / 1024ull);
+  const int total_leaves = lc + ls;
+  const int lpw = (total_leaves + 3) >> 2;
+  const int lidx = wid * lpw + lane;
 
-  if (tid < lc + ls) {
-    const bool is_s = (tid >= lc);
-    const int leaf = is_s ? (tid - lc) : tid;
+  if (lane < lpw && lidx < total_leaves) {
+    const bool is_s = (lidx >= lc);
+    const int leaf = is_s ? (lidx - lc) : lidx;
     const size_t num_bytes = is_s ? bytes_s : bytes_c;
     const int num_leaves = is_s ? ls : lc;
-    const uint8_t* data = is_s ? reinterpret_cast<const uint8_t*>(sScales)
-                               : reinterpret_cast<const uint8_t*>(sCodes);
+    const uint8_t* leaf_data = (is_s ? sScales_raw : sCodes_raw) + (size_t)leaf * 1040ull;
     uint32_t cv[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) cv[i] = sKeyA[i];
-    const size_t base = (size_t)leaf * 1024ull;
+    const size_t logical_base = (size_t)leaf * 1024ull;
     const bool single_leaf = (num_leaves == 1);
 #pragma unroll 1
     for (int blk = 0; blk < 16; ++blk) {
       uint32_t msg[16];
-      size_t off = base + (size_t)blk * 64ull;
-      if (off + 64ull <= num_bytes) {
-        const uint4* p4 = reinterpret_cast<const uint4*>(data + off);
+      size_t logical_off = logical_base + (size_t)blk * 64ull;
+      const uint8_t* blk_ptr = leaf_data + (size_t)blk * 64ull;
+      if (logical_off + 64ull <= num_bytes) {
+        const uint4* p4 = reinterpret_cast<const uint4*>(blk_ptr);
         uint4 v0 = p4[0], v1 = p4[1], v2 = p4[2], v3 = p4[3];
         msg[0] = v0.x; msg[1] = v0.y; msg[2] = v0.z; msg[3] = v0.w;
         msg[4] = v1.x; msg[5] = v1.y; msg[6] = v1.z; msg[7] = v1.w;
@@ -2011,8 +2123,8 @@ __global__ void k_decode_prep_a_fp8(
       } else {
 #pragma unroll
         for (int w = 0; w < 16; ++w) msg[w] = 0u;
-        for (size_t j = 0; j < 64ull && off + j < num_bytes; ++j) {
-          msg[j >> 2] |= uint32_t(data[off + j]) << ((j & 3u) * 8u);
+        for (size_t j = 0; j < 64ull && logical_off + j < num_bytes; ++j) {
+          msg[j >> 2] |= uint32_t(blk_ptr[j]) << ((j & 3u) * 8u);
         }
       }
       uint32_t flags = B3F_KEYED_HASH;
@@ -2029,12 +2141,22 @@ __global__ void k_decode_prep_a_fp8(
   }
   __syncthreads();
 
-  auto reduce_tree_smem = [&](uint32_t* sh, int cur) {
-    while (cur > 1) {
-      int next = (cur + 1) >> 1;
+  // Stage 2b + Stage 3 entirely inside Warp 0: parallel C+S Merkle tree reduction (__syncwarp!)
+  // followed by word-direct HA -> seed_A -> 2-lane parallel (noise_key_A, jackpot_key)!
+  if (wid == 0) {
+    int cur_c = lc;
+    int cur_s = ls;
+    while (cur_c > 1 || cur_s > 1) {
+      int next_c = (cur_c > 1) ? ((cur_c + 1) >> 1) : 0;
+      int next_s = (cur_s > 1) ? ((cur_s + 1) >> 1) : 0;
+      const bool do_c = (lane < next_c);
+      const bool do_s = (lane >= 16) && ((lane - 16) < next_s);
       uint32_t res[8];
-      if (tid < next) {
-        int l = tid * 2, r = l + 1;
+      if (do_c || do_s) {
+        uint32_t* sh = do_s ? sCvsS : sCvsC;
+        int cur = do_s ? cur_s : cur_c;
+        int idx = do_s ? (lane - 16) : lane;
+        int l = idx * 2, r = l + 1;
         if (r >= cur) {
 #pragma unroll
           for (int i = 0; i < 8; ++i) res[i] = sh[l * 8 + i];
@@ -2049,127 +2171,154 @@ __global__ void k_decode_prep_a_fp8(
           blake3_compress(sKeyA, msg, 0ull, 64u, flags, res);
         }
       }
-      __syncthreads();
-      if (tid < next) {
+      __syncwarp();
+      if (do_c || do_s) {
+        uint32_t* sh = do_s ? sCvsS : sCvsC;
+        int idx = do_s ? (lane - 16) : lane;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) sh[tid * 8 + i] = res[i];
+        for (int i = 0; i < 8; ++i) sh[idx * 8 + i] = res[i];
       }
-      __syncthreads();
-      cur = next;
+      __syncwarp();
+      if (cur_c > 1) cur_c = next_c;
+      if (cur_s > 1) cur_s = next_s;
     }
-  };
-  reduce_tree_smem(sCvsC, lc);
-  reduce_tree_smem(sCvsS, ls);
 
-  // Stage 3: Finalize HA -> seed_A -> noise_key_A -> jackpot_key (1 thread)
-  if (tid == 0) {
-    uint32_t ha_msg[16];
+    uint32_t ha[8], seed_a[8];
+    if (lane == 0) {
+      uint32_t ha_msg[16];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      ha_msg[i] = sCvsC[i];
-      ha_msg[8 + i] = sCvsS[i];
-    }
-    uint32_t ha[8];
-    blake3_compress(sKeyA, ha_msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, ha);
-
-    uint32_t seed_a_subkey[8];
-    pearl_subkey("pearl/v4/FP8/seed-A", 19u, nullptr, seed_a_subkey);
-    uint8_t msg[105];
-    auto put_words = [](uint8_t* dst, const uint32_t* w) {
       for (int i = 0; i < 8; ++i) {
-        dst[4 * i + 0] = uint8_t(w[i] & 0xFFu);
-        dst[4 * i + 1] = uint8_t((w[i] >> 8) & 0xFFu);
-        dst[4 * i + 2] = uint8_t((w[i] >> 16) & 0xFFu);
-        dst[4 * i + 3] = uint8_t((w[i] >> 24) & 0xFFu);
+        ha_msg[i] = sCvsC[i];
+        ha_msg[8 + i] = sCvsS[i];
       }
-    };
-    put_words(msg + 0, ha);
-    put_words(msg + 32, seed_b8);
-    put_words(msg + 64, sKeyA);
-    uint32_t um = (uint32_t)m;
-    msg[96] = uint8_t(um & 0xFFu);
-    msg[97] = uint8_t((um >> 8) & 0xFFu);
-    msg[98] = uint8_t((um >> 16) & 0xFFu);
-    msg[99] = uint8_t((um >> 24) & 0xFFu);
-    msg[100] = kHashId1024;
-    msg[101] = 4u; msg[102] = 0u; msg[103] = 0u; msg[104] = 0u;
+      blake3_compress(sKeyA, ha_msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, ha);
 
-    uint32_t seed_a[8], nka[8], jpk[8];
-    blake3_hash_2blocks_keyed(msg, 105u, seed_a_subkey, seed_a);
-    pearl_subkey("pearl/v4/FP8/noise-line", 23u, seed_a, nka);
-    pearl_subkey("pearl/v4/FP8/jackpot", 20u, seed_a, jpk);
+      uint32_t m0[16], m1[16];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        m0[i] = ha[i];
+        m0[8 + i] = seed_b8[i];
+        m1[i] = sKeyA[i];
+      }
+      m1[8] = uint32_t(m);
+      m1[9] = uint32_t(kHashId1024) | (4u << 8);
+      m1[10] = 0u; m1[11] = 0u; m1[12] = 0u; m1[13] = 0u; m1[14] = 0u; m1[15] = 0u;
+
+      const uint32_t seed_a_sk[8] = {
+          0xEAE10F06u, 0x3BEB8204u, 0x7F92FB2Cu, 0xDDE5F7BCu,
+          0x92811148u, 0xCA5DB4FCu, 0xAE8FA534u, 0x999246C0u};
+      uint32_t cv_sa[8];
+      blake3_compress(seed_a_sk, m0, 0ull, 64u, B3F_KEYED_HASH | B3F_CHUNK_START, cv_sa);
+      blake3_compress(cv_sa, m1, 0ull, 41u, B3F_KEYED_HASH | B3F_CHUNK_END | B3F_ROOT, seed_a);
+    }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      a_keys_out->ha[i] = ha[i];
-      a_keys_out->seed_a[i] = seed_a[i];
-      a_keys_out->noise_key_a[i] = nka[i];
-      a_keys_out->jackpot_key[i] = jpk[i];
-      sNka[i] = nka[i];
+      seed_a[i] = __shfl_sync(0xFFFFFFFFu, seed_a[i], 0);
+    }
+    if (lane < 2) {
+      uint32_t lbl[16] = {};
+      lbl[0] = 0x72616570u;
+      lbl[1] = 0x34762F6Cu;
+      lbl[2] = 0x3850462Fu;
+      uint32_t lbl_len;
+      if (lane == 0) {
+        lbl[3] = 0x696F6E2Fu;
+        lbl[4] = 0x6C2D6573u;
+        lbl[5] = 0x00656E69u;
+        lbl_len = 23u;
+      } else {
+        lbl[3] = 0x63616A2Fu;
+        lbl[4] = 0x746F706Bu;
+        lbl_len = 20u;
+      }
+      uint32_t sub[8];
+      blake3_compress(seed_a, lbl, 0ull, lbl_len, B3F_SINGLE_BLOCK_KEYED, sub);
+      if (lane == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          a_keys_out->ha[i] = ha[i];
+          a_keys_out->seed_a[i] = seed_a[i];
+          a_keys_out->noise_key_a[i] = sub[i];
+          sNka[i] = sub[i];
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          a_keys_out->jackpot_key[i] = sub[i];
+        }
+      }
     }
   }
   __syncthreads();
 
-  // Stage 4: Bit-exact NoisyQuant + Tensor-Core Peel directly from sCodes/sScales in SMEM (double-buffered cp.async!)
+  // Stage 4a: Generate E noise lines spread across ALL 4 warps (4x sub-partition IPC!)
   auto sE = [&](int r, int c) -> uint8_t& { return sE_raw[r * 32 + c]; };
   auto sPrime = [&](int r, int c) -> uint8_t& { return sPrime_raw[r * 64 + c]; };
-  auto sF = [&](int stg, int r, int c) -> uint8_t& { return sF_raw[(stg * 64 + r) * 32 + c]; };
-  auto sFo = [&](int stg, int r, int c) -> uint8_t& { return sFo_raw[(stg * 64 + r) * 48 + c]; };
 
-  const int io_r = tid >> 2;
-  const int io_c16 = tid & 3;
-  const int f_r = tid >> 1;
-  const int f_c16 = tid & 1;
-  const int n_k64 = k >> 6;
-  auto load_f_stage = [&](int stg, int k0) {
-    ops_cp_async16(ops_smem_u32(&sF(stg, f_r, f_c16 * 16)), f_a + (size_t)(k0 + f_r) * 32ull + f_c16 * 16, true);
-    ops_cp_async16(ops_smem_u32(&sFo(stg, f_r, f_c16 * 16)), f_b + (size_t)(k0 + f_r) * 32ull + f_c16 * 16, true);
-    ops_cp_async_commit();
-  };
-  // Overlap initial F_A/F_B cp.async fetch with E noise-line generation!
-  if (n_k64 > 0) load_f_stage(0, 0);
-
-  if (tid < 16) {
-    if (tid < m) {
-      generate_noise_line_32(sNka, 0u, 0u, uint32_t(tid), &sE(tid, 0));
+  const int rpw = (m + 3) >> 2;  // 1 for m=4, 2 for m=8, 3 for m=12, 4 for m=16
+  if (lane < rpw) {
+    int r = wid * rpw + lane;
+    if (r < m) {
+      generate_noise_line_32(sNka, 0u, 0u, uint32_t(r), &sE(r, 0));
       const float delta_r = bf16_to_f32(0x4035u);
       const float delta_over_std = bf16_to_f32(0x3835u);
-      float l2 = fmaxf(round_l2_grid(sqrtf(sSumsq[tid] / float(k))), kNormFloor);
-      float linf = fmaxf(rndb(sAmax[tid]), kNormFloor);
+      float l2 = fmaxf(round_l2_grid(sqrtf(sSumsq[r] * inv_k)), kNormFloor);
+      float linf = fmaxf(rndb(sAmax[r]), kNormFloor);
       float nb = bf16_fma_f32(delta_r, l2, linf);
       float alpha = rndb(kQuantMax / nb);
       float beta = rndb(rndb(alpha * l2) * delta_over_std);
-      sAlpha[tid] = alpha;
-      sBeta[tid] = beta;
-      inv_alpha_out[tid] = __frcp_rn(alpha);
+      sAlpha[r] = alpha;
+      sBeta[r] = beta;
+      inv_alpha_out[r] = __frcp_rn(alpha);
       float s = __fmul_rn(alpha, l2);
-      float g = (s < kStripSmallRms) ? kStripGSmall : kStripG;
-      uint8_t gs_e4m3 = f32_to_e4m3_rn(__fmul_rn(g, s));
-      sStripBound[tid] = gs_e4m3 & 0x7Fu;
+      float gv = (s < kStripSmallRms) ? kStripGSmall : kStripG;
+      uint8_t gs_e4m3 = f32_to_e4m3_rn(__fmul_rn(gv, s));
+      sStripBound[r] = gs_e4m3 & 0x7Fu;
       int exp_unbiased = int((__float_as_uint(s) >> 23) & 0xFFu) - 127 - kStripExpOffset + kE4M3Bias;
-      sStripExpOr1[tid] = uint8_t(((exp_unbiased & 0xF) << 3) | 1);
-    } else {
-#pragma unroll
-      for (int i = 0; i < 32; ++i) sE(tid, i) = 0;
-      sAlpha[tid] = 1.0f; sBeta[tid] = 0.0f; sStripBound[tid] = 0; sStripExpOr1[tid] = 1;
+      sStripExpOr1[r] = uint8_t(((exp_unbiased & 0xF) << 3) | 1);
     }
+  }
+  if (tid < 16 && tid >= m) {
+#pragma unroll
+    for (int i = 0; i < 32; ++i) sE(tid, i) = 0;
+    sAlpha[tid] = 1.0f; sBeta[tid] = 0.0f; sStripBound[tid] = 0; sStripExpOr1[tid] = 1;
   }
   ops_cp_async_wait<0>();
   __syncthreads();
 
+  // Stage 4b: Bit-exact NoisyQuant + Tensor-Core Peel (76 regs, 0 spills, LDS.32/SHFL/PRMT for sFo!)
+  const int io_r = tid >> 2;
+  const int io_c16 = tid & 3;
   const int g = lane >> 2;
   const int t = lane & 3;
+  const bool hi_rows = (m > 8);
   auto load4 = [](const uint8_t* p) -> uint32_t { return *reinterpret_cast<const uint32_t*>(p); };
   uint32_t a0 = load4(&sE(g, 4 * t));
-  uint32_t a1 = load4(&sE(g + 8, 4 * t));
+  uint32_t a1 = hi_rows ? load4(&sE(g + 8, 4 * t)) : 0u;
   uint32_t a2 = load4(&sE(g, 16 + 4 * t));
-  uint32_t a3 = load4(&sE(g + 8, 16 + 4 * t));
+  uint32_t a3 = hi_rows ? load4(&sE(g + 8, 16 + 4 * t)) : 0u;
 
   const float alpha0 = sAlpha[g], beta0 = sBeta[g];
   const float alpha1 = sAlpha[g + 8], beta1 = sBeta[g + 8];
   const uint8_t sb0 = sStripBound[g], se0 = sStripExpOr1[g];
   const uint8_t sb1 = sStripBound[g + 8], se1 = sStripExpOr1[g + 8];
 
-  const int p_col = wid * 8 + g;
+  const int fo_c4 = wid * 8 + (g & 4);
+  const int fo_row_off = g & 3;
+  const int fo_base_lane = ((g & 4) << 2) + t;
+  const uint32_t fo_sel01 = uint32_t(fo_row_off) | (uint32_t(fo_row_off + 4) << 4);
+
+  auto load_fo_col4 = [&](int stg, int kb) -> uint32_t {
+    uint32_t u = load4(&sFo(stg, kb + fo_row_off, fo_c4));
+    uint32_t u0 = __shfl_sync(0xFFFFFFFFu, u, fo_base_lane + 0);
+    uint32_t u1 = __shfl_sync(0xFFFFFFFFu, u, fo_base_lane + 4);
+    uint32_t u2 = __shfl_sync(0xFFFFFFFFu, u, fo_base_lane + 8);
+    uint32_t u3 = __shfl_sync(0xFFFFFFFFu, u, fo_base_lane + 12);
+    uint32_t p01 = __byte_perm(u0, u1, fo_sel01);
+    uint32_t p23 = __byte_perm(u2, u3, fo_sel01);
+    return __byte_perm(p01, p23, 0x5410u);
+  };
+
   float p_d0 = 0.0f, p_d1 = 0.0f, p_d2 = 0.0f, p_d3 = 0.0f;
 
   for (int kt = 0; kt < n_k64; ++kt) {
@@ -2191,9 +2340,9 @@ __global__ void k_decode_prep_a_fp8(
 
       auto process_row = [&](int r, float alpha, float beta, uint8_t sb, uint8_t se, float n0, float n1) {
         const bool valid = (r < m);
-        float sc = valid ? bf16_to_f32(sScales[r * nblocks + blk_idx]) : 1.0f;
+        float sc = valid ? bf16_to_f32(*sScalePtr(r * nblocks + blk_idx)) : 1.0f;
         float coeff = __fmul_rn(alpha, sc);
-        uint16_t qpair = valid ? *reinterpret_cast<const uint16_t*>(&sCodes[r * k + k0 + lc0]) : 0u;
+        uint16_t qpair = valid ? *reinterpret_cast<const uint16_t*>(sCodePtr(r * k + k0 + lc0)) : 0u;
         float x0 = __fmaf_rn(beta, n0, __fmul_rn(coeff, float(int8_t(qpair & 0xFFu))));
         float x1 = __fmaf_rn(beta, n1, __fmul_rn(coeff, float(int8_t(qpair >> 8))));
         int coin_src = (lane & ~1);
@@ -2213,7 +2362,7 @@ __global__ void k_decode_prep_a_fp8(
         *reinterpret_cast<uint16_t*>(&sPrime(r, lc0)) = uint16_t(e0) | (uint16_t(e1) << 8);
       };
       process_row(g, alpha0, beta0, sb0, se0, d0, d1);
-      process_row(g + 8, alpha1, beta1, sb1, se1, d2, d3);
+      if (hi_rows) process_row(g + 8, alpha1, beta1, sb1, se1, d2, d3);
     }
 
     __syncthreads();
@@ -2224,15 +2373,11 @@ __global__ void k_decode_prep_a_fp8(
 #pragma unroll
     for (int ks = 0; ks < 64; ks += 32) {
       uint32_t pa0 = load4(&sPrime(g, ks + 4 * t));
-      uint32_t pa1 = load4(&sPrime(g + 8, ks + 4 * t));
+      uint32_t pa1 = hi_rows ? load4(&sPrime(g + 8, ks + 4 * t)) : 0u;
       uint32_t pa2 = load4(&sPrime(g, ks + 16 + 4 * t));
-      uint32_t pa3 = load4(&sPrime(g + 8, ks + 16 + 4 * t));
-      int kb0 = ks + 4 * t;
-      int kb1 = ks + 16 + 4 * t;
-      uint32_t pb0 = uint32_t(sFo(cur, kb0 + 0, p_col)) | (uint32_t(sFo(cur, kb0 + 1, p_col)) << 8) |
-                     (uint32_t(sFo(cur, kb0 + 2, p_col)) << 16) | (uint32_t(sFo(cur, kb0 + 3, p_col)) << 24);
-      uint32_t pb1 = uint32_t(sFo(cur, kb1 + 0, p_col)) | (uint32_t(sFo(cur, kb1 + 1, p_col)) << 8) |
-                     (uint32_t(sFo(cur, kb1 + 2, p_col)) << 16) | (uint32_t(sFo(cur, kb1 + 3, p_col)) << 24);
+      uint32_t pa3 = hi_rows ? load4(&sPrime(g + 8, ks + 16 + 4 * t)) : 0u;
+      uint32_t pb0 = load_fo_col4(cur, ks + 4 * t);
+      uint32_t pb1 = load_fo_col4(cur, ks + 16 + 4 * t);
       mma_m16n8k32_mxf8_unit(p_d0, p_d1, p_d2, p_d3, pa0, pa1, pa2, pa3, pb0, pb1, p_d0, p_d1, p_d2, p_d3);
     }
     if (kt + 1 < n_k64) ops_cp_async_wait<0>();
@@ -2242,19 +2387,22 @@ __global__ void k_decode_prep_a_fp8(
   int col_p = wid * 8 + 2 * t;
   if (g < m) {
     __nv_bfloat16* dst = peel_out + (size_t)g * 64ull;
-    float be0 = beta0 * e4m3_to_f32(sE(g, col_p));
-    float be1 = beta0 * e4m3_to_f32(sE(g, col_p + 1));
-    *reinterpret_cast<__nv_bfloat162*>(dst + col_p) = __floats2bfloat162_rn(be0, be1);
+    float e0, e1;
+    e4m3x2_to_f32x2(*reinterpret_cast<const uint16_t*>(&sE(g, col_p)), e0, e1);
+    *reinterpret_cast<__nv_bfloat162*>(dst + col_p) = __floats2bfloat162_rn(beta0 * e0, beta0 * e1);
     *reinterpret_cast<__nv_bfloat162*>(dst + 32 + col_p) = __floats2bfloat162_rn(p_d0, p_d1);
   }
-  if (g + 8 < m) {
+  if (hi_rows && g + 8 < m) {
     __nv_bfloat16* dst = peel_out + (size_t)(g + 8) * 64ull;
-    float be0 = beta1 * e4m3_to_f32(sE(g + 8, col_p));
-    float be1 = beta1 * e4m3_to_f32(sE(g + 8, col_p + 1));
-    *reinterpret_cast<__nv_bfloat162*>(dst + col_p) = __floats2bfloat162_rn(be0, be1);
+    float e0, e1;
+    e4m3x2_to_f32x2(*reinterpret_cast<const uint16_t*>(&sE(g + 8, col_p)), e0, e1);
+    *reinterpret_cast<__nv_bfloat162*>(dst + col_p) = __floats2bfloat162_rn(beta1 * e0, beta1 * e1);
     *reinterpret_cast<__nv_bfloat162*>(dst + 32 + col_p) = __floats2bfloat162_rn(p_d2, p_d3);
   }
 }
+
+static bool g_attr_dp_fp8 = false;
+static bool g_attr_dp_rms = false;
 
 }  // namespace
 
@@ -2511,15 +2659,35 @@ void launch_decode_prep_a_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_r
                               DeviceAKeys* d_a_keys_out,
                               uint8_t* d_prime_out, float* d_inv_alpha_out, __nv_bfloat16* d_peel_out,
                               int m, int k, cudaStream_t st) {
-  constexpr size_t kDecPrepSmem = 55296;  // 54 KB (double-buffered sF + sFo)
-  static bool attr_dp = false;
-  if (!attr_dp) {
-    cudaFuncSetAttribute(k_decode_prep_a_fp8, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kDecPrepSmem);
-    attr_dp = true;
+  constexpr size_t kDecPrepSmem = 55296;  // 54 KB (padded 1040B Merkle leaves + double-buffered sF/sFo)
+  if (!g_attr_dp_fp8) {
+    cudaFuncSetAttribute(k_decode_prep_a_impl<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kDecPrepSmem);
+    g_attr_dp_fp8 = true;
   }
-  k_decode_prep_a_fp8<<<1, 128, kDecPrepSmem, st>>>(
-      d_row_fp8, d_ue8m0_row, d_codes, d_scales, d_key_a8, d_seed_b8,
-      d_f_a, d_f_b, d_a_keys_out, d_prime_out, d_inv_alpha_out, d_peel_out, m, k);
+  launch_pdl_ops(k_decode_prep_a_impl<false>, dim3(1), dim3(128), kDecPrepSmem, st,
+                 d_row_fp8, d_ue8m0_row, static_cast<const __nv_bfloat16*>(nullptr),
+                 static_cast<const __nv_bfloat16*>(nullptr), 0.0f,
+                 d_codes, d_scales, d_key_a8, d_seed_b8,
+                 d_f_a, d_f_b, d_a_keys_out, d_prime_out, d_inv_alpha_out, d_peel_out, m, k);
+}
+
+void launch_decode_prep_a_rmsnorm(const __nv_bfloat16* d_x_bf16, const __nv_bfloat16* d_norm_w, float eps,
+                                  int8_t* d_codes, uint16_t* d_scales,
+                                  const uint32_t* d_key_a8, const uint32_t* d_seed_b8,
+                                  const uint8_t* d_f_a, const uint8_t* d_f_b,
+                                  DeviceAKeys* d_a_keys_out,
+                                  uint8_t* d_prime_out, float* d_inv_alpha_out, __nv_bfloat16* d_peel_out,
+                                  int m, int k, cudaStream_t st) {
+  constexpr size_t kDecPrepSmem = 55296;  // 54 KB (padded 1040B Merkle leaves + double-buffered sF/sFo)
+  if (!g_attr_dp_rms) {
+    cudaFuncSetAttribute(k_decode_prep_a_impl<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kDecPrepSmem);
+    g_attr_dp_rms = true;
+  }
+  launch_pdl_ops(k_decode_prep_a_impl<true>, dim3(1), dim3(128), kDecPrepSmem, st,
+                 static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
+                 d_x_bf16, d_norm_w, eps,
+                 d_codes, d_scales, d_key_a8, d_seed_b8,
+                 d_f_a, d_f_b, d_a_keys_out, d_prime_out, d_inv_alpha_out, d_peel_out, m, k);
 }
 
 void launch_finalize_a_keys(const uint32_t* d_root_codes8, const uint32_t* d_root_scales8,
@@ -2574,8 +2742,12 @@ void launch_noisy_quant(const int8_t* d_codes, const uint16_t* d_scales,
 }
 
 void warm_ops_smem_attributes() {
-  constexpr size_t kDecPrepSmem = 55296;  // 54 KB (double-buffered sF + sFo)
-  cudaFuncSetAttribute(k_decode_prep_a_fp8, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kDecPrepSmem);
+  constexpr size_t kDecPrepSmem = 55296;  // 54 KB (padded 1040B Merkle leaves + double-buffered sF/sFo)
+  (void)ops_pdl_enabled();
+  cudaFuncSetAttribute(k_decode_prep_a_impl<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kDecPrepSmem);
+  g_attr_dp_fp8 = true;
+  cudaFuncSetAttribute(k_decode_prep_a_impl<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kDecPrepSmem);
+  g_attr_dp_rms = true;
 }
 
 }  // namespace pearl

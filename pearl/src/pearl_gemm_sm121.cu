@@ -47,6 +47,60 @@ __device__ __forceinline__ void cp_async_wait() {
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 }
 
+__device__ __forceinline__ void cp_async16_l2_256(uint32_t dst, const void* src, bool pred) {
+  asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(pred ? 16 : 0) : "memory");
+}
+
+__device__ __forceinline__ void prefetch_l2(const void* p) {
+  asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p));
+}
+
+__device__ __forceinline__ void gemm_pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void gemm_pdl_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+inline bool gemm_pdl_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_PDL")) {
+      if (std::atoi(v) == 0) return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    return major >= 9;
+  }();
+  return on;
+}
+
+template <typename... KArgs, typename... Args>
+inline void launch_pdl_gemm(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t st,
+                            Args... args) {
+  if (gemm_pdl_enabled()) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = st;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
+  } else {
+    kernel<<<grid, block, smem, st>>>(static_cast<KArgs>(args)...);
+  }
+}
+
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
@@ -2279,13 +2333,17 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
 }
 
 // ============================================================================
-// Track B2: Dedicated Small-M Decode Mining GEMM (BM=16, BN=128, BK=64, 1x4 warps)
-//   - Zero wasted M-tiles for m = 4, 8, 12, 16 (solo speculative & batch verify steps!)
-//   - 27 KB SMEM, 16 FP32 acc regs/thread -> 4 CTAs/SM occupancy, saturates GB10 273 GB/s!
-//   - 100% CUDA-graph-safe (GPU-updated DecodeStats + fixed-address keys/bounds)
+// Track T3: Optimized Small-M Decode Mining GEMM (BM=16, BN=128, BK=64, 1x4 warps, STAGES=4)
+//   - Blackwell PDL: streams first 3 stages of B (24 KB/CTA!) + inv_alpha_b + B_peel L2 prefetch
+//     on 47 SMs CONCURRENTLY while k_decode_prep_a_impl finishes on 1 SM!
+//   - STAGES=4 (36 KB SMEM -> 2 CTAs/SM = max needed for 40-64 CTAs on 48 SMs, +50% more B in flight!)
+//   - cp.async.cg.shared.global.L2::256B for full 256B LPDDR5X burst fetches on B & B_peel
+//   - Overlaps A_peel + B_peel (18.6 KB) cp.async into smem+256 BEFORE lottery fold + BLAKE3!
+//   - Eliminates 75%-wasted quad_transpose in lottery fold + skips rh=1 when m<=8
+//   - 100% consensus bit-exact with zk-pow & 100% CUDA-graph-safe!
 // ============================================================================
-template <int STAGES = 3>
-__global__ __launch_bounds__(128, 3) void k_pearl_decode_16x128x64(
+template <int STAGES = 4>
+__global__ __launch_bounds__(128, 2) void k_pearl_decode_16x128x64(
     const uint8_t* __restrict__ A, const uint8_t* __restrict__ B,
     const __nv_bfloat16* __restrict__ A_peel, const __nv_bfloat16* __restrict__ B_peel,
     const float* __restrict__ inv_alpha_a, const float* __restrict__ inv_alpha_b,
@@ -2308,14 +2366,9 @@ __global__ __launch_bounds__(128, 3) void k_pearl_decode_16x128x64(
   const int lane = tid & 31;
   const int wn = wid * 32;
 
-  extern __shared__ uint8_t smem[];
+  extern __shared__ __align__(16) uint8_t smem[];
   uint8_t* sA = smem;
   uint8_t* sB = smem + STAGES * SA_BYTES;
-
-  float acc[4][4];
-#pragma unroll
-  for (int ni = 0; ni < 4; ++ni)
-    acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0f;
 
   auto sw64 = [](int r, int c16) -> int { return (r << 6) | ((c16 ^ (r & 3)) << 4); };
 
@@ -2333,24 +2386,61 @@ __global__ __launch_bounds__(128, 3) void k_pearl_decode_16x128x64(
   const int c_off = cp_c16 << 4;
   const int n_k64 = k >> 6;
 
-  auto issue_stage = [&](int kt, int st) {
-    uint8_t* da = sA + st * SA_BYTES;
+  auto issue_b_stage = [&](int kt, int st) {
     uint8_t* db = sB + st * SB_BYTES;
     size_t koff = ((size_t)kt << 6) + c_off;
-    if (tid < 64) {
-      cp_async16(smem_u32(da + sm_o0), A + (size_t)cp_r0 * k + koff, cp_r0 < m);
-    }
-    cp_async16(smem_u32(db + sm_o0), B + (size_t)rb0 * k + koff, rb0 < n);
-    cp_async16(smem_u32(db + sm_o1), B + (size_t)rb1 * k + koff, rb1 < n);
-    cp_async16(smem_u32(db + sm_o2), B + (size_t)rb2 * k + koff, rb2 < n);
-    cp_async16(smem_u32(db + sm_o3), B + (size_t)rb3 * k + koff, rb3 < n);
+    cp_async16_l2_256(smem_u32(db + sm_o0), B + (size_t)rb0 * k + koff, rb0 < n);
+    cp_async16_l2_256(smem_u32(db + sm_o1), B + (size_t)rb1 * k + koff, rb1 < n);
+    cp_async16_l2_256(smem_u32(db + sm_o2), B + (size_t)rb2 * k + koff, rb2 < n);
+    cp_async16_l2_256(smem_u32(db + sm_o3), B + (size_t)rb3 * k + koff, rb3 < n);
   };
 
+  auto issue_a_stage = [&](int kt, int st) {
+    if (tid < 64) {
+      uint8_t* da = sA + st * SA_BYTES;
+      size_t koff = ((size_t)kt << 6) + c_off;
+      cp_async16(smem_u32(da + sm_o0), A + (size_t)cp_r0 * k + koff, cp_r0 < m);
+    }
+  };
+
+  // PRE-PDL PHASE: executes on 47 SMs CONCURRENTLY while k_decode_prep_a_impl finishes on 1 SM!
+  // 1) Stream first (STAGES - 1) = 3 K-tiles of B (24 KB/CTA!) into SMEM via L2::256B
 #pragma unroll
   for (int st = 0; st < STAGES - 1; ++st) {
-    if (st < n_k64) issue_stage(st, st);
+    if (st < n_k64) issue_b_stage(st, st);
     cp_async_commit();
   }
+  // 2) Fire-and-forget L2 prefetch of B_peel (cp_c16==0) AND B[kt=3..6] (cp_c16=1,2,3 -> 384B/row = ~3 MB!)
+  //    Streams ~5.5 MB of B + B_peel into SMEM + L2 CONCURRENTLY while k_decode_prep_a_impl runs on 1 SM!
+  if (cp_c16 == 0) {
+    if (rb0 < n) prefetch_l2(B_peel + (size_t)rb0 * 64ull);
+    if (rb1 < n) prefetch_l2(B_peel + (size_t)rb1 * 64ull);
+    if (rb2 < n) prefetch_l2(B_peel + (size_t)rb2 * 64ull);
+    if (rb3 < n) prefetch_l2(B_peel + (size_t)rb3 * 64ull);
+  } else {
+    int pf_k = 256 + ((cp_c16 - 1) << 7);  // 256, 384, 512 (non-overlapping 128B L2 lines after sB[0..2])
+    if (pf_k < k) {
+      if (rb0 < n) prefetch_l2(B + (size_t)rb0 * k + pf_k);
+      if (rb1 < n) prefetch_l2(B + (size_t)rb1 * k + pf_k);
+      if (rb2 < n) prefetch_l2(B + (size_t)rb2 * k + pf_k);
+      if (rb3 < n) prefetch_l2(B + (size_t)rb3 * k + pf_k);
+    }
+  }
+  // 3) Pre-load inv_alpha_b into registers (each lane owns 4 pairs of columns -> 8 floats)
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  float ib[4][2];
+#pragma unroll
+  for (int nb = 0; nb < 4; ++nb) {
+    int c0_g = col_cta + wn + nb * 8 + 2 * t;
+    ib[nb][0] = (c0_g < n) ? __ldg(inv_alpha_b + c0_g) : 0.0f;
+    ib[nb][1] = (c0_g + 1 < n) ? __ldg(inv_alpha_b + c0_g + 1) : 0.0f;
+  }
+
+  float acc[4][4];
+#pragma unroll
+  for (int ni = 0; ni < 4; ++ni)
+    acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0f;
 
   const int la_r = lane & 15;
   const int la_k = (lane >> 4) & 1;
@@ -2369,6 +2459,25 @@ __global__ __launch_bounds__(128, 3) void k_pearl_decode_16x128x64(
     sb1[i] = sw64(rb, 2 + lb_k);
   }
 
+  // Wait for k_decode_prep_a_impl to finish writing A, A_peel, inv_alpha_a, d_a_keys
+  gemm_pdl_wait();
+
+  // Load initial A stages (3 KB total, 100% L2-hot from k_decode_prep_a_impl!) directly into SMEM
+  // WITHOUT adding a cp.async group so B[1..STAGES-2] keep streaming asynchronously in flight!
+  if (tid < 64) {
+    const bool valid_a = (cp_r0 < m);
+#pragma unroll
+    for (int st = 0; st < STAGES - 1; ++st) {
+      if (st < n_k64) {
+        uint8_t* da = sA + st * SA_BYTES;
+        size_t koff = ((size_t)st << 6) + c_off;
+        uint4 v = valid_a ? __ldg(reinterpret_cast<const uint4*>(A + (size_t)cp_r0 * k + koff))
+                          : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(da + sm_o0) = v;
+      }
+    }
+  }
+  // Wait ONLY for stage-0 B (oldest of STAGES-1 pending groups), leaving B[1..STAGES-2] in flight!
   cp_async_wait<STAGES - 2>();
   __syncthreads();
 
@@ -2383,7 +2492,10 @@ __global__ __launch_bounds__(128, 3) void k_pearl_decode_16x128x64(
     ldmatrix_x4(b0[1][0], b0[1][1], b0[1][2], b0[1][3], smem_u32(sb + sb0[1]));
 
     const int nkt = kt + STAGES - 1;
-    if (nkt < n_k64) issue_stage(nkt, nkt % STAGES);
+    if (nkt < n_k64) {
+      issue_a_stage(nkt, nkt % STAGES);
+      issue_b_stage(nkt, nkt % STAGES);
+    }
     cp_async_commit();
 
     ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], smem_u32(sa + sa1));
@@ -2414,38 +2526,62 @@ __global__ __launch_bounds__(128, 3) void k_pearl_decode_16x128x64(
   }
   cp_async_wait<0>();
 
-  // 1) Exact 4x128 Pearl V4 lottery fold (each warp owns 1 exact 32-col word per row!)
-  uint32_t* sMsg = reinterpret_cast<uint32_t*>(smem);  // [4][16] = 256 B
-  const int g = lane >> 2;
-  const int q = lane & 3;
-#pragma unroll
-  for (int rh = 0; rh < 2; ++rh) {
-    int c0_idx = rh * 2 + 0;
-    int c1_idx = rh * 2 + 1;
-    int row_in_cta = rh * 8 + g;
-    int lt_id = row_in_cta >> 2;
-    int r_in_lt = row_in_cta & 3;
-    uint32_t y0[4], y1[4];
-    quad_transpose(__float_as_uint(acc[0][c0_idx]), __float_as_uint(acc[1][c0_idx]),
-                   __float_as_uint(acc[2][c0_idx]), __float_as_uint(acc[3][c0_idx]),
-                   q, y0[0], y0[1], y0[2], y0[3]);
-    quad_transpose(__float_as_uint(acc[0][c1_idx]), __float_as_uint(acc[1][c1_idx]),
-                   __float_as_uint(acc[2][c1_idx]), __float_as_uint(acc[3][c1_idx]),
-                   q, y1[0], y1[1], y1[2], y1[3]);
-    int quad_base = lane & ~3;
+  // Release downstream kernel to launch/prefetch during epilogue!
+  gemm_pdl_launch_dependents();
+
+  // Epilogue SMEM layout (total 18,752 B <= 36,864 B, ZERO overlap with sMsg!):
+  //   [0..255]:       sMsg [4][16] uint32 (256 B)
+  //   [256..2303]:    sPa  [16][8] uint4  (2,048 B)
+  //   [2304..18687]:  sPb  [128][8] uint4 (16,384 B)
+  //   [18688..18751]: sInvA [16] float    (64 B)
+  uint32_t* sMsg = reinterpret_cast<uint32_t*>(smem);
+  uint4* sPa = reinterpret_cast<uint4*>(smem + 256);
+  uint4* sPb = reinterpret_cast<uint4*>(smem + 2304);
+  float* sInvA = reinterpret_cast<float*>(smem + 18688);
+
+  // IMMEDIATELY issue A_peel + B_peel cp.async (18.4 KB) BEFORE lottery fold + BLAKE3!
+  // Completely hides B_peel (1.05 MB) DRAM/L2 latency behind fold + 4-thread BLAKE3!
+  {
+    int r = tid >> 3;
+    int c8 = tid & 7;
+    int sw = c8 ^ (r & 7);
+    cp_async16(smem_u32(&sPa[r * 8 + sw]), A_peel + (size_t)r * 64ull + c8 * 8, r < m);
+  }
+  for (int idx = tid; idx < 1024; idx += 128) {
+    int r = idx >> 3;
+    int c8 = idx & 7;
+    int sw = c8 ^ (r & 7);
+    int gb = col_cta + r;
+    cp_async16_l2_256(smem_u32(&sPb[r * 8 + sw]), B_peel + (size_t)gb * 64ull + c8 * 8, gb < n);
+  }
+  cp_async_commit();
+  if (tid < 16) sInvA[tid] = (tid < m) ? inv_alpha_a[tid] : 0.0f;
+
+  // 1) Exact 4x128 Pearl V4 lottery fold — ZERO quad_transpose, skips rh=1 when m<=8!
+  const int quad_base = lane & ~3;
+  const bool hi_rows = (m > 8);
+  auto fold_32 = [&](int c0_idx, int c1_idx) -> uint32_t {
     uint32_t folded = 0u;
 #pragma unroll
-    for (int src_q = 0; src_q < 4; ++src_q) {
+    for (int ni = 0; ni < 4; ++ni) {
+      uint32_t a0 = __float_as_uint(acc[ni][c0_idx]);
+      uint32_t a1 = __float_as_uint(acc[ni][c1_idx]);
 #pragma unroll
       for (int ql = 0; ql < 4; ++ql) {
-        uint32_t v0 = __shfl_sync(0xFFFFFFFFu, y0[ql], quad_base + src_q);
-        uint32_t v1 = __shfl_sync(0xFFFFFFFFu, y1[ql], quad_base + src_q);
+        uint32_t v0 = __shfl_sync(0xFFFFFFFFu, a0, quad_base + ql);
+        uint32_t v1 = __shfl_sync(0xFFFFFFFFu, a1, quad_base + ql);
         folded = fold_word(folded, v0);
         folded = fold_word(folded, v1);
       }
     }
-    if (q == 0) {
-      sMsg[lt_id * 16 + r_in_lt * 4 + wid] = folded;
+    return folded;
+  };
+  {
+    uint32_t f0 = fold_32(0, 1);
+    if (t == 0) sMsg[(g >> 2) * 16 + (g & 3) * 4 + wid] = f0;
+    if (hi_rows) {
+      uint32_t f1 = fold_32(2, 3);
+      if (t == 0) sMsg[(2 + (g >> 2)) * 16 + (g & 3) * 4 + wid] = f1;
     }
   }
   __syncthreads();
@@ -2503,32 +2639,7 @@ __global__ __launch_bounds__(128, 3) void k_pearl_decode_16x128x64(
     }
   }
 
-  // 2) Fused BF16 rank-64 peel + BF162 vectorized store
-  __syncthreads();
-  uint4* sPa = reinterpret_cast<uint4*>(smem);                 // [16][8] uint4 (2 KB)
-  uint4* sPb = reinterpret_cast<uint4*>(smem + 2048);          // [128][8] uint4 (16 KB)
-  float* sInvA = reinterpret_cast<float*>(smem + 18432);       // [16] floats (64 B)
-  float* sInvB = reinterpret_cast<float*>(smem + 18496);       // [128] floats (512 B)
-
-  {
-    int r = tid >> 3;
-    int c8 = tid & 7;
-    int sw = c8 ^ (r & 7);
-    cp_async16(smem_u32(&sPa[r * 8 + sw]), A_peel + (size_t)r * 64ull + c8 * 8, r < m);
-  }
-  for (int idx = tid; idx < 1024; idx += 128) {
-    int r = idx >> 3;
-    int c8 = idx & 7;
-    int sw = c8 ^ (r & 7);
-    int gb = col_cta + r;
-    cp_async16(smem_u32(&sPb[r * 8 + sw]), B_peel + (size_t)gb * 64ull + c8 * 8, gb < n);
-  }
-  cp_async_commit();
-  if (tid < 16) sInvA[tid] = (tid < m) ? inv_alpha_a[tid] : 0.0f;
-  {
-    int gb = col_cta + tid;
-    sInvB[tid] = (gb < n) ? inv_alpha_b[gb] : 0.0f;
-  }
+  // 2) Wait for overlapped A_peel + B_peel cp.async (already completed during fold + BLAKE3!)
   cp_async_wait<0>();
   __syncthreads();
 
@@ -2552,25 +2663,21 @@ __global__ __launch_bounds__(128, 3) void k_pearl_decode_16x128x64(
     }
   }
 
-  const int t = lane & 3;
   const int r0_g = g;
   const int r1_g = g + 8;
   const float ia0 = sInvA[r0_g];
-  const float ia1 = sInvA[r1_g];
+  const float ia1 = hi_rows ? sInvA[r1_g] : 0.0f;
 #pragma unroll
   for (int nb = 0; nb < 4; ++nb) {
-    int c0_l = wn + nb * 8 + 2 * t;
-    int c0_g = col_cta + c0_l;
+    int c0_g = col_cta + wn + nb * 8 + 2 * t;
     if (c0_g + 1 < n) {
-      float ib0 = sInvB[c0_l];
-      float ib1 = sInvB[c0_l + 1];
       if (r0_g < m) {
         *reinterpret_cast<__nv_bfloat162*>(D_out + (size_t)r0_g * n + c0_g) =
-            __floats2bfloat162_rn(acc[nb][0] * ia0 * ib0, acc[nb][1] * ia0 * ib1);
+            __floats2bfloat162_rn(acc[nb][0] * ia0 * ib[nb][0], acc[nb][1] * ia0 * ib[nb][1]);
       }
-      if (r1_g < m) {
+      if (hi_rows && r1_g < m) {
         *reinterpret_cast<__nv_bfloat162*>(D_out + (size_t)r1_g * n + c0_g) =
-            __floats2bfloat162_rn(acc[nb][2] * ia1 * ib0, acc[nb][3] * ia1 * ib1);
+            __floats2bfloat162_rn(acc[nb][2] * ia1 * ib[nb][0], acc[nb][3] * ia1 * ib[nb][1]);
       }
     }
   }
@@ -2859,28 +2966,30 @@ void launch_decode_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime
                               uint16_t* d_snapshot_a_scales, const uint16_t* d_a_scales_src,
                               DecodeStats* d_dec_stats,
                               cudaStream_t st) {
-  constexpr int kStages = 3;
-  constexpr size_t kSmemDec = kStages * (16 * 64 + 128 * 64);  // 27 KB (3-4 CTAs/SM!)
+  constexpr int kStages = 4;
+  constexpr size_t kSmemDec = kStages * (16 * 64 + 128 * 64);  // 36 KB (2 CTAs/SM, 3 stages in flight!)
   if (!g_attr_decode) {
     cudaFuncSetAttribute(k_pearl_decode_16x128x64<kStages>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemDec);
     g_attr_decode = true;
   }
   int grid = (n + 127) / 128;
-  k_pearl_decode_16x128x64<kStages><<<grid, 128, kSmemDec, st>>>(
-      d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
-      m, n, k, d_a_keys, d_hash_b8, d_bound8, layer_id, d_hit,
-      d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src, d_dec_stats);
+  launch_pdl_gemm(k_pearl_decode_16x128x64<kStages>, dim3(grid), dim3(128), kSmemDec, st,
+                  d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
+                  m, n, k, d_a_keys, d_hash_b8, d_bound8, layer_id, d_hit,
+                  d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src, d_dec_stats);
 }
 
 void warm_gemm_smem_attributes() {
   constexpr int kStages = 3;
+  constexpr int kDecStages = 4;
   constexpr size_t kSmem64 = kStages * (64 * 64 + 128 * 64);
   constexpr size_t kSmem64Tma = kSmem64 + 64;
   constexpr size_t kSmem128 = kStages * (128 * 64 + 128 * 64);
   constexpr size_t kSmem128Tma = kSmem128 + 64;
-  constexpr size_t kSmemDec = kStages * (16 * 64 + 128 * 64);
+  constexpr size_t kSmemDec = kDecStages * (16 * 64 + 128 * 64);
   (void)tma::enabled();
+  (void)gemm_pdl_enabled();
   cudaFuncSetAttribute(k_pearl_mine_128x128x64_2x2<kStages, 16>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128);
   g_attr_mine_v4 = true;
@@ -2911,7 +3020,7 @@ void warm_gemm_smem_attributes() {
   cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, 16, true>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
   g_attr_infer_128s_tma = true;
-  cudaFuncSetAttribute(k_pearl_decode_16x128x64<kStages>,
+  cudaFuncSetAttribute(k_pearl_decode_16x128x64<kDecStages>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemDec);
   g_attr_decode = true;
 }

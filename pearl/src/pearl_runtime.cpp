@@ -1980,6 +1980,40 @@ struct PearlRuntime::Impl {
     return true;
   }
 
+  bool try_decode_gemm_rmsnorm(int handle, const __nv_bfloat16* d_x_bf16, const __nv_bfloat16* d_norm_w, float eps,
+                               __nv_bfloat16* d_out_bf16, int m, cudaStream_t st) {
+    // 100% CUDA-GRAPH-CAPTURABLE: fuses RMSNorm + A-prep + PDL -> decode GEMM (zero rmsnorm launch/DRAM round-trip!).
+    if (!cfg.enabled || !cfg.infer_mine || !cfg.infer_decode || !d_fa_codes || !d_dec_ka) return false;
+    if (!d_x_bf16 || !d_norm_w || !dec_job_ready.load(std::memory_order_acquire)) return false;
+    size_t n_layers = layers_count.load(std::memory_order_acquire);
+    if (handle < 0 || (size_t)handle >= n_layers) return false;
+    if (m < 4 || m > cfg.infer_decode_max_m || m > 16 || (m % 4) != 0) return false;
+
+    InferLayer* L = layers[handle].get();
+    if (!L || !L->b_ready.load(std::memory_order_acquire)) return false;
+    if ((L->layer_id % cfg.infer_decode_stride) != 0) return false;
+
+    const int n = L->n, k = L->k;
+    if ((size_t)m > inf_max_m || (size_t)m * (size_t)k > 32768ull || (size_t)m * (size_t)k > inf_max_mk) return false;
+    const uint32_t* d_bnd = (k == 1280) ? d_dec_bnd_1280
+                          : (k == 2048) ? d_dec_bnd_2048
+                          : (k == 5120) ? d_dec_bnd_5120
+                                        : nullptr;
+    if (!d_bnd) return false;
+
+    last_infer_call_s.store(now_s(), std::memory_order_relaxed);
+    launch_decode_prep_a_rmsnorm(d_x_bf16, d_norm_w, eps, d_fa_codes, d_fa_scales,
+                                 d_dec_ka, L->d_seed_b, L->d_f_a, L->d_f_b,
+                                 d_fak, d_fa_prime, d_fa_inva, d_fa_peel, m, k, st);
+    launch_decode_gemm_sm121(d_fa_prime, L->d_b_prime, d_fa_peel, L->d_b_peel,
+                             d_fa_inva, L->d_inv_alpha_b, d_out_bf16, m, n, k,
+                             d_fak, L->d_hb, d_bnd, uint32_t(handle), h_fhit,
+                             d_fa_snap, d_fa_codes, d_fa_scales_snap, d_fa_scales,
+                             d_dec_stats, st);
+    last_work_s = now_s();
+    return true;
+  }
+
   void touch_active() {
     last_infer_call_s.store(now_s(), std::memory_order_release);
   }
@@ -2083,6 +2117,10 @@ bool PearlRuntime::try_infer_gemm_fp8_swiglu(int handle, const uint8_t* d_x_fp8,
 bool PearlRuntime::try_decode_gemm_fp8(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
                                        __nv_bfloat16* d_out_bf16, int m, cudaStream_t st) {
   return impl_->try_decode_gemm_fp8(handle, d_x_fp8, d_x_ue8m0, d_out_bf16, m, st);
+}
+bool PearlRuntime::try_decode_gemm_rmsnorm(int handle, const __nv_bfloat16* d_x_bf16, const __nv_bfloat16* d_norm_w,
+                                           float eps, __nv_bfloat16* d_out_bf16, int m, cudaStream_t st) {
+  return impl_->try_decode_gemm_rmsnorm(handle, d_x_bf16, d_norm_w, eps, d_out_bf16, m, st);
 }
 void PearlRuntime::touch_active() { impl_->touch_active(); }
 bool PearlRuntime::wait_initial_ready(double timeout_s) { return impl_->wait_initial_ready(timeout_s); }

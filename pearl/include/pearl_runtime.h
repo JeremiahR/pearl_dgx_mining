@@ -146,6 +146,10 @@ class PearlRuntime {
   bool try_decode_gemm_fp8(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
                            __nv_bfloat16* d_out_bf16, int m, cudaStream_t st);
 
+  // CUDA-graph-safe decode FP8 PoUW mining with fused BF16 RMSNorm prologue (zero separate rmsnorm launch/DRAM round-trip!).
+  bool try_decode_gemm_rmsnorm(int handle, const __nv_bfloat16* d_x_bf16, const __nv_bfloat16* d_norm_w, float eps,
+                               __nv_bfloat16* d_out_bf16, int m, cudaStream_t st);
+
   // Record active inference/decode execution so background ancestor rotation waits for an idle gap.
   void touch_active();
 

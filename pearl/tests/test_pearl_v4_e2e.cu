@@ -1108,6 +1108,88 @@ static void test_v02_fused_prequant_merkle_and_decode_graph() {
       printf("  [PASS] DECODE CUDA-GRAPH %s M=%2d (%dx%d): rel_L2=%.4f, zk-pow VERIFIED, latency=%.1f us (%.0f GB/s eff, calls=%llu)\n",
              dec_names[ds], M, N, K, rel, us, bw_gbs, (unsigned long long)h_ds->calls);
 
+      // Also verify fused RMSNorm decode path (wq_b: 8192x1280) bit-exact with zk-pow inside CUDA Graph!
+      if (ds == 0) {
+        std::vector<__nv_bfloat16> hQa(ab), hNw(K);
+        std::vector<float> hQa_norm_f32(ab);
+        for (int j = 0; j < K; ++j) hNw[j] = __float2bfloat16(0.75f + 0.5f * dist(rng));
+        for (int i = 0; i < M; ++i) {
+          double sq = 0.0;
+          for (int j = 0; j < K; ++j) {
+            float xv = dist(rng);
+            hQa[(size_t)i * K + j] = __float2bfloat16(xv);
+            float xb = __bfloat162float(hQa[(size_t)i * K + j]);
+            sq += double(xb) * double(xb);
+          }
+          float r_inv = 1.0f / std::sqrt(float(sq / double(K)) + 1e-20f);
+          for (int j = 0; j < K; ++j) {
+            float yv = __bfloat162float(hNw[j]) * (__bfloat162float(hQa[(size_t)i * K + j]) * r_inv);
+            hQa_norm_f32[(size_t)i * K + j] = __bfloat162float(__float2bfloat16(yv));
+          }
+        }
+        double ref_n2 = 0.0;
+        std::vector<float> ref_rms(M * 32);
+        for (int i = 0; i < M; ++i)
+          for (int j = 0; j < 32; ++j) {
+            float acc = 0.0f;
+            for (int kk = 0; kk < K; ++kk) acc += hQa_norm_f32[(size_t)i * K + kk] * __bfloat162float(hB[(size_t)j * K + kk]);
+            ref_rms[i * 32 + j] = acc;
+            ref_n2 += double(acc) * double(acc);
+          }
+
+        __nv_bfloat16 *dQa, *dNw;
+        CUDA_CHECK(cudaMalloc(&dQa, ab * 2));
+        CUDA_CHECK(cudaMalloc(&dNw, (size_t)K * 2));
+        CUDA_CHECK(cudaMemcpy(dQa, hQa.data(), ab * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dNw, hNw.data(), (size_t)K * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bnd, bound32, 32, cudaMemcpyHostToDevice));
+        memset(d_hit, 0, sizeof(pearl::HitRecord));
+        memset(h_ds, 0, sizeof(pearl::DecodeStats));
+
+        cudaGraph_t rgraph;
+        cudaGraphExec_t rexec;
+        CUDA_CHECK(cudaStreamBeginCapture(gst, cudaStreamCaptureModeThreadLocal));
+        pearl::launch_decode_prep_a_rmsnorm(dQa, dNw, 1e-20f, d_ac, d_as, d_ka2, d_sb, d_fa, d_fb,
+                                            d_ak, d_ap, d_ia, dA_peel, M, K, gst);
+        pearl::launch_decode_gemm_sm121(d_ap, d_bp, dA_peel, dB_peel, d_ia, d_ib, dD_out,
+                                        M, N, K, d_ak, d_hb, d_bnd, 43, d_hit,
+                                        d_snap_ac, d_ac, d_snap_as, d_as, d_ds, gst);
+        CUDA_CHECK(cudaStreamEndCapture(gst, &rgraph));
+        CUDA_CHECK(cudaGraphInstantiate(&rexec, rgraph, 0));
+        CUDA_CHECK(cudaGraphLaunch(rexec, gst));
+        CUDA_CHECK(cudaStreamSynchronize(gst));
+
+        CUDA_CHECK(cudaMemcpy(hD.data(), dD_out, (size_t)M * N * 2, cudaMemcpyDeviceToHost));
+        double e2 = 0.0;
+        for (int i = 0; i < M; ++i)
+          for (int j = 0; j < 32; ++j) {
+            double diff = double(__bfloat162float(hD[(size_t)i * N + j])) - double(ref_rms[i * 32 + j]);
+            e2 += diff * diff;
+          }
+        double rrel = sqrt(e2 / ref_n2);
+        if (rrel > 0.12 || !d_hit->found || h_ds->calls != 1ull) {
+          fprintf(stderr, "  [FAIL] decode rmsnorm %s M=%d rel=%.4f found=%u calls=%llu\n",
+                  dec_names[ds], M, rrel, d_hit->found, (unsigned long long)h_ds->calls);
+          exit(1);
+        }
+        CUDA_CHECK(cudaMemcpy(h_ac.data(), d_snap_ac, ab, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_as.data(), d_snap_as, asc * 2, cudaMemcpyDeviceToHost));
+        req.tile_row_idx = d_hit->tile_row; req.tile_col_idx = d_hit->tile_col;
+        req.a_codes = h_ac.data(); req.a_scales = h_as.data();
+        char *rb64 = nullptr, *rerr = nullptr;
+        int rrc = pearl_v4_build_and_verify_proof(&req, &rb64, &rerr);
+        if (rrc != 0) {
+          fprintf(stderr, "  [FAIL] decode rmsnorm %s M=%d zk-pow verify failed: %s\n",
+                  dec_names[ds], M, rerr ? rerr : "(null)");
+          exit(1);
+        }
+        pearl_v4_free_string(rb64);
+        printf("  [PASS] DECODE RMSNORM+PDL CUDA-GRAPH %s M=%2d (%dx%d): rel_L2=%.4f, zk-pow VERIFIED!\n",
+               dec_names[ds], M, N, K, rrel);
+        CUDA_CHECK(cudaGraphExecDestroy(rexec)); CUDA_CHECK(cudaGraphDestroy(rgraph));
+        CUDA_CHECK(cudaFree(dQa)); CUDA_CHECK(cudaFree(dNw));
+      }
+
       CUDA_CHECK(cudaMemcpy(d_bnd, bound32, 32, cudaMemcpyHostToDevice));
       CUDA_CHECK(cudaEventDestroy(t0)); CUDA_CHECK(cudaEventDestroy(t1));
       CUDA_CHECK(cudaGraphExecDestroy(exec)); CUDA_CHECK(cudaGraphDestroy(graph));
