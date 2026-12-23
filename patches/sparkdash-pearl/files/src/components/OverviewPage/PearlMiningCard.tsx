@@ -73,7 +73,9 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
           {st.watchdog?.online && st.watchdog.hottestTempC > 0 ? (
             <span
               className={`pm-badge ${
-                st.watchdog.thermalState === "throttled" || st.watchdog.thermalState === "critical_cutoff"
+                st.watchdog.thermalState === "cooling" ||
+                st.watchdog.thermalState === "critical_cutoff" ||
+                st.watchdog.thermalState === "mem_guard"
                   ? "pm-badge--paused"
                   : ""
               }`}

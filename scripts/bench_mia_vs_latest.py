@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_RANK0_LOG = Path.home() / "dsgb10/service/logs/rank.0.log"
 
 MIA_DECODE_PROMPTS: Dict[str, str] = {
     "prose": (
@@ -313,6 +314,34 @@ def load_and_verify_pack(path: Path) -> Dict[str, Any]:
     if expected != actual:
         raise ValueError(f"Frozen prompt pack SHA-256 mismatch: expected {expected}, got {actual}")
     return pack
+
+
+def resolve_rank0_log(
+    explicit: Optional[Path],
+    *,
+    disable: bool = False,
+    default_path: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve rank.0.log path, auto-detecting ~/dsgb10/service/logs/rank.0.log when present."""
+    if disable:
+        return None
+    if explicit is not None:
+        return explicit
+    candidate = default_path if default_path is not None else DEFAULT_RANK0_LOG
+    return candidate if candidate.exists() else None
+
+
+def format_summary_stat(stat: Optional[Dict[str, Any]], fmt: str = ".2f", unit: str = "") -> str:
+    """Format median alongside [min..max, sd=stddev] for console benchmark summaries."""
+    if not stat or stat.get("median") is None:
+        return "—"
+    m = stat["median"]
+    if stat.get("n", 0) <= 1:
+        return f"{m:{fmt}}{unit}"
+    lo, hi = stat["min"], stat["max"]
+    sd = stat.get("stddev")
+    sd_part = f", sd={sd:{fmt}}" if sd is not None else ""
+    return f"{m:{fmt}}{unit} [{lo:{fmt}}..{hi:{fmt}}{sd_part}]"
 
 
 def summarize_samples(vals: List[float]) -> Dict[str, Any]:
@@ -725,7 +754,7 @@ def run_c1_prompt(
     if tot_pd["cluster_tf_total"] > 0 and pwr.get("mean_w") and wall_all_s > 0:
         useful_tfs_w = round((tot_pd["cluster_tf_total"] / wall_all_s) / pwr["mean_w"], 5)
 
-    return {
+    result = {
         "prompt_sha256": prompt_sha256,
         "prompt_tokens": expected_ptok,
         "max_tokens": max_tokens,
@@ -748,6 +777,17 @@ def run_c1_prompt(
         "power": pwr,
         "trials": trials,
     }
+    print(
+        f"  [C=1 {name:15s} SUMMARY n={reps}] "
+        f"TTFT={format_summary_stat(result['ttft_ms'], '.1f', 'ms')} "
+        f"TTLT={format_summary_stat(result['ttlt_ms'], '.1f', 'ms')} "
+        f"dec={format_summary_stat(result['decode_tok_s'], '.2f', ' tok/s')} "
+        f"ms/step={format_summary_stat(result['ms_per_step'], '.2f')} "
+        f"drafts={format_summary_stat(result['drafts_accepted'], '.2f')} "
+        f"TF={format_summary_stat(result['cluster_tf_total'], '.2f')}",
+        flush=True,
+    )
+    return result
 
 
 def run_concurrent_workload(
@@ -870,7 +910,7 @@ def run_concurrent_workload(
     med_tfs = summarize_samples([t["useful_fp8_tfs_4x"] for t in trials])
     useful_tfs_w = round(med_tfs["median"] / pwr["mean_w"], 5) if (med_tfs["median"] and pwr.get("mean_w")) else None
 
-    return {
+    result = {
         "concurrency": concurrency,
         "requests_per_rep": len(prompts),
         "max_tokens": max_tokens,
@@ -891,6 +931,18 @@ def run_concurrent_workload(
         "power": pwr,
         "trials": trials,
     }
+    print(
+        f"  [CONC {name:16s} SUMMARY n={reps}] "
+        f"wall={format_summary_stat(result['wall_s'], '.2f', 's')} "
+        f"ptok/s={format_summary_stat(result['ptok_s'], '.1f')} "
+        f"agg={format_summary_stat(result['agg_ctok_s'], '.2f', ' tok/s')} "
+        f"stream={format_summary_stat(result['median_stream_dec_tok_s'], '.2f')} "
+        f"medTTFT={format_summary_stat(result['median_ttft_ms'], '.1f', 'ms')} "
+        f"ms/step={format_summary_stat(result['batch_ms_per_step'], '.2f')} "
+        f"TF/s={format_summary_stat(result['useful_fp8_tfs_4x'], '.2f')}",
+        flush=True,
+    )
+    return result
 
 
 def run_mode_b_idle_v3(
@@ -960,7 +1012,7 @@ def run_mode_b_idle_v3(
         )
 
     idle_pct_file.write_text("0\n", encoding="utf-8")
-    return {
+    result = {
         "mode": "B_standalone_idle_v3",
         "label": label,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -981,6 +1033,15 @@ def run_mode_b_idle_v3(
         "tops_per_dw": summarize_samples([t["tops_per_dw"] for t in trials]),
         "trials": trials,
     }
+    print(
+        f"  [IDLE-V3 {label} SUMMARY n={reps}] "
+        f"T-MAC/s={format_summary_stat(result['tmac_s'], '.1f')} "
+        f"W={format_summary_stat(result['cluster_w'], '.1f')} "
+        f"TOP/s/W={format_summary_stat(result['tops_per_w'], '.3f')} "
+        f"TOP/s/dW={format_summary_stat(result['tops_per_dw'], '.3f')}",
+        flush=True,
+    )
+    return result
 
 
 def fmt_stat(stat: Optional[Dict[str, Any]], fmt: str = ".2f", show_sd: bool = False) -> str:
@@ -1287,14 +1348,26 @@ def _render_multiway_markdown(
         t1, t2, t3, t4, t5, t6 = targets[0], targets[1], targets[2], targets[3], targets[4], targets[5]
         g = lambda t, m: t["c1"].get("64k_code_frozen", {}).get(m, {}).get("median")
         gc = lambda t, w, m: t.get("concurrent", {}).get(w, {}).get(m, {}).get("median")
+        idle_delta_str = ""
+        if len(valid_idles) >= 2:
+            idle_tm_d = pct_delta(valid_idles[1]["tmac_s"]["median"], valid_idles[0]["tmac_s"]["median"])
+            idle_tw_d = pct_delta(valid_idles[1]["tops_per_w"]["median"], valid_idles[0]["tops_per_w"]["median"])
+            idle_delta_str = f" · Standalone Idle V3 (`{valid_idles[1]['power_cap_w']} W`) `{idle_tm_d}` T-MAC/s (`{idle_tw_d}` TOP/s/W)"
+        t5_64k_tf = g(t5, "cluster_tf_total")
+        t5_c8_tfs = gc(t5, "c8_prefill_64k_1", "useful_fp8_tfs_4x")
+        mining_note = (
+            f" (while mining `{t5_64k_tf:.1f} TF`/req on 64K & `{t5_c8_tfs:.1f} TF/s` on C=8 prefill!)"
+            if (t5_64k_tf is not None and t5_c8_tfs is not None)
+            else ""
+        )
         lines.append("### Key Pairwise Attribution Summary (10-Repeat Medians)")
         lines.append("")
         lines.append(f"- **Binary Overhead Proof (`4 vs 1` — Pearl binary OFF vs Stock Mia):** 64K TTFT `{pct_delta(g(t4,'ttft_ms'), g(t1,'ttft_ms'))}` · 64K ms/step `{pct_delta(g(t4,'ms_per_step'), g(t1,'ms_per_step'))}` · C=8 Prefill `{pct_delta(gc(t4,'c8_prefill_64k_1','ptok_s'), gc(t1,'c8_prefill_64k_1','ptok_s'))}` · C=8 Code `{pct_delta(gc(t4,'c8_distinct_code','agg_ctok_s'), gc(t1,'c8_distinct_code','agg_ctok_s'))}` (bit-for-bit identical 64K output SHA-256 across all 10/10 repeats!)")
-        lines.append(f"- **Pure `[PEARL]` Opt Speedup (`3 vs 2` — Pearl TMA/BLAKE3 vs Unoptimized Pearl):** 64K TTFT `{pct_delta(g(t3,'ttft_ms'), g(t2,'ttft_ms'))}` · 64K ms/step `{pct_delta(g(t3,'ms_per_step'), g(t2,'ms_per_step'))}` · C=8 Prefill `{pct_delta(gc(t3,'c8_prefill_64k_1','ptok_s'), gc(t2,'c8_prefill_64k_1','ptok_s'))}` · Standalone Idle V3 (`75 W`) `+12.6%` T-MAC/s (`+14.1%` TOP/s/W)")
+        lines.append(f"- **Pure `[PEARL]` Opt Speedup (`3 vs 2` — Pearl TMA/BLAKE3 vs Unoptimized Pearl):** 64K TTFT `{pct_delta(g(t3,'ttft_ms'), g(t2,'ttft_ms'))}` · 64K ms/step `{pct_delta(g(t3,'ms_per_step'), g(t2,'ms_per_step'))}` · C=8 Prefill `{pct_delta(gc(t3,'c8_prefill_64k_1','ptok_s'), gc(t2,'c8_prefill_64k_1','ptok_s'))}`{idle_delta_str}")
         lines.append(f"- **Unconfounded Pearl Mining Overhead (`3 vs 4` / `3 vs 1` — Pearl-Only Opts vs Mining OFF):** 64K TTFT `{pct_delta(g(t3,'ttft_ms'), g(t4,'ttft_ms'))}` / `{pct_delta(g(t3,'ttft_ms'), g(t1,'ttft_ms'))}` · 64K ms/step `{pct_delta(g(t3,'ms_per_step'), g(t4,'ms_per_step'))}` / `{pct_delta(g(t3,'ms_per_step'), g(t1,'ms_per_step'))}` · C=8 Prefill `{pct_delta(gc(t3,'c8_prefill_64k_1','ptok_s'), gc(t4,'c8_prefill_64k_1','ptok_s'))}` / `{pct_delta(gc(t3,'c8_prefill_64k_1','ptok_s'), gc(t1,'c8_prefill_64k_1','ptok_s'))}` · C=8 Code `{pct_delta(gc(t3,'c8_distinct_code','agg_ctok_s'), gc(t4,'c8_distinct_code','agg_ctok_s'))}` / `{pct_delta(gc(t3,'c8_distinct_code','agg_ctok_s'), gc(t1,'c8_distinct_code','agg_ctok_s'))}`")
         lines.append(f"- **Pure General `[AI]` Speedup Mia Can Adopt (`6 vs 1` — Full Opts Mining OFF vs Stock Mia):** 64K TTFT `{pct_delta(g(t6,'ttft_ms'), g(t1,'ttft_ms'))}` · 64K ms/step `{pct_delta(g(t6,'ms_per_step'), g(t1,'ms_per_step'))}` · C=8 Mixed `{pct_delta(gc(t6,'c8_mixed_16k_512','agg_ctok_s'), gc(t1,'c8_mixed_16k_512','agg_ctok_s'))}` · C=8 Prefill `{pct_delta(gc(t6,'c8_prefill_64k_1','ptok_s'), gc(t1,'c8_prefill_64k_1','ptok_s'))}` · **C=8 Distinct Code `{pct_delta(gc(t6,'c8_distinct_code','agg_ctok_s'), gc(t1,'c8_distinct_code','agg_ctok_s'))}`**")
         lines.append(f"- **Pearl Mining Overhead on Optimized AI (`5 vs 6` — Full Opts Mining ON vs OFF):** 64K TTFT `{pct_delta(g(t5,'ttft_ms'), g(t6,'ttft_ms'))}` · 64K ms/step `{pct_delta(g(t5,'ms_per_step'), g(t6,'ms_per_step'))}` · C=8 Prefill `{pct_delta(gc(t5,'c8_prefill_64k_1','ptok_s'), gc(t6,'c8_prefill_64k_1','ptok_s'))}` · C=8 Code `{pct_delta(gc(t5,'c8_distinct_code','agg_ctok_s'), gc(t6,'c8_distinct_code','agg_ctok_s'))}`")
-        lines.append(f"- **Net End-to-End Result (`5 vs 1` — Full Stack Mining ON vs Stock Mia):** 64K TTFT `{pct_delta(g(t5,'ttft_ms'), g(t1,'ttft_ms'))}` · 64K ms/step `{pct_delta(g(t5,'ms_per_step'), g(t1,'ms_per_step'))}` · C=8 Prefill `{pct_delta(gc(t5,'c8_prefill_64k_1','ptok_s'), gc(t1,'c8_prefill_64k_1','ptok_s'))}` · **C=8 Distinct Code `{pct_delta(gc(t5,'c8_distinct_code','agg_ctok_s'), gc(t1,'c8_distinct_code','agg_ctok_s'))}`** (while mining `345.8 TF`/req on 64K & `44.6 TF/s` on C=8 prefill!)")
+        lines.append(f"- **Net End-to-End Result (`5 vs 1` — Full Stack Mining ON vs Stock Mia):** 64K TTFT `{pct_delta(g(t5,'ttft_ms'), g(t1,'ttft_ms'))}` · 64K ms/step `{pct_delta(g(t5,'ms_per_step'), g(t1,'ms_per_step'))}` · C=8 Prefill `{pct_delta(gc(t5,'c8_prefill_64k_1','ptok_s'), gc(t1,'c8_prefill_64k_1','ptok_s'))}` · **C=8 Distinct Code `{pct_delta(gc(t5,'c8_distinct_code','agg_ctok_s'), gc(t1,'c8_distinct_code','agg_ctok_s'))}`**{mining_note}")
         lines.append("")
     elif ai_no_mine is not None and full_ai["label"] != ai_no_mine["label"]:
         s4 = ai_no_mine["c1"].get("64k_code_frozen", {})
@@ -1378,6 +1451,20 @@ def run_self_test() -> None:
 
         md = generate_3way_markdown(mk_doc("stock_mia", 28.0, 2.50, 0.0), mk_doc("ab_ctrl_tma0", 28.1, 2.50, 308.0), mk_doc("latest", 26.5, 2.62, 308.0))
         assert "Audit Check:" in md and "⚠" in md and "Norm tok/s" in md
+
+        # Verify rank0-log auto-detection & --no-rank0-log opt-out
+        fake_log = td_path / "rank.0.log"
+        fake_log.write_text(sample_log, encoding="utf-8")
+        assert resolve_rank0_log(None, default_path=fake_log) == fake_log
+        assert resolve_rank0_log(None, disable=True, default_path=fake_log) is None
+        assert resolve_rank0_log(None, default_path=td_path / "missing.log") is None
+        assert resolve_rank0_log(fake_log, default_path=td_path / "missing.log") == fake_log
+
+        # Verify summary formatting reports median, [min..max], and stddev
+        st = summarize_samples([10.0, 12.0, 14.0])
+        assert st["median"] == 12.0 and st["min"] == 10.0 and st["max"] == 14.0 and st["stddev"] == 2.0
+        fmt = format_summary_stat(st, ".2f", "ms")
+        assert "12.00ms [10.00..14.00, sd=2.00]" == fmt, fmt
     print("[SELF-TEST] PASS!")
 
 
@@ -1391,7 +1478,8 @@ def main() -> None:
     ap.add_argument("--url", default="http://127.0.0.1:8899/v1/chat/completions")
     ap.add_argument("--model", default="deepseek-v4.1-flash")
     ap.add_argument("--api-key", default="")
-    ap.add_argument("--rank0-log", type=Path, default=None)
+    ap.add_argument("--rank0-log", type=Path, default=None, help=f"Path to rank.0.log (auto-detects {DEFAULT_RANK0_LOG} when present)")
+    ap.add_argument("--no-rank0-log", action="store_true", help="Disable rank.0.log parsing (skips ms/step and drafts/step capture)")
     ap.add_argument("--pearl-stats", type=Path, default=Path.home() / "dsgb10/service/run/pearl_stats.json")
     ap.add_argument("--idle-pct-file", type=Path, default=Path.home() / "dsgb10/service/run/pearl_idle_pct")
     ap.add_argument("--binary-path", type=Path, default=None)
@@ -1492,6 +1580,17 @@ def main() -> None:
         return
 
     if args.mode_c_gap:
+        resolved_log = resolve_rank0_log(args.rank0_log, disable=args.no_rank0_log)
+        if resolved_log and args.rank0_log is None:
+            print(f"[rank0-log] Auto-detected {resolved_log}", flush=True)
+        elif not args.no_rank0_log and (resolved_log is None or not resolved_log.exists()):
+            print(
+                f"WARNING: rank.0.log not found (default: {DEFAULT_RANK0_LOG}); "
+                "ms/step and drafts/step will be unavailable. Pass --rank0-log PATH or --no-rank0-log.",
+                file=sys.stderr,
+                flush=True,
+            )
+        args.rank0_log = resolved_log
         pack = load_and_verify_pack(args.prompts)
         args.idle_pct_file.write_text(f"{args.power_cap_w}\n", encoding="utf-8")
         time.sleep(8)
@@ -1508,6 +1607,7 @@ def main() -> None:
             "git_commit": get_git_commit(),
             "binary_path": str(args.binary_path) if args.binary_path else None,
             "binary_sha256": sha256_file(args.binary_path),
+            "rank0_log": str(args.rank0_log) if args.rank0_log else None,
             "power_cap_w": args.power_cap_w,
             "idle_pct": args.power_cap_w,
             "gap_s": args.gap_s,
@@ -1567,6 +1667,18 @@ def main() -> None:
         prog_b.finish("done", f"Saved Mode B -> {args.out}")
         return
 
+    resolved_log = resolve_rank0_log(args.rank0_log, disable=args.no_rank0_log)
+    if resolved_log and args.rank0_log is None:
+        print(f"[rank0-log] Auto-detected {resolved_log}", flush=True)
+    elif not args.no_rank0_log and (resolved_log is None or not resolved_log.exists()):
+        print(
+            f"WARNING: rank.0.log not found (default: {DEFAULT_RANK0_LOG}); "
+            "ms/step and drafts/step will be unavailable. Pass --rank0-log PATH or --no-rank0-log.",
+            file=sys.stderr,
+            flush=True,
+        )
+    args.rank0_log = resolved_log
+
     pack = load_and_verify_pack(args.prompts)
     hw_start = record_hardware_snapshot(enabled=not args.no_power)
     short_steps = 0 if args.skip_short_mia else len(pack["c1_mia_prompts"]) * args.c1_reps
@@ -1582,6 +1694,7 @@ def main() -> None:
         "git_commit": get_git_commit(),
         "binary_path": str(args.binary_path) if args.binary_path else None,
         "binary_sha256": sha256_file(args.binary_path),
+        "rank0_log": str(args.rank0_log) if args.rank0_log else None,
         "power_cap_w": args.power_cap_w,
         "idle_pct": args.idle_pct,
         "hw_start": hw_start,

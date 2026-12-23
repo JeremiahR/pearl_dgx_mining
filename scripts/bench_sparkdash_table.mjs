@@ -32,6 +32,7 @@ function parseArgs(argv) {
     progressFile: "/tmp/pearl_bench_progress.json",
     passIndex: 1,
     passTotal: 1,
+    selfTest: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -47,6 +48,7 @@ function parseArgs(argv) {
     else if (a === "--progress-file") args.progressFile = argv[++i];
     else if (a === "--pass-index") args.passIndex = Number(argv[++i]);
     else if (a === "--pass-total") args.passTotal = Number(argv[++i]);
+    else if (a === "--self-test") args.selfTest = true;
   }
   return args;
 }
@@ -156,17 +158,37 @@ function readPearlStats(p) {
   }
 }
 
-function pearlDelta(before, after) {
+const REQUIRED_PEARL_STATS_KEYS = [
+  "infer_tflops",
+  "prefill_tflops",
+  "decode_tflops",
+  "infer_calls",
+  "decode_calls",
+];
+
+function assertPearlStatsSchema(snap, label) {
+  for (const key of REQUIRED_PEARL_STATS_KEYS) {
+    if (!(key in snap) || typeof snap[key] !== "number" || !Number.isFinite(snap[key])) {
+      throw new Error(
+        `pearl_stats.json (${label}) missing numeric field '${key}' (expected pearl_runtime.cpp schema: ${REQUIRED_PEARL_STATS_KEYS.join(", ")})`
+      );
+    }
+  }
+}
+
+function pearlDelta(before, after, sparkCount = 4) {
   if (!before || !after) return { cluster_tf: 0, pf_tf: 0, dec_tf: 0, pf_calls: 0, dec_calls: 0 };
-  const dInf = Math.max(0, (after.infer_tflops || 0) - (before.infer_tflops || 0));
-  const dPf = Math.max(0, (after.prefill_tflops || 0) - (before.prefill_tflops || 0));
-  const dDec = Math.max(0, (after.decode_tflops || 0) - (before.decode_tflops || 0));
-  const dTotCalls = Math.max(0, (after.infer_calls || 0) - (before.infer_calls || 0));
-  const dDecCalls = Math.max(0, (after.decode_calls || 0) - (before.decode_calls || 0));
+  assertPearlStatsSchema(before, "before");
+  assertPearlStatsSchema(after, "after");
+  const dInf = Math.max(0, after.infer_tflops - before.infer_tflops);
+  const dPf = Math.max(0, after.prefill_tflops - before.prefill_tflops);
+  const dDec = Math.max(0, after.decode_tflops - before.decode_tflops);
+  const dTotCalls = Math.max(0, after.infer_calls - before.infer_calls);
+  const dDecCalls = Math.max(0, after.decode_calls - before.decode_calls);
   return {
-    cluster_tf: Number((4.0 * dInf).toFixed(3)),
-    pf_tf: Number((4.0 * dPf).toFixed(3)),
-    dec_tf: Number((4.0 * dDec).toFixed(3)),
+    cluster_tf: Number((sparkCount * dInf).toFixed(3)),
+    pf_tf: Number((sparkCount * dPf).toFixed(3)),
+    dec_tf: Number((sparkCount * dDec).toFixed(3)),
     pf_calls: Math.max(0, dTotCalls - dDecCalls),
     dec_calls: dDecCalls,
   };
@@ -177,6 +199,140 @@ function median(arr) {
   if (!s.length) return 0;
   const m = s.length >> 1;
   return s.length % 2 ? s[m] : Number(((s[m - 1] + s[m]) / 2).toFixed(2));
+}
+
+function summarizeSamples(arr, digits = 2) {
+  const s = arr.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+  const n = s.length;
+  if (n === 0) {
+    return { n: 0, median: null, mean: null, min: null, max: null, stddev: null };
+  }
+  const round = (v) => Number(v.toFixed(digits));
+  const mid = n >> 1;
+  const med = n % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+  const mean = s.reduce((acc, v) => acc + v, 0) / n;
+  let stddev = 0;
+  if (n >= 2) {
+    const variance = s.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (n - 1);
+    stddev = Math.sqrt(variance);
+  }
+  return {
+    n,
+    median: round(med),
+    mean: round(mean),
+    min: round(s[0]),
+    max: round(s[n - 1]),
+    stddev: round(stddev),
+  };
+}
+
+function formatStatSummary(stat, digits = 1, unit = "") {
+  if (!stat || stat.median === null) return "--";
+  if (stat.n <= 1) return `${stat.median.toFixed(digits)}${unit}`;
+  return `${stat.median.toFixed(digits)}${unit} [${stat.min.toFixed(digits)}..${stat.max.toFixed(digits)}, sd=${stat.stddev.toFixed(digits)}]`;
+}
+
+function summarizePrefillMeasurements(sampleMeasurements) {
+  const list = Array.isArray(sampleMeasurements) ? sampleMeasurements : [];
+  if (list.length === 0) {
+    return {
+      prefill_tok_s_stats: summarizeSamples([]),
+      ttft_ms_stats: summarizeSamples([]),
+    };
+  }
+  const tpsVals = [];
+  const ttftVals = [];
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (!m || typeof m.prefillTps !== "number" || !Number.isFinite(m.prefillTps)) {
+      throw new Error(
+        `sampleMeasurements[${i}] missing finite numeric 'prefillTps' (got keys: ${m ? Object.keys(m).join(", ") : String(m)})`
+      );
+    }
+    tpsVals.push(m.prefillTps);
+    if (typeof m.ttftMs === "number" && Number.isFinite(m.ttftMs)) {
+      ttftVals.push(m.ttftMs);
+    }
+  }
+  return {
+    prefill_tok_s_stats: summarizeSamples(tpsVals, 2),
+    ttft_ms_stats: summarizeSamples(ttftVals, 2),
+  };
+}
+
+function runSelfTest() {
+  // 1. Verify pearlDelta against exact pearl_runtime.cpp JSON keys
+  const pd = pearlDelta(
+    { infer_tflops: 10.0, prefill_tflops: 9.0, decode_tflops: 1.0, infer_calls: 100, decode_calls: 20 },
+    { infer_tflops: 15.5, prefill_tflops: 14.0, decode_tflops: 1.5, infer_calls: 160, decode_calls: 50 }
+  );
+  if (pd.cluster_tf !== 22 || pd.pf_tf !== 20 || pd.dec_tf !== 2 || pd.pf_calls !== 30 || pd.dec_calls !== 30) {
+    throw new Error(`Unexpected pearlDelta result: ${JSON.stringify(pd)}`);
+  }
+
+  // 2. Verify pearlDelta rejects mismatched keys (e.g., infer_tflops_done) instead of silently returning 0
+  let threwOnBadKey = false;
+  try {
+    pearlDelta(
+      { infer_tflops_done: 10.0, total_tflops_done: 10.0 },
+      { infer_tflops_done: 15.0, total_tflops_done: 15.0 }
+    );
+  } catch (err) {
+    threwOnBadKey = err.message.includes("infer_tflops");
+  }
+  if (!threwOnBadKey) {
+    throw new Error("Expected pearlDelta to throw on missing pearl_runtime.cpp schema keys");
+  }
+
+  // 3. Verify summarizeSamples exact math
+  const st = summarizeSamples([10, 12, 14], 2);
+  if (st.n !== 3 || st.median !== 12 || st.mean !== 12 || st.min !== 10 || st.max !== 14 || st.stddev !== 2) {
+    throw new Error(`Unexpected summarizeSamples result: ${JSON.stringify(st)}`);
+  }
+
+  // 4. Verify sampleMeasurements schema uses `prefillTps` & `ttftMs` and rejects mismatched names
+  const pfStats = summarizePrefillMeasurements([
+    { prefillTps: 6724.3, ttftMs: 693.64 },
+    { prefillTps: 10492.24, ttftMs: 473.97 },
+    { prefillTps: 9534.4, ttftMs: 513.38 },
+  ]);
+  if (pfStats.prefill_tok_s_stats.median !== 9534.4 || pfStats.ttft_ms_stats.median !== 513.38) {
+    throw new Error(`Unexpected summarizePrefillMeasurements result: ${JSON.stringify(pfStats)}`);
+  }
+
+  let threwOnBadPrefillKey = false;
+  try {
+    summarizePrefillMeasurements([{ prefillTokPerSec: 9534.4, ttftMs: 513.38 }]);
+  } catch (err) {
+    threwOnBadPrefillKey = err.message.includes("prefillTps");
+  }
+  if (!threwOnBadPrefillKey) {
+    throw new Error("Expected summarizePrefillMeasurements to throw when prefillTps is missing");
+  }
+
+  // 5. Cross-check committed v050_sparkdash_pearl_v050_on.json if present
+  const sampleBenchPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "benchmarks", "v050_sparkdash_pearl_v050_on.json");
+  if (fs.existsSync(sampleBenchPath)) {
+    const doc = JSON.parse(fs.readFileSync(sampleBenchPath, "utf8"));
+    for (const row of doc.prefill || []) {
+      const checked = summarizePrefillMeasurements(row.sampleMeasurements);
+      // sparkDash PrefillBench.js selects the lower-median sample object sorted[floor((n-1)/2)]
+      // so prefillTps/ttftMs/promptTokens come from a single real request; verify exact match!
+      const sortedTps = row.sampleMeasurements.map((m) => m.prefillTps).sort((a, b) => a - b);
+      const lowerMed = sortedTps[Math.floor((sortedTps.length - 1) / 2)];
+      if (Math.abs(lowerMed - row.prefill_tok_s) > 0.05) {
+        throw new Error(
+          `Prefill sample selection mismatch on ${row.context_label}: lowerMed=${lowerMed} vs row=${row.prefill_tok_s}`
+        );
+      }
+      if (row.prefill_tok_s < checked.prefill_tok_s_stats.min - 0.05 || row.prefill_tok_s > checked.prefill_tok_s_stats.max + 0.05) {
+        throw new Error(
+          `Prefill row=${row.prefill_tok_s} outside sampleMeasurements [${checked.prefill_tok_s_stats.min}..${checked.prefill_tok_s_stats.max}]`
+        );
+      }
+    }
+  }
+  console.log("bench_sparkdash_table.mjs --self-test: OK");
 }
 
 async function detectModelId(baseUrl, fallback) {
@@ -193,6 +349,10 @@ async function detectModelId(baseUrl, fallback) {
 
 async function main() {
   const args = parseArgs(process.argv);
+  if (args.selfTest) {
+    runSelfTest();
+    return;
+  }
   const decodeMod = await import(
     pathToFileURL(path.join(args.sparkdashDir, "server/collectors/DecodeBench.js")).href
   );
@@ -267,6 +427,9 @@ async function main() {
       prog.stepDone("decode", itemLabel, summary);
       console.log(`${prog.prefix()} [Decode x${String(c).padStart(2)} rep ${rep}/${args.decodeReps}] ${summary}`);
     }
+    const aggStats = summarizeSamples(trials.map((t) => t.aggregateDecodeTps), 2);
+    const streamStats = summarizeSamples(trials.map((t) => t.meanDecodeTps), 2);
+    const ttftStats = summarizeSamples(trials.map((t) => t.medianTtftMs), 2);
     decodeResults.push({
       concurrency: c,
       aggregate_tok_s: median(trials.map((t) => t.aggregateDecodeTps)),
@@ -274,8 +437,17 @@ async function main() {
       median_stream_tok_s: median(trials.map((t) => t.medianDecodeTps)),
       ttft_ms: median(trials.map((t) => t.medianTtftMs)),
       cluster_tf: median(trials.map((t) => t.pearl.cluster_tf)),
+      aggregate_tok_s_stats: aggStats,
+      per_stream_tok_s_stats: streamStats,
+      ttft_ms_stats: ttftStats,
       trials,
     });
+    console.log(
+      `${prog.prefix()} [Decode x${String(c).padStart(2)} SUMMARY n=${args.decodeReps}] ` +
+        `agg=${formatStatSummary(aggStats, 1, " tok/s")} ` +
+        `per_stream=${formatStatSummary(streamStats, 1, " tok/s")} ` +
+        `TTFT=${formatStatSummary(ttftStats, 0, " ms")}`
+    );
   }
 
   // 2. Prefill overhead calibration (16-token tiny prompt x 3, matching sparkDash PrefillBench.js)
@@ -320,6 +492,7 @@ async function main() {
     const p1 = readPearlStats(args.pearlStats);
     const pd = pearlDelta(p0, p1);
     const perSampleTf = r.samples > 0 ? Number((pd.cluster_tf / r.samples).toFixed(2)) : 0;
+    const sampleStats = summarizePrefillMeasurements(r.sampleMeasurements || []);
     const row = {
       context_label: ctxLbl,
       target_tokens: sz,
@@ -333,12 +506,25 @@ async function main() {
       cluster_tf_per_req: perSampleTf,
       cluster_tf_total: pd.cluster_tf,
       pearl_pf_calls_total: pd.pf_calls,
+      prefill_tok_s_stats: sampleStats.prefill_tok_s_stats,
+      ttft_ms_stats: sampleStats.ttft_ms_stats,
       error: r.error || null,
       sampleMeasurements: r.sampleMeasurements || [],
     };
     prefillResults.push(row);
+    const rateStr = Number.isFinite(row.prefill_tok_s)
+      ? `${row.prefill_tok_s.toFixed(1)} tok/s` +
+        (sampleStats.prefill_tok_s_stats.n > 1
+          ? ` [${sampleStats.prefill_tok_s_stats.min.toFixed(1)}..${sampleStats.prefill_tok_s_stats.max.toFixed(1)}, sd=${sampleStats.prefill_tok_s_stats.stddev.toFixed(1)}]`
+          : "")
+      : "n/a";
+    const ttftStr = Number.isFinite(row.ttft_ms)
+      ? row.ttft_ms >= 1000
+        ? `${(row.ttft_ms / 1000).toFixed(2)} s`
+        : `${row.ttft_ms.toFixed(0)} ms`
+      : "n/a";
     const summary =
-      `rate=${row.prefill_tok_s.toFixed(1)} tok/s TTFT=${(row.ttft_ms >= 1000 ? (row.ttft_ms / 1000).toFixed(2) + " s" : row.ttft_ms.toFixed(0) + " ms")} ` +
+      `rate=${rateStr} TTFT=${ttftStr} ` +
       `tokens=${row.prompt_tokens} cached=${row.cached_tokens} TF/req=${perSampleTf.toFixed(1)} samples=${row.samples}/${row.samples_requested}` +
       (row.error ? ` ERR=${row.error}` : "");
     prog.stepDone("prefill", `Prefill ${ctxLbl}`, summary);

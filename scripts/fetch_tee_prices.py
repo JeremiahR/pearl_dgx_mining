@@ -25,7 +25,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import statistics
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -169,48 +172,159 @@ def fetch_tee_catalog(fetcher: Callable[[str], Any] = http_get_json) -> Dict[str
     }
 
 
-def load_prl_economics(prl_json: Path) -> Dict[str, Any]:
-    if prl_json.exists():
-        doc = json.loads(prl_json.read_text(encoding="utf-8"))
-        p30 = doc.get("price_30d") or {}
-        price_30d = float(p30.get("mean_usd") or doc.get("active_price_usd") or 1.6104)
-        s_date = p30.get("start_date") or "2026-11-23"
-        e_date = p30.get("end_date") or "2026-12-23"
-        net = doc.get("network") or {}
-        raw_yield = net.get("prl_per_day_per_tmac")
-        if raw_yield is None:
-            raw_yield = net.get("prl_per_day_per_tmac_s")
-        if raw_yield is None or float(raw_yield) <= 0.0:
-            raise ValueError(
-                f"{prl_json} is missing a positive network.prl_per_day_per_tmac value"
+def _require_pos_finite(val: Any, field_name: str, src: Path) -> float:
+    if val is None or isinstance(val, bool):
+        raise ValueError(f"{src} is missing a positive {field_name} value")
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{src} has non-numeric {field_name}={val!r}") from exc
+    if not math.isfinite(f) or f <= 0.0:
+        raise ValueError(f"{src} has non-positive or non-finite {field_name}={val!r}")
+    return f
+
+
+def load_prl_economics(prl_json: Path, *, allow_offline_defaults: bool = False) -> Dict[str, Any]:
+    if not prl_json.exists():
+        if not allow_offline_defaults:
+            raise FileNotFoundError(
+                f"PRL economics JSON not found: {prl_json}. "
+                f"Run `python3 scripts/fetch_prl_price.py --out {prl_json}` "
+                f"or pass --allow-offline-defaults explicitly."
             )
-        prl_day_per_tmac = float(raw_yield)
-        raw_emac = net.get("network_hashrate_emac_s")
-        if raw_emac is None or float(raw_emac) <= 0.0:
-            raise ValueError(
-                f"{prl_json} is missing a positive network.network_hashrate_emac_s value"
-            )
-        net_emac = float(raw_emac)
+        prl_day = 0.0087986
+        price_30d = 1.609441
         return {
-            "prl_30d_avg_usd": round(price_30d, 6),
-            "prl_window_range": f"{s_date}..{e_date}",
-            "prl_day_per_tmac_s": prl_day_per_tmac,
-            "network_emac_s": round(net_emac, 2),
-            "usd_day_per_tmac_s": prl_day_per_tmac * price_30d,
-            "usd_mo_per_tmac_s": prl_day_per_tmac * price_30d * 30.0,
-            "usd_per_tf": (prl_day_per_tmac * price_30d) / 172800.0,
+            "prl_30d_avg_usd": price_30d,
+            "prl_window_range": "2026-11-23..2026-12-23",
+            "prl_day_per_tmac_s": prl_day,
+            "network_emac_s": 105.09,
+            "usd_day_per_tmac_s": prl_day * price_30d,
+            "usd_mo_per_tmac_s": prl_day * price_30d * 30.0,
+            "usd_per_tf": (prl_day * price_30d) / 172800.0,
+            "offline_default": True,
         }
-    prl_day = 0.00865888
-    price_30d = 1.610372
+
+    doc = json.loads(prl_json.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"{prl_json} must contain a JSON object")
+
+    p30 = doc.get("price_30d")
+    if p30 is not None and not isinstance(p30, dict):
+        raise ValueError(f"{prl_json} has invalid price_30d (expected object or null)")
+    p30_dict = p30 or {}
+
+    # Canonical key produced by scripts/fetch_prl_price.py is price_30d.avg_usd;
+    # fall back only to price_30d.mean_usd or active_price_usd (e.g. spot snapshot).
+    raw_price = p30_dict.get("avg_usd")
+    price_field = "price_30d.avg_usd"
+    if raw_price is None:
+        raw_price = p30_dict.get("mean_usd")
+        price_field = "price_30d.mean_usd"
+    if raw_price is None:
+        raw_price = doc.get("active_price_usd")
+        price_field = "active_price_usd"
+    price_30d = _require_pos_finite(raw_price, price_field, prl_json)
+
+    # Strictly validate window range (zero silent stale date fallback)
+    window_range = p30_dict.get("window_range")
+    if isinstance(window_range, str) and window_range.strip():
+        window_str = window_range.strip()
+    else:
+        s_date = p30_dict.get("start_date")
+        e_date = p30_dict.get("end_date")
+        if isinstance(s_date, str) and s_date.strip() and isinstance(e_date, str) and e_date.strip():
+            window_str = f"{s_date.strip()}..{e_date.strip()}"
+        elif p30 is None and isinstance(doc.get("fetched_at_utc"), str) and len(doc["fetched_at_utc"]) >= 10:
+            window_str = f"spot {doc['fetched_at_utc'][:10]}"
+        else:
+            raise ValueError(
+                f"{prl_json} is missing price_30d.window_range (or start_date & end_date)"
+            )
+
+    net = doc.get("network")
+    if not isinstance(net, dict):
+        raise ValueError(f"{prl_json} is missing 'network' object")
+    # Strictly require canonical key network.prl_per_day_per_tmac (zero silent key-typo fallback)
+    prl_day_per_tmac = _require_pos_finite(
+        net.get("prl_per_day_per_tmac"), "network.prl_per_day_per_tmac", prl_json
+    )
+    net_emac = _require_pos_finite(
+        net.get("network_hashrate_emac_s"), "network.network_hashrate_emac_s", prl_json
+    )
     return {
-        "prl_30d_avg_usd": price_30d,
-        "prl_window_range": "2026-11-23..2026-12-23",
-        "prl_day_per_tmac_s": prl_day,
-        "network_emac_s": 106.79,
-        "usd_day_per_tmac_s": prl_day * price_30d,
-        "usd_mo_per_tmac_s": prl_day * price_30d * 30.0,
-        "usd_per_tf": (prl_day * price_30d) / 172800.0,
+        "prl_30d_avg_usd": round(price_30d, 6),
+        "prl_window_range": window_str,
+        "prl_day_per_tmac_s": prl_day_per_tmac,
+        "network_emac_s": round(net_emac, 2),
+        "usd_day_per_tmac_s": prl_day_per_tmac * price_30d,
+        "usd_mo_per_tmac_s": prl_day_per_tmac * price_30d * 30.0,
+        "usd_per_tf": (prl_day_per_tmac * price_30d) / 172800.0,
     }
+
+
+def verify_measured_constants(benchmarks_dir: Path = REPO_ROOT / "benchmarks") -> Dict[str, Any]:
+    """Cross-check hardcoded cluster constants against committed raw benchmark JSONs.
+
+    Raises ValueError if any constant drifts beyond rounding tolerance from the
+    raw benchmark measurements in `benchmarks/`.
+    """
+    eco_path = benchmarks_dir / "e2e_economic_crossover_v02.json"
+    mode_b_path = benchmarks_dir / "goal10_modeB_idle75_3_pearl_opt_only.json"
+    mode_a_path = benchmarks_dir / "goal10_modeA_3_pearl_opt_only.json"
+    sd_path = benchmarks_dir / "v050_sparkdash_pearl_v050_on.json"
+
+    for p in (eco_path, mode_b_path, mode_a_path, sd_path):
+        if not p.exists():
+            raise FileNotFoundError(f"Required benchmark JSON missing: {p}")
+
+    # 1. DUPLEX_J_PER_TF from e2e_economic_crossover_v02.json (low_util_mixed: duplex_only - pure_inference)
+    eco = json.loads(eco_path.read_text(encoding="utf-8"))
+    low_off = [t for t in eco["trials"] if t["workload"] == "low_util_mixed" and t["config"] == "pure_inference"]
+    low_dup = [t for t in eco["trials"] if t["workload"] == "low_util_mixed" and t["config"] == "duplex_only"]
+    if not low_off or not low_dup:
+        raise ValueError(f"{eco_path} missing low_util_mixed pure_inference/duplex_only trials")
+    e_off_j = statistics.mean(t["energy"]["energy_wh"] * 3600.0 for t in low_off)
+    e_dup_j = statistics.mean(t["energy"]["energy_wh"] * 3600.0 for t in low_dup)
+    tf_dup = statistics.mean(t["cluster_duplex_fp8_tflops"] for t in low_dup)
+    measured_duplex_j_per_tf = (e_dup_j - e_off_j) / tf_dup
+
+    # 2. MEASURED_IDLE_TMAC_S and MEASURED_IDLE_DW_KW from goal10_modeB_idle75_3_pearl_opt_only.json
+    mode_b = json.loads(mode_b_path.read_text(encoding="utf-8"))
+    measured_idle_tmac = float(mode_b["tmac_s"]["median"])
+    measured_idle_dw_kw = (float(mode_b["cluster_w"]["median"]) - float(mode_b["quiet_base_w"])) / 1000.0
+
+    # 3. MEASURED_PREFILL_TOK_S and DEEPSEEK_FLASH_FP8_TF_PER_1M_IN from goal10_modeA_3_pearl_opt_only.json
+    mode_a = json.loads(mode_a_path.read_text(encoding="utf-8"))
+    measured_prefill_tok_s = float(mode_a["concurrent"]["c8_prefill_64k_1"]["ptok_s"]["median"])
+    c1_64 = mode_a["c1"]["64k_code_frozen"]
+    measured_tf_per_1m_in = (float(c1_64["cluster_tf_prefill"]["median"]) / float(c1_64["prompt_tokens"])) * 1e6
+
+    # 4. MEASURED_DECODE_TOK_S from v050_sparkdash_pearl_v050_on.json (C=16 decode aggregate_tok_s)
+    sd = json.loads(sd_path.read_text(encoding="utf-8"))
+    dec16_rows = [row for row in sd["decode"] if row["concurrency"] == 16]
+    if not dec16_rows:
+        raise ValueError(f"{sd_path} missing concurrency=16 decode row")
+    measured_decode_tok_s = float(dec16_rows[0]["aggregate_tok_s"])
+
+    checks = [
+        ("DUPLEX_J_PER_TF", DUPLEX_J_PER_TF, measured_duplex_j_per_tf, 0.001),
+        ("MEASURED_IDLE_TMAC_S", MEASURED_IDLE_TMAC_S, measured_idle_tmac, 0.05),
+        ("MEASURED_IDLE_DW_KW", MEASURED_IDLE_DW_KW, measured_idle_dw_kw, 0.001),
+        ("MEASURED_PREFILL_TOK_S", MEASURED_PREFILL_TOK_S, measured_prefill_tok_s, 1.0),
+        ("MEASURED_DECODE_TOK_S", MEASURED_DECODE_TOK_S, measured_decode_tok_s, 0.1),
+        ("DEEPSEEK_FLASH_FP8_TF_PER_1M_IN", DEEPSEEK_FLASH_FP8_TF_PER_1M_IN, measured_tf_per_1m_in, 1.0),
+    ]
+    out: Dict[str, Any] = {}
+    for name, const_val, raw_val, tol in checks:
+        diff = abs(const_val - raw_val)
+        if diff > tol:
+            raise ValueError(
+                f"Constant {name}={const_val} diverges from raw benchmark value {raw_val:.6f} "
+                f"(diff={diff:.6f} > tol={tol})"
+            )
+        out[name] = {"constant": const_val, "measured": round(raw_val, 6), "diff": round(diff, 6), "tol": tol}
+    return out
 
 
 def compute_provider_pass_through(
@@ -222,14 +336,24 @@ def compute_provider_pass_through(
     usd_per_tf = prl_econ["usd_per_tf"]
     usd_mo_per_tmac = prl_econ["usd_mo_per_tmac_s"]
 
-    tiers = catalog["tee_providers"]
-    min_sync_in = min((p["in_per_m_usd"] for p in tiers), default=0.30)
-    max_sync_in = max((p["in_per_m_usd"] for p in tiers), default=0.60)
+    tiers = catalog.get("tee_providers") or []
+    if not tiers:
+        raise ValueError("catalog['tee_providers'] is empty; cannot compute TEE pass-through discounts without live provider pricing")
+    sync_in_prices = [float(p["in_per_m_usd"]) for p in tiers if float(p.get("in_per_m_usd", 0.0)) > 0.0]
+    if not sync_in_prices:
+        raise ValueError("catalog['tee_providers'] contains no positive in_per_m_usd prices")
+    min_sync_in = min(sync_in_prices)
+    max_sync_in = max(sync_in_prices)
 
     # 1. Pure per-token V4 FP8 PoUW alone (100% busy, 0% idle)
     direct_gross_per_1m_in = DEEPSEEK_FLASH_FP8_TF_PER_1M_IN * usd_per_tf
     direct_elec_per_1m_in = (DEEPSEEK_FLASH_FP8_TF_PER_1M_IN * DUPLEX_J_PER_TF / 3_600_000.0) * kwh_rate
     direct_net_per_1m_in = max(0.0, direct_gross_per_1m_in - direct_elec_per_1m_in)
+    direct_margin_pct = (
+        ((direct_gross_per_1m_in - direct_elec_per_1m_in) / direct_gross_per_1m_in) * 100.0
+        if direct_gross_per_1m_in > 0.0
+        else 0.0
+    )
 
     # 2. Realistic batched TEE provider utilization scenarios (grounded in measured 4x Spark tok/s)
     workloads: List[Dict[str, Any]] = []
@@ -241,8 +365,15 @@ def compute_provider_pass_through(
         sec_per_m = (in_frac * 1e6) / MEASURED_PREFILL_TOK_S + (out_frac * 1e6) / MEASURED_DECODE_TOK_S
         eff_tok_s = 1e6 / sec_per_m
 
-        min_batch_blend = min((_blended_per_m(p["batch_50pct_in_per_m_usd"], p["batch_50pct_out_per_m_usd"], in_frac) for p in tiers), default=0.24)
-        max_batch_blend = max((_blended_per_m(p["batch_50pct_in_per_m_usd"], p["batch_50pct_out_per_m_usd"], in_frac) for p in tiers), default=0.385)
+        batch_blends = [
+            _blended_per_m(p["batch_50pct_in_per_m_usd"], p["batch_50pct_out_per_m_usd"], in_frac)
+            for p in tiers
+        ]
+        batch_blends = [b for b in batch_blends if b > 0.0]
+        if not batch_blends:
+            raise ValueError(f"catalog['tee_providers'] produced no positive batched blend prices for {mix_key}")
+        min_batch_blend = min(batch_blends)
+        max_batch_blend = max(batch_blends)
 
         util_rows: List[Dict[str, Any]] = []
         for busy_pct in (50, 70, 90):
@@ -311,6 +442,7 @@ def compute_provider_pass_through(
             "decode_tok_s": MEASURED_DECODE_TOK_S,
             "idle_tmac_s": MEASURED_IDLE_TMAC_S,
             "idle_dw_kw": MEASURED_IDLE_DW_KW,
+            "duplex_j_per_tf": DUPLEX_J_PER_TF,
             "kwh_rate_usd": kwh_rate,
         },
         "direct_per_token_v4_fp8_100pct_busy": {
@@ -318,6 +450,7 @@ def compute_provider_pass_through(
             "gross_usd_per_1m_input": round(direct_gross_per_1m_in, 6),
             "elec_usd_per_1m_input": round(direct_elec_per_1m_in, 6),
             "net_usd_per_1m_input": round(direct_net_per_1m_in, 6),
+            "duplex_margin_pct": round(direct_margin_pct, 2),
             "pct_off_sync_tee_input_range": [
                 round((direct_net_per_1m_in / max_sync_in) * 100.0, 3),
                 round((direct_net_per_1m_in / min_sync_in) * 100.0, 3),
@@ -335,9 +468,10 @@ def render_markdown(doc: Dict[str, Any]) -> str:
     pe = doc["prl_economics"]
     sub = doc["subsidy_analysis"]
     dpt = sub["direct_per_token_v4_fp8_100pct_busy"]
+    kwh = float(sub.get("cluster_assumptions", {}).get("kwh_rate_usd", doc.get("kwh_rate_usd", 0.145)))
     lines = [
         f"### Live DeepSeek-V4.1-Flash TEE & Batched-TEE Pricing ({doc['timestamp_utc'][:10]})",
-        f"*PRL valuation: **${pe['prl_30d_avg_usd']:.4f}/PRL (30d avg, {pe['prl_window_range']})**, live Peryn `{pe['network_emac_s']:.2f} E-MAC/s`, `$0.145/kWh`.*",
+        f"*PRL valuation: **${pe['prl_30d_avg_usd']:.4f}/PRL (30d avg, {pe['prl_window_range']})**, live Peryn `{pe['network_emac_s']:.2f} E-MAC/s`, `${kwh:.3f}/kWh`.*",
         "",
         "| Provider | Model / Endpoint | Sync In / Out (per 1M) | Sync 80/20 Blend | Batched 50% Est. In / Out | Batched 80/20 Blend |",
         "|---|---|---:|---:|---:|---:|",
@@ -393,8 +527,27 @@ def run_self_test() -> None:
 
     cat = fetch_tee_catalog(fetcher=fake_fetch)
     assert len(cat["tee_providers"]) == 4
-    prl = load_prl_economics(Path("/nonexistent.json"))
+    fixture_prl = {
+        "schema_version": 1,
+        "basis": "30d_avg",
+        "active_price_usd": 1.609441,
+        "price_30d": {
+            "avg_usd": 1.609441,
+            "start_date": "2026-11-23",
+            "end_date": "2026-12-23",
+            "window_range": "2026-11-23..2026-12-23",
+        },
+        "network": {
+            "prl_per_day_per_tmac": 0.0087986,
+            "network_hashrate_emac_s": 105.0918,
+        },
+    }
+    with tempfile.TemporaryDirectory() as td:
+        prl_path = Path(td) / "prl_price_30d.json"
+        prl_path.write_text(json.dumps(fixture_prl), encoding="utf-8")
+        prl = load_prl_economics(prl_path)
     sub = compute_provider_pass_through(cat, prl)
+    assert abs(sub["direct_per_token_v4_fp8_100pct_busy"]["duplex_margin_pct"] - 78.03) < 0.05
     row70 = [r for r in sub["provider_utilization_models"][0]["utilization_rows"] if r["busy_pct"] == 70][0]
     assert 2000.0 < row70["tokens_served_m_mo"] < 2200.0
     assert 2.5 < row70["batch_tee_discount_pct_range"][0] < 4.0
@@ -408,6 +561,7 @@ def run_self_test() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Fetch live DeepSeek-V4.1-Flash TEE prices and model batched TEE provider pass-through discounts.")
     ap.add_argument("--prl-json", type=Path, default=DEFAULT_PRL_JSON, help="Path to prl_price_30d.json")
+    ap.add_argument("--allow-offline-defaults", action="store_true", help="Explicitly allow offline fallback PRL defaults if --prl-json does not exist")
     ap.add_argument("--kwh-rate", type=float, default=0.145, help="Electricity cost in $/kWh")
     ap.add_argument("--out", type=Path, default=None, help="Output JSON path")
     ap.add_argument("--markdown", action="store_true", help="Print Markdown summary table")
@@ -418,7 +572,7 @@ def main() -> None:
         run_self_test()
         return
 
-    prl = load_prl_economics(args.prl_json)
+    prl = load_prl_economics(args.prl_json, allow_offline_defaults=args.allow_offline_defaults)
     cat = fetch_tee_catalog()
     sub = compute_provider_pass_through(cat, prl, kwh_rate=args.kwh_rate)
     doc = {
