@@ -30,12 +30,69 @@ __device__ __forceinline__ uint32_t ld_global_cs_u32(const void* src) {
   return v;
 }
 
+__device__ __forceinline__ uint4 ld_global_cs_u4(const void* src) {
+  uint4 v;
+  asm("ld.global.cs.v4.b32 {%0, %1, %2, %3}, [%4];\n"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "l"(src));
+  return v;
+}
+
 __device__ __forceinline__ float bf16_lo_to_f32(uint32_t packed) {
   return __uint_as_float(packed << 16);
 }
 
 __device__ __forceinline__ float bf16_hi_to_f32(uint32_t packed) {
   return __uint_as_float(packed & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ uint32_t sum4_bf162_u32(uint32_t p0, uint32_t p1, uint32_t p2, uint32_t yu) {
+  float s0 = __fadd_rn(__fadd_rn(__fadd_rn(bf16_lo_to_f32(p0), bf16_lo_to_f32(p1)),
+                                 bf16_lo_to_f32(p2)), bf16_lo_to_f32(yu));
+  float s1 = __fadd_rn(__fadd_rn(__fadd_rn(bf16_hi_to_f32(p0), bf16_hi_to_f32(p1)),
+                                 bf16_hi_to_f32(p2)), bf16_hi_to_f32(yu));
+  __nv_bfloat162 r = __floats2bfloat162_rn(s0, s1);
+  return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+__device__ __forceinline__ uint4 sum4_bf162_u4(uint4 p0, uint4 p1, uint4 p2, uint4 y) {
+  uint4 out;
+  out.x = sum4_bf162_u32(p0.x, p1.x, p2.x, y.x);
+  out.y = sum4_bf162_u32(p0.y, p1.y, p2.y, y.y);
+  out.z = sum4_bf162_u32(p0.z, p1.z, p2.z, y.z);
+  out.w = sum4_bf162_u32(p0.w, p1.w, p2.w, y.w);
+  return out;
+}
+
+// Adaptive L2-friendly CTA grid swizzle for GB10 (48 SMs = 96 concurrent CTAs, 24 MB L2):
+//   - Wide-N (grid_n > grid_m, e.g. TOA wq_b 24x64, wo_b 24x40, w13 8x32):
+//     M-major strips of GROUP N-tiles with snake-ordered M -> each B tile is read once from DRAM
+//     while the smaller A matrix stays hot in 24 MB L2 across strip reversals!
+//   - Tall-M / square (grid_m >= grid_n, e.g. wq_a 24x10, fused wq_a+wkv 24x14, wkv 24x4):
+//     N-major strips of GROUP M-tiles with snake-ordered N -> each A tile is read once from DRAM
+//     while the smaller B matrix stays hot in 24 MB L2 across strip reversals!
+template <int GROUP>
+__device__ __forceinline__ void swizzle_cta_l2(
+    int linear_cta, int grid_m, int grid_n, int& tile_m, int& tile_n) {
+  if (grid_n > grid_m) {
+    const int ctas_per_strip = grid_m * GROUP;
+    const int strip_idx = linear_cta / ctas_per_strip;
+    const int strip_n0 = strip_idx * GROUP;
+    const int strip_w = min(GROUP, grid_n - strip_n0);
+    const int rem = linear_cta - strip_idx * ctas_per_strip;
+    const int tm_raw = rem / strip_w;
+    tile_m = (strip_idx & 1) ? (grid_m - 1 - tm_raw) : tm_raw;
+    tile_n = strip_n0 + (rem - tm_raw * strip_w);
+  } else {
+    const int ctas_per_strip = GROUP * grid_n;
+    const int strip_idx = linear_cta / ctas_per_strip;
+    const int strip_m0 = strip_idx * GROUP;
+    const int strip_h = min(GROUP, grid_m - strip_m0);
+    const int rem = linear_cta - strip_idx * ctas_per_strip;
+    const int tn_raw = rem / strip_h;
+    tile_n = (strip_idx & 1) ? (grid_n - 1 - tn_raw) : tn_raw;
+    tile_m = strip_m0 + (rem - tn_raw * strip_h);
+  }
 }
 
 __device__ __forceinline__ void cp_async_commit() {
@@ -264,102 +321,159 @@ __device__ __forceinline__ void issue_peel_cp_async(
   cp_async_commit();
 }
 
-// Optimized BF162 + DO_SUM4 store epilogue:
-//   - Separates r0/r1 row checks outside nb loop (eliminates 56/64 BSSY/BRA per CTA, improves L1/L2 write coalescing)
-//   - Warp-uniform fast path for full-width tiles (col_cta + 128 <= n)
-//   - 4-wide pipelined ld.global.cs.b32 for streaming read-once sum3_part + fast BF16->FP32 bit unpack
+// SMEM-staged 128-bit (uint4 / STG.E.128) coalesced BF162 + DO_SUM4 + dual-output split_n epilogue:
+//   - Reuses dead sMsg/sPa/sPb SMEM [0 .. BM*272-1] with padded row stride 136 bf16 (68 u32 = 17 uint4 = 272 B):
+//       * BM=64:  17,408 B <= 25,600 B (sInvA offset) -> strictly disjoint from sInvA/sInvB!
+//       * BM=128: 34,816 B <= 34,816 B (sInvA offset) -> strictly disjoint from sInvA/sInvB!
+//       * Zero SMEM bank conflicts on both STS.32 (Phase 1) and LDS.128 (Phase 2)!
+//   - Phase 2 flushes 256 contiguous bytes (2 full 128B cache lines) per half-warp via STG.E.128
+//     (eliminating 8x DRAM write amplification on TOA wq_b / wo_b) and turns DO_SUM4 into
+//     100%-coalesced 2-row-pipelined LDG.E.128.EF + STG.E.128 after acc[] registers are dead!
+//   - Dual-output split_n: CTA-uniform pointer/stride routing with zero warp divergence and zero overhead when split_n==0.
 template <int WARP_M_TILES, bool DO_SUM4>
 __device__ __forceinline__ void store_bf162_epilogue(
     const float acc[WARP_M_TILES][8][4],
+    uint8_t* smem_out,
     const float* sInvA, const float* sInvB,
     __nv_bfloat16* __restrict__ D_out,
+    __nv_bfloat16* __restrict__ D_out_1, int split_n,
     const __nv_bfloat16* __restrict__ sum3_part, size_t sum3_slot,
-    int m, int n, int row_cta, int col_cta, int wm, int wn, int g, int t) {
-  const int c_base_l = wn + 2 * t;
-  const int c_base_g = col_cta + c_base_l;
+    int m, int n, int row_cta, int col_cta, int wm, int wn, int g, int t, int tid) {
+  constexpr int BM = WARP_M_TILES * 32;
+  constexpr int NUM_LT = BM / 4;
+  constexpr int SMSG_BYTES = NUM_LT * 64;
+  constexpr int ROW_STRIDE_U32 = 68;   // 136 bf16 = 272 B (68 % 32 == 4 -> 0 bank conflicts on STS.32 & LDS.128)
+  constexpr int ROW_STRIDE_U4 = 17;    // 272 / 16
+  constexpr int FLUSH_ITERS = BM / 8;  // 8 (BM=64) or 16 (BM=128)
+  static_assert(BM == 64 || BM == 128, "store_bf162_epilogue requires BM=64 or BM=128");
+  static_assert(FLUSH_ITERS % 2 == 0, "FLUSH_ITERS must be even for 2-row DO_SUM4 pipelining");
+  static_assert(BM * ROW_STRIDE_U32 * 4 <= SMSG_BYTES + BM * 128 + 16384,
+                "sOut must stay strictly below sInvA/sInvB");
 
-  auto store_row_full = [&](int r_g, float ia, int mi, int idx0, int idx1) {
-    if (r_g >= m) return;
-    const size_t row_off = (size_t)r_g * (size_t)n + (size_t)c_base_g;
-    if constexpr (DO_SUM4) {
+  // Ensure all 4 warps finished peel ldmatrix from sPa/sPb before reusing [0 .. BM*272-1] as sOut.
+  __syncthreads();
+
+  // Phase 1: Unscale + round to BF162 + stage into bank-conflict-free SMEM sOut (zero branches).
+  uint32_t* sOut_u32 = reinterpret_cast<uint32_t*>(smem_out);
+  const int col_u32_base = (wn >> 1) + t;
+  const int cl_base = wn + 2 * t;
 #pragma unroll
-      for (int grp = 0; grp < 2; ++grp) {
-        uint32_t p0[4], p1[4], p2[4];
+  for (int mi = 0; mi < WARP_M_TILES; ++mi) {
+    const int r0_l = wm + mi * 16 + g;
+    const int r1_l = r0_l + 8;
+    const float ia0 = sInvA[r0_l];
+    const float ia1 = sInvA[r1_l];
+    uint32_t* dst0 = sOut_u32 + r0_l * ROW_STRIDE_U32 + col_u32_base;
+    uint32_t* dst1 = dst0 + 8 * ROW_STRIDE_U32;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          int nb = grp * 4 + j;
-          size_t off = row_off + (size_t)(nb * 8);
-          p0[j] = ld_global_cs_u32(sum3_part + off);
-          p1[j] = ld_global_cs_u32(sum3_part + sum3_slot + off);
-          p2[j] = ld_global_cs_u32(sum3_part + 2 * sum3_slot + off);
+    for (int nb = 0; nb < 8; ++nb) {
+      const int cl = cl_base + nb * 8;
+      const float2 ib = *reinterpret_cast<const float2*>(sInvB + cl);
+      const __nv_bfloat162 b0 = __floats2bfloat162_rn(acc[mi][nb][0] * ia0 * ib.x, acc[mi][nb][1] * ia0 * ib.y);
+      const __nv_bfloat162 b1 = __floats2bfloat162_rn(acc[mi][nb][2] * ia1 * ib.x, acc[mi][nb][3] * ia1 * ib.y);
+      dst0[nb * 4] = *reinterpret_cast<const uint32_t*>(&b0);
+      dst1[nb * 4] = *reinterpret_cast<const uint32_t*>(&b1);
+    }
+  }
+  __syncthreads();
+
+  // CTA-uniform dual-output split_n routing (zero warp divergence, zero overhead when split_n == 0).
+  __nv_bfloat16* dst_ptr = D_out;
+  int ld_out = n;
+  int col_dst = col_cta;
+  if (D_out_1 != nullptr && split_n > 0 && split_n < n) {
+    if (col_cta < split_n) {
+      ld_out = split_n;
+    } else {
+      dst_ptr = D_out_1;
+      ld_out = n - split_n;
+      col_dst = col_cta - split_n;
+    }
+  }
+
+  // Phase 2: Coalesced 128-bit uint4 (STG.E.128) global flush from sOut.
+  bool u4_ok = (col_dst + 128 <= ld_out) && (col_cta + 128 <= n) &&
+               ((ld_out & 7) == 0) && ((col_dst & 7) == 0) &&
+               ((reinterpret_cast<unsigned long long>(dst_ptr) & 15ull) == 0ull);
+  if constexpr (DO_SUM4) {
+    u4_ok = u4_ok && ((n & 7) == 0) && ((sum3_slot & 7ull) == 0ull) &&
+            ((reinterpret_cast<unsigned long long>(sum3_part) & 15ull) == 0ull);
+  }
+
+  if (u4_ok) {
+    const int c16 = tid & 15;    // 0..15 -> 16 uint4s = 256 B = 2 full 128B cache lines per row
+    const int r_tid = tid >> 4;  // 0..7  -> 8 rows/iter across 128 threads (2 rows/warp)
+    const uint4* src_base = reinterpret_cast<const uint4*>(smem_out) + r_tid * ROW_STRIDE_U4 + c16;
+    __nv_bfloat16* dst_base = dst_ptr + (size_t)(row_cta + r_tid) * (size_t)ld_out + (size_t)(col_dst + c16 * 8);
+    const size_t dst_step = (size_t)8 * (size_t)ld_out;
+
+    if (row_cta + BM <= m) {
+      if constexpr (DO_SUM4) {
+        const __nv_bfloat16* s3_base = sum3_part + (size_t)(row_cta + r_tid) * (size_t)n + (size_t)(col_cta + c16 * 8);
+        const size_t s3_step = (size_t)8 * (size_t)n;
+#pragma unroll
+        for (int it = 0; it < FLUSH_ITERS; it += 2) {
+          const __nv_bfloat16* sp0 = s3_base + (size_t)it * s3_step;
+          const __nv_bfloat16* sp1 = sp0 + s3_step;
+          const uint4 p00 = ld_global_cs_u4(sp0);
+          const uint4 p01 = ld_global_cs_u4(sp0 + sum3_slot);
+          const uint4 p02 = ld_global_cs_u4(sp0 + 2 * sum3_slot);
+          const uint4 p10 = ld_global_cs_u4(sp1);
+          const uint4 p11 = ld_global_cs_u4(sp1 + sum3_slot);
+          const uint4 p12 = ld_global_cs_u4(sp1 + 2 * sum3_slot);
+          const uint4 y0 = src_base[it * (8 * ROW_STRIDE_U4)];
+          const uint4 y1 = src_base[(it + 1) * (8 * ROW_STRIDE_U4)];
+          __nv_bfloat16* dp0 = dst_base + (size_t)it * dst_step;
+          *reinterpret_cast<uint4*>(dp0) = sum4_bf162_u4(p00, p01, p02, y0);
+          *reinterpret_cast<uint4*>(dp0 + dst_step) = sum4_bf162_u4(p10, p11, p12, y1);
         }
+      } else {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          int nb = grp * 4 + j;
-          int cl = c_base_l + nb * 8;
-          float y0 = acc[mi][nb][idx0] * ia * sInvB[cl];
-          float y1 = acc[mi][nb][idx1] * ia * sInvB[cl + 1];
-          __nv_bfloat162 yb = __floats2bfloat162_rn(y0, y1);
-          uint32_t yu = *reinterpret_cast<const uint32_t*>(&yb);
-          float s0 = __fadd_rn(__fadd_rn(__fadd_rn(bf16_lo_to_f32(p0[j]), bf16_lo_to_f32(p1[j])),
-                                         bf16_lo_to_f32(p2[j])), bf16_lo_to_f32(yu));
-          float s1 = __fadd_rn(__fadd_rn(__fadd_rn(bf16_hi_to_f32(p0[j]), bf16_hi_to_f32(p1[j])),
-                                         bf16_hi_to_f32(p2[j])), bf16_hi_to_f32(yu));
-          *reinterpret_cast<__nv_bfloat162*>(D_out + row_off + (size_t)(nb * 8)) = __floats2bfloat162_rn(s0, s1);
+        for (int it = 0; it < FLUSH_ITERS; ++it) {
+          const uint4 v = src_base[it * (8 * ROW_STRIDE_U4)];
+          *reinterpret_cast<uint4*>(dst_base + (size_t)it * dst_step) = v;
         }
       }
     } else {
+      // Partial M-tail CTA: still 100%-coalesced STG.E.128 / LDG.E.128.EF on all in-bounds rows.
 #pragma unroll
-      for (int nb = 0; nb < 8; ++nb) {
-        int cl = c_base_l + nb * 8;
-        float y0 = acc[mi][nb][idx0] * ia * sInvB[cl];
-        float y1 = acc[mi][nb][idx1] * ia * sInvB[cl + 1];
-        *reinterpret_cast<__nv_bfloat162*>(D_out + row_off + (size_t)(nb * 8)) = __floats2bfloat162_rn(y0, y1);
-      }
-    }
-  };
-
-  auto store_row_tail = [&](int r_g, float ia, int mi, int idx0, int idx1) {
-    if (r_g >= m) return;
-    const size_t row_off = (size_t)r_g * (size_t)n + (size_t)c_base_g;
-#pragma unroll
-    for (int nb = 0; nb < 8; ++nb) {
-      if (c_base_g + nb * 8 + 1 < n) {
-        int cl = c_base_l + nb * 8;
-        float y0 = acc[mi][nb][idx0] * ia * sInvB[cl];
-        float y1 = acc[mi][nb][idx1] * ia * sInvB[cl + 1];
-        size_t off = row_off + (size_t)(nb * 8);
-        if constexpr (DO_SUM4) {
-          uint32_t p0 = ld_global_cs_u32(sum3_part + off);
-          uint32_t p1 = ld_global_cs_u32(sum3_part + sum3_slot + off);
-          uint32_t p2 = ld_global_cs_u32(sum3_part + 2 * sum3_slot + off);
-          __nv_bfloat162 yb = __floats2bfloat162_rn(y0, y1);
-          uint32_t yu = *reinterpret_cast<const uint32_t*>(&yb);
-          y0 = __fadd_rn(__fadd_rn(__fadd_rn(bf16_lo_to_f32(p0), bf16_lo_to_f32(p1)),
-                                   bf16_lo_to_f32(p2)), bf16_lo_to_f32(yu));
-          y1 = __fadd_rn(__fadd_rn(__fadd_rn(bf16_hi_to_f32(p0), bf16_hi_to_f32(p1)),
-                                   bf16_hi_to_f32(p2)), bf16_hi_to_f32(yu));
+      for (int it = 0; it < FLUSH_ITERS; ++it) {
+        const int r_g = row_cta + r_tid + it * 8;
+        if (r_g < m) {
+          uint4 v = src_base[it * (8 * ROW_STRIDE_U4)];
+          if constexpr (DO_SUM4) {
+            const __nv_bfloat16* sp = sum3_part + (size_t)r_g * (size_t)n + (size_t)(col_cta + c16 * 8);
+            const uint4 p0 = ld_global_cs_u4(sp);
+            const uint4 p1 = ld_global_cs_u4(sp + sum3_slot);
+            const uint4 p2 = ld_global_cs_u4(sp + 2 * sum3_slot);
+            v = sum4_bf162_u4(p0, p1, p2, v);
+          }
+          *reinterpret_cast<uint4*>(dst_base + (size_t)it * dst_step) = v;
         }
-        *reinterpret_cast<__nv_bfloat162*>(D_out + off) = __floats2bfloat162_rn(y0, y1);
       }
-    }
-  };
-
-  if (col_cta + 128 <= n) {
-#pragma unroll
-    for (int mi = 0; mi < WARP_M_TILES; ++mi) {
-      int r0_l = wm + mi * 16 + g;
-      int r1_l = r0_l + 8;
-      store_row_full(row_cta + r0_l, sInvA[r0_l], mi, 0, 1);
-      store_row_full(row_cta + r1_l, sInvA[r1_l], mi, 2, 3);
     }
   } else {
-#pragma unroll
-    for (int mi = 0; mi < WARP_M_TILES; ++mi) {
-      int r0_l = wm + mi * 16 + g;
-      int r1_l = r0_l + 8;
-      store_row_tail(row_cta + r0_l, sInvA[r0_l], mi, 0, 1);
-      store_row_tail(row_cta + r1_l, sInvA[r1_l], mi, 2, 3);
+    // Partial N-tail or unaligned stride fallback: coalesced 32-bit bf162 stores from sOut.
+    const int c2 = tid & 63;      // 0..63 -> bf16 cols [2*c2, 2*c2+1]
+    const int r2_tid = tid >> 6;  // 0..1  -> 2 rows/iter
+    const int col_in_cta = c2 * 2;
+    if (col_dst + col_in_cta + 1 < ld_out && col_cta + col_in_cta + 1 < n) {
+#pragma unroll 4
+      for (int it = 0; it < BM / 2; ++it) {
+        const int r_l = r2_tid + it * 2;
+        const int r_g = row_cta + r_l;
+        if (r_g < m) {
+          uint32_t yu = sOut_u32[r_l * ROW_STRIDE_U32 + c2];
+          if constexpr (DO_SUM4) {
+            const __nv_bfloat16* sp = sum3_part + (size_t)r_g * (size_t)n + (size_t)(col_cta + col_in_cta);
+            const uint32_t p0 = ld_global_cs_u32(sp);
+            const uint32_t p1 = ld_global_cs_u32(sp + sum3_slot);
+            const uint32_t p2 = ld_global_cs_u32(sp + 2 * sum3_slot);
+            yu = sum4_bf162_u32(p0, p1, p2, yu);
+          }
+          *reinterpret_cast<uint32_t*>(dst_ptr + (size_t)r_g * (size_t)ld_out + (size_t)(col_dst + col_in_cta)) = yu;
+        }
+      }
     }
   }
 }
@@ -1673,7 +1787,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_mine_128x128x64_2x2_tma(
 //   - BM=128 (64x64/warp, 48 KB SMEM, 2 CTAs/SM):   ~155-160 TFLOP/s for m > 64!
 // Computes exact 4x128 Pearl V4 lottery hash + fused BF16 rank-64 peel + BF162 store.
 // ============================================================================
-template <int BM, int STAGES = 3, int GROUP_N = 16, bool DO_SUM4 = false>
+template <int BM, int STAGES = 3, int GROUP = 8, bool DO_SUM4 = false>
 __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
     const uint8_t* __restrict__ A, const uint8_t* __restrict__ B,
     const __nv_bfloat16* __restrict__ A_peel, const __nv_bfloat16* __restrict__ B_peel,
@@ -1687,7 +1801,8 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
     int8_t* __restrict__ d_snap_a_codes, const int8_t* __restrict__ d_a_codes_src,
     uint16_t* __restrict__ d_snap_a_scales, const uint16_t* __restrict__ d_a_scales_src,
     const __nv_bfloat16* __restrict__ sum3_part = nullptr, size_t sum3_slot = 0,
-    DecodeStats* __restrict__ d_dec_stats = nullptr) {
+    DecodeStats* __restrict__ d_dec_stats = nullptr,
+    __nv_bfloat16* __restrict__ D_out_1 = nullptr, int split_n = 0) {
   static_assert(BM == 64 || BM == 128, "BM must be 64 or 128");
   constexpr int WARP_M_TILES = BM / 32;  // 2 (32 rows/warp) or 4 (64 rows/warp)
   constexpr int WARP_M_ROWS = WARP_M_TILES * 16;
@@ -1697,16 +1812,8 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
 
   const int grid_m = (m + BM - 1) / BM;
   const int grid_n = (n + 127) >> 7;
-  const int linear_cta = blockIdx.x;
-
-  const int ctas_per_strip = grid_m * GROUP_N;
-  const int strip_idx = linear_cta / ctas_per_strip;
-  const int strip_n0 = strip_idx * GROUP_N;
-  const int strip_w = min(GROUP_N, grid_n - strip_n0);
-  const int rem = linear_cta - strip_idx * ctas_per_strip;
-  const int tm_raw = rem / strip_w;
-  const int tile_m = (strip_idx & 1) ? (grid_m - 1 - tm_raw) : tm_raw;
-  const int tile_n = strip_n0 + (rem - tm_raw * strip_w);
+  int tile_m, tile_n;
+  swizzle_cta_l2<GROUP>(blockIdx.x, grid_m, grid_n, tile_m, tile_n);
 
   const int row_cta = tile_m * BM;
   const int col_cta = tile_n << 7;
@@ -1718,7 +1825,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
   const int wm = warp_m * WARP_M_ROWS;
   const int wn = warp_n * 64;
 
-  extern __shared__ uint8_t smem[];
+  extern __shared__ __align__(128) uint8_t smem[];
   uint8_t* sA = smem;
   uint8_t* sB = smem + STAGES * SA_BYTES;
 
@@ -2007,7 +2114,8 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
   }
 
   store_bf162_epilogue<WARP_M_TILES, DO_SUM4>(
-      acc, sInvA, sInvB, D_out, sum3_part, sum3_slot, m, n, row_cta, col_cta, wm, wn, g, lane & 3);
+      acc, smem, sInvA, sInvB, D_out, D_out_1, split_n, sum3_part, sum3_slot,
+      m, n, row_cta, col_cta, wm, wn, g, lane & 3, tid);
   if (blockIdx.x == 0 && tid == 0 && d_dec_stats != nullptr) {
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->calls), 1ull);
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->total_flops),
@@ -2018,10 +2126,10 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
 // ============================================================================
 // Blackwell sm_121a 3-Stage TMA 2D (SWIZZLE_64B) Inference-Fused NoisyGEMM:
 //   Supports BM=64 (36 KB + 64 B -> 2 CTAs/SM) & BM=128 (48 KB + 64 B -> 2 CTAs/SM)
-//   3-deep TMA prefetch, 32-reg interleaved K-loop, 4-lane parallel lottery fold,
-//   and overlapped rank-64 peel cp.async hidden behind fold + BLAKE3!
+//   Disjoint 2-deep TMA prefetch, 32-reg interleaved K-loop, 4-lane parallel lottery fold,
+//   overlapped rank-64 peel cp.async, SMEM-staged STG.E.128 epilogue & adaptive L2 swizzle!
 // ============================================================================
-template <int BM = 128, int STAGES = 3, int GROUP_N = 16, bool DO_SUM4 = false>
+template <int BM = 128, int STAGES = 3, int GROUP = 8, bool DO_SUM4 = false>
 __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
     const __grid_constant__ CUtensorMap tmap_a,
     const __grid_constant__ CUtensorMap tmap_b,
@@ -2036,7 +2144,8 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
     int8_t* __restrict__ d_snap_a_codes, const int8_t* __restrict__ d_a_codes_src,
     uint16_t* __restrict__ d_snap_a_scales, const uint16_t* __restrict__ d_a_scales_src,
     const __nv_bfloat16* __restrict__ sum3_part = nullptr, size_t sum3_slot = 0,
-    DecodeStats* __restrict__ d_dec_stats = nullptr) {
+    DecodeStats* __restrict__ d_dec_stats = nullptr,
+    __nv_bfloat16* __restrict__ D_out_1 = nullptr, int split_n = 0) {
   static_assert(BM == 64 || BM == 128, "k_pearl_infer_2x2_tma requires BM=64 or BM=128");
   constexpr int WARP_M_TILES = BM / 32;  // 2 (32 rows/warp) or 4 (64 rows/warp)
   constexpr int WARP_M_ROWS = WARP_M_TILES * 16;
@@ -2046,16 +2155,8 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
 
   const int grid_m = (m + BM - 1) / BM;
   const int grid_n = (n + 127) >> 7;
-  const int linear_cta = blockIdx.x;
-
-  const int ctas_per_strip = grid_m * GROUP_N;
-  const int strip_idx = linear_cta / ctas_per_strip;
-  const int strip_n0 = strip_idx * GROUP_N;
-  const int strip_w = min(GROUP_N, grid_n - strip_n0);
-  const int rem = linear_cta - strip_idx * ctas_per_strip;
-  const int tm_raw = rem / strip_w;
-  const int tile_m = (strip_idx & 1) ? (grid_m - 1 - tm_raw) : tm_raw;
-  const int tile_n = strip_n0 + (rem - tm_raw * strip_w);
+  int tile_m, tile_n;
+  swizzle_cta_l2<GROUP>(blockIdx.x, grid_m, grid_n, tile_m, tile_n);
 
   const int row_cta = tile_m * BM;
   const int col_cta = tile_n << 7;
@@ -2328,7 +2429,8 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
   }
 
   store_bf162_epilogue<WARP_M_TILES, DO_SUM4>(
-      acc, sInvA, sInvB, D_out, sum3_part, sum3_slot, m, n, row_cta, col_cta, wm, wn, g, lane & 3);
+      acc, smem, sInvA, sInvB, D_out, D_out_1, split_n, sum3_part, sum3_slot,
+      m, n, row_cta, col_cta, wm, wn, g, lane & 3, tid);
   if (blockIdx.x == 0 && tid == 0 && d_dec_stats != nullptr) {
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->calls), 1ull);
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->total_flops),
@@ -2836,8 +2938,11 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                              cudaStream_t st,
                              const __nv_bfloat16* d_sum3_part,
                              size_t sum3_slot,
-                             DecodeStats* d_dec_stats) {
+                             DecodeStats* d_dec_stats,
+                             __nv_bfloat16* d_out_1,
+                             int split_n) {
   constexpr int kStages = 3;
+  constexpr int kGroup = 8;
   // Use BM=64 for small-M AND narrow-N 512-row interleaved prefill chunks (wq_a N=1280, wkv N=512)
   // so GB10 SMs stay saturated with 2x CTA wave occupancy instead of 40-CTA tail waves!
   if (m <= 64 || (m <= 512 && n <= 2048)) {
@@ -2849,26 +2954,26 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
         constexpr size_t kSmem64Tma = kStages * (64 * 64 + 128 * 64) + 64;  // 36,928 B (2 CTAs/SM!)
         if (d_sum3_part) {
           if (!g_attr_infer_64s_tma) {
-            cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, 16, true>,
+            cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, kGroup, true>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64Tma);
             g_attr_infer_64s_tma = true;
           }
-          k_pearl_infer_2x2_tma<64, kStages, 16, true><<<grid, 128, kSmem64Tma, st>>>(
+          k_pearl_infer_2x2_tma<64, kStages, kGroup, true><<<grid, 128, kSmem64Tma, st>>>(
               tmap_a, tmap_b, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
               m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
               d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-              d_sum3_part, sum3_slot, d_dec_stats);
+              d_sum3_part, sum3_slot, d_dec_stats, d_out_1, split_n);
         } else {
           if (!g_attr_infer_64_tma) {
-            cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, 16, false>,
+            cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, kGroup, false>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64Tma);
             g_attr_infer_64_tma = true;
           }
-          k_pearl_infer_2x2_tma<64, kStages, 16, false><<<grid, 128, kSmem64Tma, st>>>(
+          k_pearl_infer_2x2_tma<64, kStages, kGroup, false><<<grid, 128, kSmem64Tma, st>>>(
               tmap_a, tmap_b, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
               m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
               d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-              nullptr, 0, d_dec_stats);
+              nullptr, 0, d_dec_stats, d_out_1, split_n);
         }
         return;
       }
@@ -2876,26 +2981,26 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
     constexpr size_t kSmem64 = kStages * (64 * 64 + 128 * 64);  // 36 KB (2 CTAs/SM, zero wasted warps!)
     if (d_sum3_part) {
       if (!g_attr_infer_64s) {
-        cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, 16, true>,
+        cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, kGroup, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64);
         g_attr_infer_64s = true;
       }
-      k_pearl_infer_2x2<64, kStages, 16, true><<<grid, 128, kSmem64, st>>>(
+      k_pearl_infer_2x2<64, kStages, kGroup, true><<<grid, 128, kSmem64, st>>>(
           d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
           m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
           d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-          d_sum3_part, sum3_slot, d_dec_stats);
+          d_sum3_part, sum3_slot, d_dec_stats, d_out_1, split_n);
     } else {
       if (!g_attr_infer_64) {
-        cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, 16, false>,
+        cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, kGroup, false>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64);
         g_attr_infer_64 = true;
       }
-      k_pearl_infer_2x2<64, kStages, 16, false><<<grid, 128, kSmem64, st>>>(
+      k_pearl_infer_2x2<64, kStages, kGroup, false><<<grid, 128, kSmem64, st>>>(
           d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
           m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
           d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-          nullptr, 0, d_dec_stats);
+          nullptr, 0, d_dec_stats, d_out_1, split_n);
     }
     return;
   }
@@ -2907,26 +3012,26 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
       constexpr size_t kSmem128Tma = kStages * (128 * 64 + 128 * 64) + 64;  // 49,216 B (2 CTAs/SM!)
       if (d_sum3_part) {
         if (!g_attr_infer_128s_tma) {
-          cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, 16, true>,
+          cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, kGroup, true>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
           g_attr_infer_128s_tma = true;
         }
-        k_pearl_infer_2x2_tma<128, kStages, 16, true><<<grid, 128, kSmem128Tma, st>>>(
+        k_pearl_infer_2x2_tma<128, kStages, kGroup, true><<<grid, 128, kSmem128Tma, st>>>(
             tmap_a, tmap_b, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
             m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
             d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-            d_sum3_part, sum3_slot, d_dec_stats);
+            d_sum3_part, sum3_slot, d_dec_stats, d_out_1, split_n);
       } else {
         if (!g_attr_infer_128_tma) {
-          cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, 16, false>,
+          cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, kGroup, false>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
           g_attr_infer_128_tma = true;
         }
-        k_pearl_infer_2x2_tma<128, kStages, 16, false><<<grid, 128, kSmem128Tma, st>>>(
+        k_pearl_infer_2x2_tma<128, kStages, kGroup, false><<<grid, 128, kSmem128Tma, st>>>(
             tmap_a, tmap_b, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
             m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
             d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-            nullptr, 0, d_dec_stats);
+            nullptr, 0, d_dec_stats, d_out_1, split_n);
       }
       return;
     }
@@ -2934,26 +3039,26 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
   constexpr size_t kSmem128 = kStages * (128 * 64 + 128 * 64);  // 48 KB (2 CTAs/SM, peak 2x2 single-sync!)
   if (d_sum3_part) {
     if (!g_attr_infer_128s) {
-      cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, 16, true>,
+      cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, kGroup, true>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128);
       g_attr_infer_128s = true;
     }
-    k_pearl_infer_2x2<128, kStages, 16, true><<<grid, 128, kSmem128, st>>>(
+    k_pearl_infer_2x2<128, kStages, kGroup, true><<<grid, 128, kSmem128, st>>>(
         d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
         m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
         d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-        d_sum3_part, sum3_slot, d_dec_stats);
+        d_sum3_part, sum3_slot, d_dec_stats, d_out_1, split_n);
   } else {
     if (!g_attr_infer_128) {
-      cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, 16, false>,
+      cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, kGroup, false>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128);
       g_attr_infer_128 = true;
     }
-    k_pearl_infer_2x2<128, kStages, 16, false><<<grid, 128, kSmem128, st>>>(
+    k_pearl_infer_2x2<128, kStages, kGroup, false><<<grid, 128, kSmem128, st>>>(
         d_a_prime, d_b_prime, d_a_peel, d_b_peel, d_inv_alpha_a, d_inv_alpha_b, d_out,
         m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
         d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
-        nullptr, 0, d_dec_stats);
+        nullptr, 0, d_dec_stats, d_out_1, split_n);
   }
 }
 
@@ -2986,6 +3091,7 @@ void launch_decode_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime
 
 void warm_gemm_smem_attributes() {
   constexpr int kStages = 3;
+  constexpr int kGroup = 8;
   constexpr int kDecStages = 4;
   constexpr size_t kSmem64 = kStages * (64 * 64 + 128 * 64);
   constexpr size_t kSmem64Tma = kSmem64 + 64;
@@ -3000,28 +3106,28 @@ void warm_gemm_smem_attributes() {
   cudaFuncSetAttribute(k_pearl_mine_128x128x64_2x2_tma<kStages, 16>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
   g_attr_mine_v4_tma = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, 16, false>,
+  cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, kGroup, false>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64);
   g_attr_infer_64 = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, 16, true>,
+  cudaFuncSetAttribute(k_pearl_infer_2x2<64, kStages, kGroup, true>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64);
   g_attr_infer_64s = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, 16, false>,
+  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, kGroup, false>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64Tma);
   g_attr_infer_64_tma = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, 16, true>,
+  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<64, kStages, kGroup, true>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64Tma);
   g_attr_infer_64s_tma = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, 16, false>,
+  cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, kGroup, false>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128);
   g_attr_infer_128 = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, 16, true>,
+  cudaFuncSetAttribute(k_pearl_infer_2x2<128, kStages, kGroup, true>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128);
   g_attr_infer_128s = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, 16, false>,
+  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, kGroup, false>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
   g_attr_infer_128_tma = true;
-  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, 16, true>,
+  cudaFuncSetAttribute(k_pearl_infer_2x2_tma<128, kStages, kGroup, true>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
   g_attr_infer_128s_tma = true;
   cudaFuncSetAttribute(k_pearl_decode_16x128x64<kDecStages>,

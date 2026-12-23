@@ -236,8 +236,8 @@ void launch_mine_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
 // 11. Inference-fused SM121 FP8 NoisyGEMM (computes lottery + BF16 peel + unscale -> BF16 D!).
 //     D[m, n] = bf16((A' @ B'^T + A_peel @ B_peel^T) * inv_alpha_a[m] * inv_alpha_b[n])
 //     If d_sum3_part != nullptr, fuses + part[0] + part[1] + part[2] (with stride sum3_slot bf16 elems) into D_out!
-//     If d_out_1 != nullptr && split_n > 0 (split_n % 128 == 0), splits N-columns across two outputs:
-//       cols [0, split_n) -> d_out [m, split_n] and cols [split_n, n) -> d_out_1 [m, n - split_n].
+//     If d_out_1 != nullptr && split_n > 0 (split_n % 128 == 0), routes cols [0, split_n) -> d_out (stride split_n)
+//     and cols [split_n, n) -> d_out_1 (stride n - split_n) at CTA granularity with zero warp divergence.
 void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                              const __nv_bfloat16* d_a_peel, const __nv_bfloat16* d_b_peel,
                              const float* d_inv_alpha_a, const float* d_inv_alpha_b,
