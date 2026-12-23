@@ -41,11 +41,14 @@ struct alignas(64) HitRecord {
 };
 
 // GPU-updated decode mining counters (pinned mapped memory, safe inside captured CUDA graphs).
+// mine_disabled == 0 means decode PoUW mining is active (default after memset(0));
+// mine_disabled != 0 dynamically bypasses BLAKE3 Merkle/noise/lottery/hit/stats inside captured
+// CUDA graphs while still computing exact BF16 output Y!
 struct alignas(64) DecodeStats {
   uint64_t calls;
   uint64_t total_flops;  // exact FLOPs accumulated on GPU (divide by 1e12 for TFLOPs)
   uint32_t nonce;
-  uint32_t pad;
+  uint32_t mine_disabled;
 };
 
 // Precomputed per-ancestor B-side state (cached for up to 4 blocks!).
@@ -172,7 +175,8 @@ void launch_decode_prep_a_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_r
                               uint8_t* d_prime_out, float* d_inv_alpha_out, __nv_bfloat16* d_peel_out,
                               int m, int k, cudaStream_t st,
                               bool f_b_tiled_t = false,
-                              uint32_t* d_scratch_u32 = nullptr);
+                              uint32_t* d_scratch_u32 = nullptr,
+                              const DecodeStats* d_dec_stats = nullptr);
 
 // 6e. Fused RMSNorm + decode A-prep directly from BF16 input & norm weight (eliminates
 //     separate dsk::rmsnorm launch and o/oq/os DRAM round-trip on wq_b decode projections).
@@ -184,7 +188,8 @@ void launch_decode_prep_a_rmsnorm(const __nv_bfloat16* d_x_bf16, const __nv_bflo
                                   uint8_t* d_prime_out, float* d_inv_alpha_out, __nv_bfloat16* d_peel_out,
                                   int m, int k, cudaStream_t st,
                                   bool f_b_tiled_t = false,
-                                  uint32_t* d_scratch_u32 = nullptr);
+                                  uint32_t* d_scratch_u32 = nullptr,
+                                  const DecodeStats* d_dec_stats = nullptr);
 
 // 7. Derive HA, seed_A, noise_key_A, jackpot_key on GPU (1-thread kernel, zero host sync).
 void launch_finalize_a_keys(const uint32_t* d_root_codes8, const uint32_t* d_root_scales8,

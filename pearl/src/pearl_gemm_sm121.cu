@@ -486,6 +486,13 @@ __device__ __forceinline__ bool digest_le_bound(const uint32_t digest[8], const 
   return true;
 }
 
+__device__ __forceinline__ bool decode_mine_active(const DecodeStats* d_dec_stats) {
+  if (d_dec_stats == nullptr) return true;
+  uint32_t dis;
+  asm volatile("ld.global.cv.u32 %0, [%1];\n" : "=r"(dis) : "l"(&d_dec_stats->mine_disabled));
+  return dis == 0u;
+}
+
 __device__ __noinline__ void warp_copy_bytes(void* dst, const void* src, size_t nbytes, int lane) {
   size_t n16 = nbytes >> 4;
   uint4* d4 = reinterpret_cast<uint4*>(dst);
@@ -1890,8 +1897,11 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
   const uint32_t sa_base0 = smem_u32(sA) + uint32_t(sw64(wm + la_r, la_k));
   const uint32_t sb_base0 = smem_u32(sB) + uint32_t(sw64(wn + lb_n + lb_r, lb_k));
 
+  __shared__ uint32_t sMineOn;
+  if (tid == 0) sMineOn = decode_mine_active(d_dec_stats) ? 1u : 0u;
   cp_async_wait<STAGES - 2>();
   __syncthreads();
+  const bool mine_on = (sMineOn != 0u);
 
   int st = 0;
   int nst = STAGES - 1;
@@ -2016,58 +2026,60 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
   // 1) Parallel 4-lane-per-quad 4x128 Pearl V4 lottery fold & jackpot hash (100% bit-exact with zk-pow)
   const int g = lane >> 2;
   const int q = lane & 3;
-  fold_lottery_2x2_parallel<WARP_M_TILES>(acc, sMsg, wm, warp_n, g, q);
-  __syncthreads();
+  if (mine_on) {
+    fold_lottery_2x2_parallel<WARP_M_TILES>(acc, sMsg, wm, warp_n, g, q);
+    __syncthreads();
 
-  // Distribute all NUM_LT (16 or 32) lottery tiles across all 4 warps in parallel
-  {
-    constexpr int LT_PER_WARP = NUM_LT / 4;
-    const int lt_id = wid * LT_PER_WARP + lane;
-    bool local_hit = false;
-    uint32_t digest[8] = {};
-    int lt_row_base = row_cta + lt_id * 4;
-    bool in_bounds = (lane < LT_PER_WARP) && (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
-    if (in_bounds) {
-      uint32_t jp_key[8], bound[8], msg[16];
+    // Distribute all NUM_LT (16 or 32) lottery tiles across all 4 warps in parallel
+    {
+      constexpr int LT_PER_WARP = NUM_LT / 4;
+      const int lt_id = wid * LT_PER_WARP + lane;
+      bool local_hit = false;
+      uint32_t digest[8] = {};
+      int lt_row_base = row_cta + lt_id * 4;
+      bool in_bounds = (lane < LT_PER_WARP) && (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
+      if (in_bounds) {
+        uint32_t jp_key[8], bound[8], msg[16];
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        jp_key[i] = d_a_keys->jackpot_key[i];
-        bound[i] = d_bound8[i];
+        for (int i = 0; i < 8; ++i) {
+          jp_key[i] = d_a_keys->jackpot_key[i];
+          bound[i] = d_bound8[i];
+        }
+#pragma unroll
+        for (int w = 0; w < 16; ++w) msg[w] = sMsg[lt_id * 16 + w];
+        blake3_compress(jp_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, digest);
+        local_hit = digest_le_bound(digest, bound);
       }
-#pragma unroll
-      for (int w = 0; w < 16; ++w) msg[w] = sMsg[lt_id * 16 + w];
-      blake3_compress(jp_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, digest);
-      local_hit = digest_le_bound(digest, bound);
-    }
-    uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, local_hit);
-    if (hit_mask != 0u && d_hit != nullptr) {
-      int leader = __ffs(hit_mask) - 1;
-      int claimed = 0;
-      if (lane == leader) claimed = (atomicCAS(&d_hit->lock, 0u, 1u) == 0u) ? 1 : 0;
-      claimed = __shfl_sync(0xFFFFFFFFu, claimed, leader);
-      if (claimed) {
-        if (d_snap_a_codes && d_a_codes_src) {
-          warp_copy_bytes(d_snap_a_codes, d_a_codes_src, (size_t)m * (size_t)k, lane);
-        }
-        if (d_snap_a_scales && d_a_scales_src) {
-          warp_copy_bytes(d_snap_a_scales, d_a_scales_src, (size_t)m * (size_t)(k >> 3) * 2ull, lane);
-        }
-        __threadfence_system();
-        __syncwarp();
-        if (lane == leader) {
-          d_hit->m = (uint32_t)m; d_hit->n = (uint32_t)n; d_hit->k = (uint32_t)k;
-          d_hit->tile_row = (uint32_t)(lt_row_base / 4);
-          d_hit->tile_col = (uint32_t)tile_n;
-          d_hit->ltile_rows = 4u; d_hit->ltile_cols = 128u;
-          d_hit->nonce_id = nonce_id; d_hit->layer_id = layer_id;
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            d_hit->jackpot[i] = digest[i];
-            d_hit->hash_a[i] = d_a_keys->ha[i];
-            d_hit->hash_b[i] = d_hash_b8[i];
+      uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, local_hit);
+      if (hit_mask != 0u && d_hit != nullptr) {
+        int leader = __ffs(hit_mask) - 1;
+        int claimed = 0;
+        if (lane == leader) claimed = (atomicCAS(&d_hit->lock, 0u, 1u) == 0u) ? 1 : 0;
+        claimed = __shfl_sync(0xFFFFFFFFu, claimed, leader);
+        if (claimed) {
+          if (d_snap_a_codes && d_a_codes_src) {
+            warp_copy_bytes(d_snap_a_codes, d_a_codes_src, (size_t)m * (size_t)k, lane);
+          }
+          if (d_snap_a_scales && d_a_scales_src) {
+            warp_copy_bytes(d_snap_a_scales, d_a_scales_src, (size_t)m * (size_t)(k >> 3) * 2ull, lane);
           }
           __threadfence_system();
-          d_hit->found = 1u;
+          __syncwarp();
+          if (lane == leader) {
+            d_hit->m = (uint32_t)m; d_hit->n = (uint32_t)n; d_hit->k = (uint32_t)k;
+            d_hit->tile_row = (uint32_t)(lt_row_base / 4);
+            d_hit->tile_col = (uint32_t)tile_n;
+            d_hit->ltile_rows = 4u; d_hit->ltile_cols = 128u;
+            d_hit->nonce_id = nonce_id; d_hit->layer_id = layer_id;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              d_hit->jackpot[i] = digest[i];
+              d_hit->hash_a[i] = d_a_keys->ha[i];
+              d_hit->hash_b[i] = d_hash_b8[i];
+            }
+            __threadfence_system();
+            d_hit->found = 1u;
+          }
         }
       }
     }
@@ -2116,7 +2128,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
   store_bf162_epilogue<WARP_M_TILES, DO_SUM4>(
       acc, smem, sInvA, sInvB, D_out, D_out_1, split_n, sum3_part, sum3_slot,
       m, n, row_cta, col_cta, wm, wn, g, lane & 3, tid);
-  if (blockIdx.x == 0 && tid == 0 && d_dec_stats != nullptr) {
+  if (mine_on && blockIdx.x == 0 && tid == 0 && d_dec_stats != nullptr) {
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->calls), 1ull);
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->total_flops),
               2ull * (uint64_t)m * (uint64_t)n * (uint64_t)k);
@@ -2174,6 +2186,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
   uint8_t* sA = smem;
   uint8_t* sB = smem + STAGES * SA_BYTES;
   uint64_t* bars = reinterpret_cast<uint64_t*>(smem + STAGES * (SA_BYTES + SB_BYTES));
+  uint32_t* sMineOn = reinterpret_cast<uint32_t*>(bars + STAGES);
 
   if (wid == 0 && tma::elect_one_sync()) {
 #pragma unroll
@@ -2181,8 +2194,10 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
       tma::mbarrier_init(&bars[s], 1u);
     }
     tma::fence_mbarrier_init_release();
+    *sMineOn = decode_mine_active(d_dec_stats) ? 1u : 0u;
   }
   __syncthreads();
+  const bool mine_on = (*sMineOn != 0u);
 
   float acc[WARP_M_TILES][8][4];
 #pragma unroll
@@ -2331,58 +2346,60 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
   // 1) Parallel 4-lane-per-quad 4x128 Pearl V4 lottery fold & jackpot hash (100% bit-exact with zk-pow)
   const int g = lane >> 2;
   const int q = lane & 3;
-  fold_lottery_2x2_parallel<WARP_M_TILES>(acc, sMsg, wm, warp_n, g, q);
-  __syncthreads();
+  if (mine_on) {
+    fold_lottery_2x2_parallel<WARP_M_TILES>(acc, sMsg, wm, warp_n, g, q);
+    __syncthreads();
 
-  // Distribute all NUM_LT (16 or 32) lottery tiles across all 4 warps in parallel
-  {
-    constexpr int LT_PER_WARP = NUM_LT / 4;
-    const int lt_id = wid * LT_PER_WARP + lane;
-    bool local_hit = false;
-    uint32_t digest[8] = {};
-    int lt_row_base = row_cta + lt_id * 4;
-    bool in_bounds = (lane < LT_PER_WARP) && (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
-    if (in_bounds) {
-      uint32_t jp_key[8], bound[8], msg[16];
+    // Distribute all NUM_LT (16 or 32) lottery tiles across all 4 warps in parallel
+    {
+      constexpr int LT_PER_WARP = NUM_LT / 4;
+      const int lt_id = wid * LT_PER_WARP + lane;
+      bool local_hit = false;
+      uint32_t digest[8] = {};
+      int lt_row_base = row_cta + lt_id * 4;
+      bool in_bounds = (lane < LT_PER_WARP) && (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
+      if (in_bounds) {
+        uint32_t jp_key[8], bound[8], msg[16];
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        jp_key[i] = d_a_keys->jackpot_key[i];
-        bound[i] = d_bound8[i];
+        for (int i = 0; i < 8; ++i) {
+          jp_key[i] = d_a_keys->jackpot_key[i];
+          bound[i] = d_bound8[i];
+        }
+#pragma unroll
+        for (int w = 0; w < 16; ++w) msg[w] = sMsg[lt_id * 16 + w];
+        blake3_compress(jp_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, digest);
+        local_hit = digest_le_bound(digest, bound);
       }
-#pragma unroll
-      for (int w = 0; w < 16; ++w) msg[w] = sMsg[lt_id * 16 + w];
-      blake3_compress(jp_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, digest);
-      local_hit = digest_le_bound(digest, bound);
-    }
-    uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, local_hit);
-    if (hit_mask != 0u && d_hit != nullptr) {
-      int leader = __ffs(hit_mask) - 1;
-      int claimed = 0;
-      if (lane == leader) claimed = (atomicCAS(&d_hit->lock, 0u, 1u) == 0u) ? 1 : 0;
-      claimed = __shfl_sync(0xFFFFFFFFu, claimed, leader);
-      if (claimed) {
-        if (d_snap_a_codes && d_a_codes_src) {
-          warp_copy_bytes(d_snap_a_codes, d_a_codes_src, (size_t)m * (size_t)k, lane);
-        }
-        if (d_snap_a_scales && d_a_scales_src) {
-          warp_copy_bytes(d_snap_a_scales, d_a_scales_src, (size_t)m * (size_t)(k >> 3) * 2ull, lane);
-        }
-        __threadfence_system();
-        __syncwarp();
-        if (lane == leader) {
-          d_hit->m = (uint32_t)m; d_hit->n = (uint32_t)n; d_hit->k = (uint32_t)k;
-          d_hit->tile_row = (uint32_t)(lt_row_base / 4);
-          d_hit->tile_col = (uint32_t)tile_n;
-          d_hit->ltile_rows = 4u; d_hit->ltile_cols = 128u;
-          d_hit->nonce_id = nonce_id; d_hit->layer_id = layer_id;
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            d_hit->jackpot[i] = digest[i];
-            d_hit->hash_a[i] = d_a_keys->ha[i];
-            d_hit->hash_b[i] = d_hash_b8[i];
+      uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, local_hit);
+      if (hit_mask != 0u && d_hit != nullptr) {
+        int leader = __ffs(hit_mask) - 1;
+        int claimed = 0;
+        if (lane == leader) claimed = (atomicCAS(&d_hit->lock, 0u, 1u) == 0u) ? 1 : 0;
+        claimed = __shfl_sync(0xFFFFFFFFu, claimed, leader);
+        if (claimed) {
+          if (d_snap_a_codes && d_a_codes_src) {
+            warp_copy_bytes(d_snap_a_codes, d_a_codes_src, (size_t)m * (size_t)k, lane);
+          }
+          if (d_snap_a_scales && d_a_scales_src) {
+            warp_copy_bytes(d_snap_a_scales, d_a_scales_src, (size_t)m * (size_t)(k >> 3) * 2ull, lane);
           }
           __threadfence_system();
-          d_hit->found = 1u;
+          __syncwarp();
+          if (lane == leader) {
+            d_hit->m = (uint32_t)m; d_hit->n = (uint32_t)n; d_hit->k = (uint32_t)k;
+            d_hit->tile_row = (uint32_t)(lt_row_base / 4);
+            d_hit->tile_col = (uint32_t)tile_n;
+            d_hit->ltile_rows = 4u; d_hit->ltile_cols = 128u;
+            d_hit->nonce_id = nonce_id; d_hit->layer_id = layer_id;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              d_hit->jackpot[i] = digest[i];
+              d_hit->hash_a[i] = d_a_keys->ha[i];
+              d_hit->hash_b[i] = d_hash_b8[i];
+            }
+            __threadfence_system();
+            d_hit->found = 1u;
+          }
         }
       }
     }
@@ -2431,7 +2448,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
   store_bf162_epilogue<WARP_M_TILES, DO_SUM4>(
       acc, smem, sInvA, sInvB, D_out, D_out_1, split_n, sum3_part, sum3_slot,
       m, n, row_cta, col_cta, wm, wn, g, lane & 3, tid);
-  if (blockIdx.x == 0 && tid == 0 && d_dec_stats != nullptr) {
+  if (mine_on && blockIdx.x == 0 && tid == 0 && d_dec_stats != nullptr) {
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->calls), 1ull);
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->total_flops),
               2ull * (uint64_t)m * (uint64_t)n * (uint64_t)k);
@@ -2568,6 +2585,9 @@ __global__ __launch_bounds__(128, 2) void k_pearl_decode_16x128x64(
   // Wait for k_decode_prep_a_impl to finish writing A, A_peel, inv_alpha_a, d_a_keys
   gemm_pdl_wait();
 
+  __shared__ uint32_t sMineOn;
+  if (tid == 0) sMineOn = decode_mine_active(d_dec_stats) ? 1u : 0u;
+
   // Load initial A stages (3 KB total, 100% L2-hot from k_decode_prep_a_impl!) directly into SMEM
   // WITHOUT adding a cp.async group so B[1..STAGES-2] keep streaming asynchronously in flight!
   if (tid < 64) {
@@ -2586,6 +2606,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_decode_16x128x64(
   // Wait ONLY for stage-0 B (oldest of STAGES-1 pending groups), leaving B[1..STAGES-2] in flight!
   cp_async_wait<STAGES - 2>();
   __syncthreads();
+  const bool mine_on = (sMineOn != 0u);
 
   for (int kt = 0; kt < n_k64; ++kt) {
     const int st = kt % STAGES;
@@ -2666,80 +2687,82 @@ __global__ __launch_bounds__(128, 2) void k_pearl_decode_16x128x64(
   // 1) Exact 4x128 Pearl V4 lottery fold — ZERO quad_transpose, skips rh=1 when m<=8!
   const int quad_base = lane & ~3;
   const bool hi_rows = (m > 8);
-  auto fold_32 = [&](int c0_idx, int c1_idx) -> uint32_t {
-    uint32_t folded = 0u;
+  if (mine_on) {
+    auto fold_32 = [&](int c0_idx, int c1_idx) -> uint32_t {
+      uint32_t folded = 0u;
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni) {
-      uint32_t a0 = __float_as_uint(acc[ni][c0_idx]);
-      uint32_t a1 = __float_as_uint(acc[ni][c1_idx]);
+      for (int ni = 0; ni < 4; ++ni) {
+        uint32_t a0 = __float_as_uint(acc[ni][c0_idx]);
+        uint32_t a1 = __float_as_uint(acc[ni][c1_idx]);
 #pragma unroll
-      for (int ql = 0; ql < 4; ++ql) {
-        uint32_t v0 = __shfl_sync(0xFFFFFFFFu, a0, quad_base + ql);
-        uint32_t v1 = __shfl_sync(0xFFFFFFFFu, a1, quad_base + ql);
-        folded = fold_word(folded, v0);
-        folded = fold_word(folded, v1);
+        for (int ql = 0; ql < 4; ++ql) {
+          uint32_t v0 = __shfl_sync(0xFFFFFFFFu, a0, quad_base + ql);
+          uint32_t v1 = __shfl_sync(0xFFFFFFFFu, a1, quad_base + ql);
+          folded = fold_word(folded, v0);
+          folded = fold_word(folded, v1);
+        }
+      }
+      return folded;
+    };
+    {
+      uint32_t f0 = fold_32(0, 1);
+      if (t == 0) sMsg[(g >> 2) * 16 + (g & 3) * 4 + wid] = f0;
+      if (hi_rows) {
+        uint32_t f1 = fold_32(2, 3);
+        if (t == 0) sMsg[(2 + (g >> 2)) * 16 + (g & 3) * 4 + wid] = f1;
       }
     }
-    return folded;
-  };
-  {
-    uint32_t f0 = fold_32(0, 1);
-    if (t == 0) sMsg[(g >> 2) * 16 + (g & 3) * 4 + wid] = f0;
-    if (hi_rows) {
-      uint32_t f1 = fold_32(2, 3);
-      if (t == 0) sMsg[(2 + (g >> 2)) * 16 + (g & 3) * 4 + wid] = f1;
-    }
-  }
-  __syncthreads();
+    __syncthreads();
 
-  if (wid == 0) {
-    uint32_t jp_key[8], bound[8];
+    if (wid == 0) {
+      uint32_t jp_key[8], bound[8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      jp_key[i] = d_a_keys->jackpot_key[i];
-      bound[i] = d_bound8[i];
-    }
-    bool local_hit = false;
-    uint32_t digest[8] = {};
-    int lt_row_base = lane * 4;
-    bool in_bounds = (lane < 4) && (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
-    if (in_bounds) {
-      uint32_t msg[16];
+      for (int i = 0; i < 8; ++i) {
+        jp_key[i] = d_a_keys->jackpot_key[i];
+        bound[i] = d_bound8[i];
+      }
+      bool local_hit = false;
+      uint32_t digest[8] = {};
+      int lt_row_base = lane * 4;
+      bool in_bounds = (lane < 4) && (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
+      if (in_bounds) {
+        uint32_t msg[16];
 #pragma unroll
-      for (int w = 0; w < 16; ++w) msg[w] = sMsg[lane * 16 + w];
-      blake3_compress(jp_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, digest);
-      local_hit = digest_le_bound(digest, bound);
-    }
-    uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, local_hit);
-    if (hit_mask != 0u && d_hit != nullptr) {
-      int leader = __ffs(hit_mask) - 1;
-      int claimed = 0;
-      if (lane == leader) claimed = (atomicCAS(&d_hit->lock, 0u, 1u) == 0u) ? 1 : 0;
-      claimed = __shfl_sync(0xFFFFFFFFu, claimed, leader);
-      if (claimed) {
-        if (d_snap_a_codes && d_a_codes_src) {
-          warp_copy_bytes(d_snap_a_codes, d_a_codes_src, (size_t)m * (size_t)k, lane);
-        }
-        if (d_snap_a_scales && d_a_scales_src) {
-          warp_copy_bytes(d_snap_a_scales, d_a_scales_src, (size_t)m * (size_t)(k >> 3) * 2ull, lane);
-        }
-        __threadfence_system();
-        __syncwarp();
-        if (lane == leader) {
-          uint32_t nid = d_dec_stats ? atomicAdd(&d_dec_stats->nonce, 1u) : 0u;
-          d_hit->m = (uint32_t)m; d_hit->n = (uint32_t)n; d_hit->k = (uint32_t)k;
-          d_hit->tile_row = (uint32_t)(lt_row_base / 4);
-          d_hit->tile_col = (uint32_t)tile_n;
-          d_hit->ltile_rows = 4u; d_hit->ltile_cols = 128u;
-          d_hit->nonce_id = nid; d_hit->layer_id = layer_id;
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            d_hit->jackpot[i] = digest[i];
-            d_hit->hash_a[i] = d_a_keys->ha[i];
-            d_hit->hash_b[i] = d_hash_b8[i];
+        for (int w = 0; w < 16; ++w) msg[w] = sMsg[lane * 16 + w];
+        blake3_compress(jp_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, digest);
+        local_hit = digest_le_bound(digest, bound);
+      }
+      uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, local_hit);
+      if (hit_mask != 0u && d_hit != nullptr) {
+        int leader = __ffs(hit_mask) - 1;
+        int claimed = 0;
+        if (lane == leader) claimed = (atomicCAS(&d_hit->lock, 0u, 1u) == 0u) ? 1 : 0;
+        claimed = __shfl_sync(0xFFFFFFFFu, claimed, leader);
+        if (claimed) {
+          if (d_snap_a_codes && d_a_codes_src) {
+            warp_copy_bytes(d_snap_a_codes, d_a_codes_src, (size_t)m * (size_t)k, lane);
+          }
+          if (d_snap_a_scales && d_a_scales_src) {
+            warp_copy_bytes(d_snap_a_scales, d_a_scales_src, (size_t)m * (size_t)(k >> 3) * 2ull, lane);
           }
           __threadfence_system();
-          d_hit->found = 1u;
+          __syncwarp();
+          if (lane == leader) {
+            uint32_t nid = d_dec_stats ? atomicAdd(&d_dec_stats->nonce, 1u) : 0u;
+            d_hit->m = (uint32_t)m; d_hit->n = (uint32_t)n; d_hit->k = (uint32_t)k;
+            d_hit->tile_row = (uint32_t)(lt_row_base / 4);
+            d_hit->tile_col = (uint32_t)tile_n;
+            d_hit->ltile_rows = 4u; d_hit->ltile_cols = 128u;
+            d_hit->nonce_id = nid; d_hit->layer_id = layer_id;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              d_hit->jackpot[i] = digest[i];
+              d_hit->hash_a[i] = d_a_keys->ha[i];
+              d_hit->hash_b[i] = d_hash_b8[i];
+            }
+            __threadfence_system();
+            d_hit->found = 1u;
+          }
         }
       }
     }
@@ -2788,7 +2811,7 @@ __global__ __launch_bounds__(128, 2) void k_pearl_decode_16x128x64(
     }
   }
 
-  if (blockIdx.x == 0 && tid == 0 && d_dec_stats != nullptr) {
+  if (mine_on && blockIdx.x == 0 && tid == 0 && d_dec_stats != nullptr) {
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->calls), 1ull);
     atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->total_flops),
               2ull * (uint64_t)m * (uint64_t)n * (uint64_t)k);

@@ -386,6 +386,8 @@ struct PearlRuntime::Impl {
   std::atomic<bool> stop_flag{false};
   std::atomic<double> idle_watts_cap{20.0};
   std::atomic<double> idle_power_pct{20.0};
+  std::atomic<bool> infer_mine_enabled{true};
+  double last_ctl_poll_s = 0.0;
 
   mutable std::mutex job_mu;
   GatewayJob cur_job;
@@ -555,6 +557,7 @@ struct PearlRuntime::Impl {
 
   explicit Impl(const RuntimeConfig& c) : cfg(c) {
     set_power_pct(c.idle_power_pct);
+    infer_mine_enabled.store(c.infer_mine, std::memory_order_relaxed);
     idle_nonce = 1ull + uint64_t(c.rank) * 0x100000000ull + uint64_t(std::chrono::steady_clock::now().time_since_epoch().count() & 0xFFFFFFull);
   }
 
@@ -582,6 +585,42 @@ struct PearlRuntime::Impl {
       set_power_pct(0.0);
     } else {
       set_power_pct(std::clamp(100.0 * watts / cfg.max_power_w, 0.0, 100.0));
+    }
+  }
+
+  bool set_infer_mine_enabled(bool enabled) {
+    bool prev = infer_mine_enabled.exchange(enabled, std::memory_order_acq_rel);
+    if (h_dec_stats) {
+      __atomic_store_n(&h_dec_stats->mine_disabled, enabled ? 0u : 1u, __ATOMIC_RELEASE);
+    }
+    if (prev != enabled) {
+      std::printf("pearl[rank %d]: live inference mining toggled %s (layers=%zu)\n",
+                  cfg.rank, enabled ? "ON" : "OFF",
+                  layers_count.load(std::memory_order_relaxed));
+      return true;
+    }
+    return false;
+  }
+
+  void poll_infer_mine_ctl(double tnow) {
+    if (cfg.stats_dir.empty() || (tnow - last_ctl_poll_s) < 0.5) return;
+    last_ctl_poll_s = tnow;
+    const std::string p = cfg.stats_dir + "/pearl_infer_mine";
+    if (FILE* f = std::fopen(p.c_str(), "r")) {
+      char buf[32] = {};
+      if (std::fgets(buf, sizeof(buf), f)) {
+        const char* s = buf;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+        if (*s != '\0') {
+          bool on = !(s[0] == '0' || s[0] == 'f' || s[0] == 'F' ||
+                      std::strncmp(s, "off", 3) == 0 || std::strncmp(s, "OFF", 3) == 0);
+          if (set_infer_mine_enabled(on)) {
+            last_stats_write_s = tnow;
+            write_stats_json();
+          }
+        }
+      }
+      std::fclose(f);
     }
   }
 
@@ -679,6 +718,7 @@ struct PearlRuntime::Impl {
             "\"idle_power_pct\":%.1f,\"idle_watts_cap\":%.2f,\"idle_duty\":%.4f,"
             "\"thermal_throttled\":%s,\"job_age_s\":%.1f,"
             "\"hits_found\":%llu,\"proofs_submitted\":%llu,\"proofs_accepted\":%llu,\"proofs_rejected\":%llu,"
+            "\"infer_mine_enabled\":%s,\"infer_layers_registered\":%u,"
             "\"infer_gateway_connected\":%s,\"infer_network\":\"%s\",\"infer_cert_version\":%u,"
             "\"infer_proofs_submitted\":%llu,\"infer_proofs_accepted\":%llu,\"infer_proofs_rejected\":%llu}\n",
             cfg.rank, unix_ts, st.gateway_connected ? "true" : "false", st.cert_version,
@@ -694,6 +734,7 @@ struct PearlRuntime::Impl {
             st.thermal_throttled ? "true" : "false", st.job_age_s,
             (unsigned long long)st.hits_found, (unsigned long long)st.proofs_submitted,
             (unsigned long long)st.proofs_accepted, (unsigned long long)st.proofs_rejected,
+            st.infer_mine_enabled ? "true" : "false", st.infer_layers_registered,
             st.infer_gateway_connected ? "true" : "false", st.infer_network.c_str(), st.infer_cert_version,
             (unsigned long long)st.infer_proofs_submitted, (unsigned long long)st.infer_proofs_accepted,
             (unsigned long long)st.infer_proofs_rejected);
@@ -817,12 +858,14 @@ struct PearlRuntime::Impl {
       }
       double tnow = now_s();
       sync_infer_activity_ts(tnow);
+      poll_infer_mine_ctl(tnow);
       if (tnow - last_stats_write_s >= 2.0) {
         last_stats_write_s = tnow;
         write_stats_json();
       }
 
-      if (cfg.infer_mine) {
+      const bool infer_on = infer_mine_enabled.load(std::memory_order_acquire);
+      if (cfg.infer_mine && infer_on) {
         drain_infer_hit_bg();
       }
       poll_one_gateway(fd, cfg.gateway_addr, req_id, cur_job, gw_connected);
@@ -833,7 +876,7 @@ struct PearlRuntime::Impl {
         poll_one_gateway(infer_fd, cfg.infer_gateway_addr, req_id, infer_job, infer_gw_connected);
       }
 
-      if (cfg.infer_mine) {
+      if (cfg.infer_mine && infer_mine_enabled.load(std::memory_order_acquire)) {
         drain_infer_hit_bg();
         sync_active_infer_job_bg();
         prepare_infer_layers_bg();
@@ -841,8 +884,11 @@ struct PearlRuntime::Impl {
 
       int sleeps = (fd < 0 && infer_fd < 0) ? 20 : 4;
       for (int i = 0; i < sleeps && !stop_flag.load(); ++i) {
-        sync_infer_activity_ts(now_s());
-        if (cfg.infer_mine && h_fhit && __atomic_load_n(&h_fhit->found, __ATOMIC_ACQUIRE) != 0) {
+        double ts_i = now_s();
+        sync_infer_activity_ts(ts_i);
+        poll_infer_mine_ctl(ts_i);
+        if (cfg.infer_mine && infer_mine_enabled.load(std::memory_order_acquire) &&
+            h_fhit && __atomic_load_n(&h_fhit->found, __ATOMIC_ACQUIRE) != 0) {
           drain_infer_hit_bg();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1448,6 +1494,7 @@ struct PearlRuntime::Impl {
       }
       PEARL_CUDA_CHECK(cudaHostAlloc(&h_dec_stats, sizeof(DecodeStats), cudaHostAllocMapped));
       std::memset(h_dec_stats, 0, sizeof(DecodeStats));
+      h_dec_stats->mine_disabled = infer_mine_enabled.load(std::memory_order_acquire) ? 0u : 1u;
       PEARL_CUDA_CHECK(cudaHostGetDevicePointer(&d_dec_stats, h_dec_stats, 0));
 
       // Dedicated non-blocking 2-stream ping-pong inference A-prep stream & lightweight events
@@ -1902,7 +1949,7 @@ struct PearlRuntime::Impl {
                            __nv_bfloat16* d_out_1 = nullptr, int split_n = 0,
                            bool is_prefill = true) {
     // STRICTLY ZERO-SYNC, ZERO-ALLOC, ZERO-LOCK, ZERO-SYSCALL HOT PATH!
-    if (!cfg.enabled || !cfg.infer_mine || !d_fa_codes[0]) return false;
+    if (!cfg.enabled || !cfg.infer_mine || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0]) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
     if (handle < 0 || (size_t)handle >= n_layers) return false;
     const int min_m = is_prefill ? cfg.infer_min_m : 4;
@@ -1972,7 +2019,7 @@ struct PearlRuntime::Impl {
     if (count == 1) {
       return try_infer_gemm_impl(handles[0], nullptr, d_x_fp8, d_x_ue8m0, d_outs[0], m, st, false);
     }
-    if (!cfg.enabled || !cfg.infer_mine || !d_fa_codes[0]) return false;
+    if (!cfg.enabled || !cfg.infer_mine || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0]) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
     if (m < cfg.infer_min_m || (m % 4) != 0) return false;
 
@@ -2095,7 +2142,7 @@ struct PearlRuntime::Impl {
       return try_infer_gemm_impl(slices[0].handle, nullptr, slices[0].d_x_fp8, slices[0].d_x_ue8m0,
                                  slices[0].d_out_bf16, m, st, false, slices[0].d_sum3_part, slices[0].sum3_slot);
     }
-    if (!cfg.enabled || !cfg.infer_mine || !d_fa_codes[0]) return false;
+    if (!cfg.enabled || !cfg.infer_mine || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0]) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
     if (m < cfg.infer_min_m || (m % 4) != 0) return false;
 
@@ -2243,7 +2290,7 @@ struct PearlRuntime::Impl {
                                  __nv_bfloat16* d_out_0, __nv_bfloat16* d_out_1,
                                  int split_n, int m, int n, int k, cudaStream_t st,
                                  bool is_prefill = true) {
-    if (!cfg.enabled || !cfg.infer_mine || !d_fa_codes[0]) return false;
+    if (!cfg.enabled || !cfg.infer_mine || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0]) return false;
     if (!d_a_fp8 || !d_a_ue8m0 || !d_out_0 || !d_out_1) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
     if (handle < 0 || (size_t)handle >= n_layers) return false;
@@ -2266,7 +2313,7 @@ struct PearlRuntime::Impl {
                                  int m, cudaStream_t st) {
     // STRICTLY ZERO-SYNC, ZERO-ALLOC, ZERO-LOCK HOT PATH: runs concatenated [w1; w3] Pearl V4 GEMM + SwiGLU + act_quant!
     // When m > max_chunk (nchunks >= 2), pipelines chunk ci+1 A-prep on infer_prep_st with chunk ci GEMM+SwiGLU on st!
-    if (!cfg.enabled || !cfg.infer_mine || !d_fa_codes[0]) return false;
+    if (!cfg.enabled || !cfg.infer_mine || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0]) return false;
     if (!d_x_fp8 || !d_x_ue8m0 || !d_tmp_bf16 || !d_hq || !d_hs) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
     if (handle < 0 || (size_t)handle >= n_layers) return false;
@@ -2400,7 +2447,7 @@ struct PearlRuntime::Impl {
   bool try_decode_gemm_fp8(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
                            __nv_bfloat16* d_out_bf16, int m, cudaStream_t st) {
     // 100% CUDA-GRAPH-CAPTURABLE: zero host memcpy, zero mutexes, zero allocs, zero syncs, zero syscalls!
-    if (!cfg.enabled || !cfg.infer_mine || !cfg.infer_decode || !d_fa_codes[0] || !d_dec_ka) return false;
+    if (!cfg.enabled || !cfg.infer_mine || !cfg.infer_decode || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0] || !d_dec_ka) return false;
     if (!dec_job_ready.load(std::memory_order_acquire)) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
     if (handle < 0 || (size_t)handle >= n_layers) return false;
@@ -2427,7 +2474,7 @@ struct PearlRuntime::Impl {
       launch_decode_prep_a_fp8(d_x_fp8, d_x_ue8m0, d_fa_codes[0], d_fa_scales[0],
                                d_dec_ka, L->d_seed_b, L->d_f_a, use_fb_t ? L->d_f_b_t : L->d_f_b,
                                d_fak[0], d_fa_prime[0], d_fa_inva[0], d_fa_peel[0], m, k, st,
-                               use_fb_t, d_fscr[0]);
+                               use_fb_t, d_fscr[0], d_dec_stats);
       launch_decode_gemm_sm121(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel,
                                d_fa_inva[0], L->d_inv_alpha_b, d_out_bf16, m, n, k,
                                d_fak[0], L->d_hb, d_bnd, uint32_t(handle), h_fhit,
@@ -2453,7 +2500,7 @@ struct PearlRuntime::Impl {
   bool try_decode_gemm_rmsnorm(int handle, const __nv_bfloat16* d_x_bf16, const __nv_bfloat16* d_norm_w, float eps,
                                __nv_bfloat16* d_out_bf16, int m, cudaStream_t st) {
     // 100% CUDA-GRAPH-CAPTURABLE: fuses RMSNorm + A-prep + PDL -> decode GEMM (zero rmsnorm launch/DRAM round-trip!).
-    if (!cfg.enabled || !cfg.infer_mine || !cfg.infer_decode || !d_fa_codes[0] || !d_dec_ka) return false;
+    if (!cfg.enabled || !cfg.infer_mine || !cfg.infer_decode || !infer_mine_enabled.load(std::memory_order_relaxed) || !d_fa_codes[0] || !d_dec_ka) return false;
     if (!d_x_bf16 || !d_norm_w || !dec_job_ready.load(std::memory_order_acquire)) return false;
     const size_t n_layers = layers_count.load(std::memory_order_acquire);
     if (handle < 0 || (size_t)handle >= n_layers) return false;
@@ -2477,7 +2524,7 @@ struct PearlRuntime::Impl {
     launch_decode_prep_a_rmsnorm(d_x_bf16, d_norm_w, eps, d_fa_codes[0], d_fa_scales[0],
                                  d_dec_ka, L->d_seed_b, L->d_f_a, use_fb_t ? L->d_f_b_t : L->d_f_b,
                                  d_fak[0], d_fa_prime[0], d_fa_inva[0], d_fa_peel[0], m, k, st,
-                                 use_fb_t, d_fscr[0]);
+                                 use_fb_t, d_fscr[0], d_dec_stats);
     launch_decode_gemm_sm121(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel,
                              d_fa_inva[0], L->d_inv_alpha_b, d_out_bf16, m, n, k,
                              d_fak[0], L->d_hb, d_bnd, uint32_t(handle), h_fhit,
@@ -2536,6 +2583,8 @@ struct PearlRuntime::Impl {
     s.idle_power_pct = idle_power_pct.load(std::memory_order_relaxed);
     s.max_power_w = cfg.max_power_w;
     s.thermal_throttled = thermal_throttled.load(std::memory_order_relaxed);
+    s.infer_mine_enabled = cfg.enabled && infer_mine_enabled.load(std::memory_order_relaxed);
+    s.infer_layers_registered = static_cast<uint32_t>(layers_count.load(std::memory_order_relaxed));
     std::lock_guard<std::mutex> lk(job_mu);
     s.gateway_connected = gw_connected;
     s.cert_version = cur_job.valid ? cur_job.cert_version : 0;
@@ -2611,7 +2660,10 @@ bool PearlRuntime::try_decode_gemm_rmsnorm(int handle, const __nv_bfloat16* d_x_
 }
 void PearlRuntime::touch_active() { impl_->touch_active(); }
 bool PearlRuntime::wait_initial_ready(double timeout_s) { return impl_->wait_initial_ready(timeout_s); }
-bool PearlRuntime::decode_enabled() const { return impl_->cfg.enabled && impl_->cfg.infer_mine && impl_->cfg.infer_decode; }
+bool PearlRuntime::decode_enabled() const {
+  return impl_->cfg.enabled && impl_->cfg.infer_mine && impl_->cfg.infer_decode &&
+         impl_->infer_mine_enabled.load(std::memory_order_relaxed);
+}
 bool PearlRuntime::has_job() const {
   std::lock_guard<std::mutex> lk(impl_->job_mu);
   if (!impl_->cur_job.valid) return false;
@@ -2622,5 +2674,9 @@ bool PearlRuntime::has_job() const {
 MiningStats PearlRuntime::stats() const { return impl_->stats(); }
 void PearlRuntime::set_idle_power_pct(double pct) { impl_->set_power_pct(pct); }
 void PearlRuntime::set_idle_watts(double watts) { impl_->set_watts(watts); }
+void PearlRuntime::set_infer_mine_enabled(bool enabled) { impl_->set_infer_mine_enabled(enabled); }
+bool PearlRuntime::infer_mine_enabled() const {
+  return impl_->cfg.enabled && impl_->infer_mine_enabled.load(std::memory_order_relaxed);
+}
 
 }  // namespace pearl

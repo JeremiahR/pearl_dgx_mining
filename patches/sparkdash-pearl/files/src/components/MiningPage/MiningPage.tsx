@@ -3,6 +3,7 @@ import type { Settings, SparkSnapshot } from "../../api/types";
 import { usePearlAnonymize } from "../../hooks/usePearlAnonymize";
 import {
   fetchPearlStatus,
+  setInferenceMining,
   updatePearlIdlePct,
   updatePearlProfile,
   type PearlBucket5m,
@@ -193,6 +194,8 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
   const [error, setError] = useState<string | null>(null);
   const [draftPct, setDraftPct] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
+  const [inferSaving, setInferSaving] = useState(false);
+  const [optimisticInfer, setOptimisticInfer] = useState<boolean | null>(null);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [chartMode, setChartMode] = useState<"5m" | "live">("5m");
   const { anonymize, toggle: toggleAnonymize } = usePearlAnonymize(true);
@@ -248,6 +251,33 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
       setSaving(false);
     }
   }, []);
+
+  const liveInferEnabled = status?.infer_mine ?? status?.inference?.enabled ?? true;
+  const inferEnabled = optimisticInfer ?? liveInferEnabled;
+
+  const toggleInferMine = useCallback(async () => {
+    const next = !inferEnabled;
+    setOptimisticInfer(next);
+    setInferSaving(true);
+    setSaveMsg(null);
+    setError(null);
+    try {
+      const updated = await setInferenceMining(next);
+      setStatus(updated);
+      setOptimisticInfer(null);
+      setSaveMsg(
+        next
+          ? "Inference Mining ON across all 4 Sparks (prefill + decode PoUW active)"
+          : "Inference Mining OFF across all 4 Sparks (prefill 0% overhead; decode PoUW bypassed live)"
+      );
+      setTimeout(() => setSaveMsg(null), 4000);
+    } catch (err) {
+      setOptimisticInfer(null);
+      setError(err instanceof Error ? err.message : "Failed to toggle inference mining");
+    } finally {
+      setInferSaving(false);
+    }
+  }, [inferEnabled]);
 
   const kwhRate = status?.earnings.energyPricePerKwh ?? settings?.energyPricePerKwh ?? 0.145;
   const idleLabel = status?.labels?.idle ?? (status?.protocol === "v4-fp8" ? "mainnet-fp8 (idle)" : "mainnet-int7");
@@ -343,8 +373,12 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
                 {status?.active ? `● ${idleLabel}` : `○ ${idleLabel} off`}
               </span>
             )}
-            <span className={`pm-badge ${inferOnline ? "pm-badge--live" : "pm-badge--paused"}`}>
-              {inferOnline ? `● ${inferLabel}` : `○ ${inferLabel} standby`}
+            <span className={`pm-badge ${inferEnabled && inferOnline ? "pm-badge--live" : "pm-badge--paused"}`}>
+              {!inferEnabled
+                ? `○ ${inferLabel} off`
+                : inferOnline
+                  ? `● ${inferLabel}`
+                  : `○ ${inferLabel} standby`}
             </span>
             {status?.market.prlPriceUsd ? (
               <span>
@@ -631,6 +665,36 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
               </div>
             </div>
           ) : null}
+
+          <div className="pm-infer-row">
+            <div className="pm-infer-info">
+              <div className="pm-infer-title">
+                <span>Inference Mining ({inferLabel})</span>
+                <span className={`pm-badge ${inferEnabled ? "pm-badge--live" : "pm-badge--paused"}`}>
+                  {inferEnabled ? "ON" : "OFF"}
+                </span>
+              </div>
+              <div className="pm-infer-note">
+                Zero-restart toggle across spark-1..4: prefill bypasses Pearl immediately (0% overhead); captured decode graphs bypass PoUW hashing/lottery live (restart cluster for stock decode GEMV).
+              </div>
+              {inferEnabled && status?.inference?.layersRegistered === 0 ? (
+                <div className="pm-infer-note pm-infer-note--warn">
+                  Engine started with PEARL_INFER_MINE=0 (0 FP8 layers registered) — restart cluster to activate inference mining.
+                </div>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              disabled={inferSaving}
+              aria-pressed={inferEnabled}
+              className={`pm-infer-toggle ${inferEnabled ? "is-on" : "is-off"}`}
+              onClick={() => void toggleInferMine()}
+              title="Toggle FP8 inference PoUW across all 4 Sparks without restarting the engine"
+            >
+              <span className="pm-infer-toggle__dot" aria-hidden="true" />
+              <span>{inferSaving ? "Applying…" : `Inference Mining: ${inferEnabled ? "ON" : "OFF"}`}</span>
+            </button>
+          </div>
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, color: "var(--color-muted)", flexWrap: "wrap", gap: 6 }}>
             <span>

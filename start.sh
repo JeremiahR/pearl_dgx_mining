@@ -71,6 +71,24 @@ else
   PEARL_IDLE_POWER_PCT="$(cat "$HOME/dsgb10/service/run/pearl_idle_pct" | tr -d '[:space:]')"
 fi
 
+# Preserve existing live pearl_infer_mine if already set by sparkDash/pearl-ctl.sh, else seed default
+if [[ ! -f "$HOME/dsgb10/service/run/pearl_infer_mine" ]]; then
+  echo "${PEARL_INFER_MINE}" > "$HOME/dsgb10/service/run/pearl_infer_mine"
+else
+  PEARL_INFER_MINE="$(cat "$HOME/dsgb10/service/run/pearl_infer_mine" | tr -d '[:space:]')"
+fi
+
+# Best-effort propagation of pearl_infer_mine to peer Sparks so all 4 ranks stay coherent
+_local_host="$(hostname -s 2>/dev/null || hostname)"
+for _h in ${PEARL_CLUSTER_HOSTS:-spark-1 spark-2 spark-3 spark-4}; do
+  if [[ "${_h}" != "${_local_host}" ]]; then
+    ssh -o ConnectTimeout=2 -o BatchMode=yes "${_h}" \
+      "mkdir -p ~/dsgb10/service/run && printf '%s\n' '${PEARL_INFER_MINE}' > ~/dsgb10/service/run/pearl_infer_mine.tmp && mv -f ~/dsgb10/service/run/pearl_infer_mine.tmp ~/dsgb10/service/run/pearl_infer_mine" \
+      >/dev/null 2>&1 &
+  fi
+done
+wait || true
+
 PEARL_SETENV_ARGS=(
   --setenv "PEARL_ENABLE=${PEARL_ENABLE}"
   --setenv "PEARL_NETWORK=${PEARL_NETWORK}"

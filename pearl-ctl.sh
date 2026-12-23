@@ -5,6 +5,7 @@
 #   ./pearl-ctl.sh profile <off|low|med|high>  # Turnkey thermal-aware idle preset (med = Recommended)
 #   ./pearl-ctl.sh pct <0-100>                 # Live-adjust exact idle power % (e.g. 0, 20, 45, 100)
 #   ./pearl-ctl.sh watts <W|max|0>             # Live-adjust idle energy threshold in Watts/Spark
+#   ./pearl-ctl.sh infer <on|off>              # Live-toggle FP8 inference PoUW across all 4 Sparks (zero restart)
 #   ./pearl-ctl.sh watchdog                    # Show live 4-Spark thermal & self-healing watchdog status
 #   ./pearl-ctl.sh network <mainnet|testnet2>  # Switch network and restart cluster
 #   ./pearl-ctl.sh status                      # Show live mining & cluster status
@@ -14,7 +15,9 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RUN_DIR="$HOME/dsgb10/service/run"
 PCT_FILE="${RUN_DIR}/pearl_idle_pct"
 PROFILE_FILE="${RUN_DIR}/pearl_profile"
+INFER_MINE_FILE="${RUN_DIR}/pearl_infer_mine"
 WD_STATUS="${RUN_DIR}/pearl_watchdog_status.json"
+CLUSTER_HOSTS="${PEARL_CLUSTER_HOSTS:-spark-1 spark-2 spark-3 spark-4}"
 
 case "${1:-}" in
   profile)
@@ -65,6 +68,46 @@ case "${1:-}" in
     fi
     echo "Updated live idle energy cap -> ${val}% (equals W when PEARL_MAX_POWER_W=100; takes effect within 1s across all 4 Sparks)."
     ;;
+  infer)
+    mode="${2:-}"
+    case "${mode,,}" in
+      on|1|true)   val=1; label="ON" ;;
+      off|0|false) val=0; label="OFF" ;;
+      *)
+        echo "Usage: $0 infer <on|off>" >&2
+        exit 1
+        ;;
+    esac
+    mkdir -p "${RUN_DIR}"
+    printf '%s\n' "${val}" > "${INFER_MINE_FILE}.tmp"
+    mv -f "${INFER_MINE_FILE}.tmp" "${INFER_MINE_FILE}"
+    if [[ -f "${ROOT}/scripts/pearl.conf" ]]; then
+      if grep -q '^PEARL_INFER_MINE=' "${ROOT}/scripts/pearl.conf"; then
+        sed -i "s/^PEARL_INFER_MINE=.*/PEARL_INFER_MINE=${val}/" "${ROOT}/scripts/pearl.conf"
+      else
+        printf '\nPEARL_INFER_MINE=%s\n' "${val}" >> "${ROOT}/scripts/pearl.conf"
+      fi
+    fi
+    local_host="$(hostname -s 2>/dev/null || hostname)"
+    pids=()
+    for h in ${CLUSTER_HOSTS}; do
+      if [[ "${h}" != "${local_host}" ]]; then
+        ssh -o ConnectTimeout=2 -o BatchMode=yes "${h}" \
+          "mkdir -p ~/dsgb10/service/run && printf '%s\n' '${val}' > ~/dsgb10/service/run/pearl_infer_mine.tmp && mv -f ~/dsgb10/service/run/pearl_infer_mine.tmp ~/dsgb10/service/run/pearl_infer_mine" \
+          >/dev/null 2>&1 &
+        pids+=("$!")
+      fi
+    done
+    failed=0
+    for pid in "${pids[@]}"; do
+      wait "${pid}" || ((failed+=1))
+    done
+    if [[ "${failed}" -gt 0 ]]; then
+      echo "Updated Inference Mining -> ${label} locally (${failed} peer Spark(s) unreachable; will apply on reachable Sparks within 1s)."
+    else
+      echo "Updated Inference Mining -> ${label} across all Sparks (zero-restart prefill + CUDA-graph-safe decode PoUW toggle; takes effect within 1s)."
+    fi
+    ;;
   watchdog)
     if [[ -f "${WD_STATUS}" ]]; then
       cat "${WD_STATUS}"
@@ -88,7 +131,7 @@ case "${1:-}" in
     exec "${ROOT}/status.sh"
     ;;
   *)
-    echo "Usage: $0 {profile <off|low|med|high> | pct <0-100> | watts <W|max|0> | watchdog | network <mainnet|testnet2> | status}" >&2
+    echo "Usage: $0 {profile <off|low|med|high> | pct <0-100> | watts <W|max|0> | infer <on|off> | watchdog | network <mainnet|testnet2> | status}" >&2
     exit 1
     ;;
 esac

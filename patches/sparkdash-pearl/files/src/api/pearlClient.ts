@@ -63,6 +63,7 @@ export interface PearlHorizonRow {
 
 export interface PearlInferenceStatus {
   enabled: boolean;
+  layersRegistered?: number | null;
   gatewayOnline: boolean;
   network: string;
   certVersion: number;
@@ -168,6 +169,7 @@ export interface PearlWatchdogStatus {
 export interface PearlMiningStatus {
   ts: number;
   active: boolean;
+  infer_mine?: boolean;
   inferringNow?: boolean;
   minerOnline: boolean;
   gatewayOnline: boolean;
@@ -187,6 +189,8 @@ export interface PearlMiningStatus {
   inference: PearlInferenceStatus;
   config: {
     idlePowerPct: number;
+    inferMine?: boolean;
+    infer_mine?: boolean;
     profile?: PearlProfileKey;
     recommendedProfile?: PearlProfileKey;
     profiles?: PearlProfileOption[];
@@ -301,11 +305,17 @@ export async function fetchPearlStatus(): Promise<PearlMiningStatus> {
   return res.json();
 }
 
-export async function updatePearlIdlePct(idlePowerPct: number): Promise<PearlMiningStatus> {
+export interface PearlConfigPatch {
+  idlePowerPct?: number;
+  profile?: PearlProfileKey;
+  infer_mine?: boolean;
+}
+
+export async function setPearlConfig(patch: PearlConfigPatch): Promise<PearlMiningStatus> {
   const res = await fetch("/api/pearl/config", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders() },
-    body: JSON.stringify({ idlePowerPct }),
+    body: JSON.stringify(patch),
   });
   if (res.status === 401) {
     reportAuthRequired();
@@ -313,24 +323,19 @@ export async function updatePearlIdlePct(idlePowerPct: number): Promise<PearlMin
   }
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error(body.error || `Failed to update idle power % (${res.status})`);
+    throw new Error(body.error || `Failed to update Pearl mining config (${res.status})`);
   }
   return res.json();
 }
 
+export async function updatePearlIdlePct(idlePowerPct: number): Promise<PearlMiningStatus> {
+  return setPearlConfig({ idlePowerPct });
+}
+
 export async function updatePearlProfile(profile: PearlProfileKey): Promise<PearlMiningStatus> {
-  const res = await fetch("/api/pearl/config", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...authHeaders() },
-    body: JSON.stringify({ profile }),
-  });
-  if (res.status === 401) {
-    reportAuthRequired();
-    throw new Error("Authentication required");
-  }
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.error || `Failed to apply profile (${res.status})`);
-  }
-  return res.json();
+  return setPearlConfig({ profile });
+}
+
+export async function setInferenceMining(enabled: boolean): Promise<PearlMiningStatus> {
+  return setPearlConfig({ infer_mine: enabled });
 }

@@ -86,6 +86,8 @@ struct MiningStats {
   bool infer_gateway_connected = false;
   uint32_t infer_cert_version = 0;
   std::string infer_network;
+  bool infer_mine_enabled = true;
+  uint32_t infer_layers_registered = 0;
   uint64_t infer_proofs_submitted = 0;
   uint64_t infer_proofs_accepted = 0;
   uint64_t infer_proofs_rejected = 0;
@@ -207,6 +209,10 @@ class PearlRuntime {
   // Dynamically update idle power cap at runtime (by % of max_power_w or direct watts).
   void set_idle_power_pct(double pct);
   void set_idle_watts(double watts);
+
+  // Dynamically toggle inference PoUW mining at runtime (zero-restart prefill + CUDA-graph-safe decode bypass).
+  void set_infer_mine_enabled(bool enabled);
+  bool infer_mine_enabled() const;
 
  private:
   struct Impl;

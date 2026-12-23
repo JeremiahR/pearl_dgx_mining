@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   fetchPearlStatus,
+  setInferenceMining,
   updatePearlProfile,
   type PearlMiningStatus,
   type PearlProfileKey,
@@ -22,6 +23,9 @@ const QUICK_PROFILES: Array<{ key: PearlProfileKey; label: string; temp: string;
 export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
   const [st, setSt] = useState<PearlMiningStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [inferBusy, setInferBusy] = useState(false);
+  const [optimisticInfer, setOptimisticInfer] = useState<boolean | null>(null);
+  const [inferError, setInferError] = useState<string | null>(null);
   const { anonymize, toggle: toggleAnonymize } = usePearlAnonymize(true);
 
   const load = useCallback(async () => {
@@ -48,6 +52,29 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
       setBusy(false);
     }
   };
+
+  const liveInferEnabled = st.infer_mine ?? st.inference?.enabled ?? true;
+  const inferEnabled = optimisticInfer ?? liveInferEnabled;
+
+  const toggleInferMine = async () => {
+    const next = !inferEnabled;
+    setOptimisticInfer(next);
+    setInferBusy(true);
+    setInferError(null);
+    try {
+      const updated = await setInferenceMining(next);
+      setSt(updated);
+      setOptimisticInfer(null);
+    } catch (err) {
+      setOptimisticInfer(null);
+      setInferError(err instanceof Error ? err.message : "Toggle failed");
+    } finally {
+      setInferBusy(false);
+    }
+  };
+
+  const inferTooltip =
+    "Live cluster-wide FP8 inference PoUW toggle (spark-1..4). Prefill bypasses Pearl immediately with 0% overhead; captured decode graphs bypass PoUW hashing/lottery live (restart cluster for stock decode GEMV).";
 
   const activeProfile = st.watchdog?.profile ?? st.config.profile;
 
@@ -85,8 +112,12 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
             </span>
           ) : null}
           {st.inference?.gatewayOnline && st.inference.certVersion === 4 ? (
-            <span className="pm-badge pm-badge--proto" title={`Inference PoUW: ${st.labels?.infer ?? "testnet-fp8"}`}>
+            <span
+              className={`pm-badge ${inferEnabled ? "pm-badge--proto" : "pm-badge--paused"}`}
+              title={`Inference PoUW: ${st.labels?.infer ?? "testnet-fp8"} (${inferEnabled ? "ON" : "OFF"})`}
+            >
               {st.labels?.infer ?? "testnet-fp8"}
+              {inferEnabled ? "" : " off"}
             </span>
           ) : null}
         </div>
@@ -142,21 +173,35 @@ export function PearlMiningCard({ onOpenDetails }: PearlMiningCardProps) {
         </div>
       </div>
 
-      <div className="pm-presets">
-        {QUICK_PROFILES.map((p) => (
-          <button
-            key={p.key}
-            type="button"
-            disabled={busy}
-            className={`pm-preset ${st.watchdog?.mode !== "manual" && activeProfile === p.key ? "is-active" : ""}`}
-            style={{ padding: "3px 8px", fontSize: 11 }}
-            onClick={() => void selectProfile(p.key)}
-            title={`Auto-tune cluster power to hold ${p.temp}`}
-          >
-            {p.label}
-          </button>
-        ))}
+      <div className="pm-ov-controls">
+        <div className="pm-presets">
+          {QUICK_PROFILES.map((p) => (
+            <button
+              key={p.key}
+              type="button"
+              disabled={busy}
+              className={`pm-preset ${st.watchdog?.mode !== "manual" && activeProfile === p.key ? "is-active" : ""}`}
+              style={{ padding: "3px 8px", fontSize: 11 }}
+              onClick={() => void selectProfile(p.key)}
+              title={`Auto-tune cluster power to hold ${p.temp}`}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          disabled={inferBusy}
+          aria-pressed={inferEnabled}
+          className={`pm-infer-toggle pm-infer-toggle--sm ${inferEnabled ? "is-on" : "is-off"}`}
+          onClick={() => void toggleInferMine()}
+          title={inferTooltip}
+        >
+          <span className="pm-infer-toggle__dot" aria-hidden="true" />
+          <span>{inferBusy ? "Infer…" : `Inference Mining: ${inferEnabled ? "ON" : "OFF"}`}</span>
+        </button>
       </div>
+      {inferError ? <div className="pm-infer-err">{inferError}</div> : null}
     </section>
   );
 }

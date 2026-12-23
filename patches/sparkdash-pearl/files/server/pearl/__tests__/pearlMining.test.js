@@ -614,3 +614,119 @@ test("watchdog status key contract, live fleet maxTempC fallback, and actual spa
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("live infer_mine read/toggle via POST /api/pearl/config, strict validation, peer sync, and idle_pct/profile preservation", async () => {
+  const { tmpDir, confPath, histPath, monitors } = setupFixture({ tmac: 50.0 });
+  const inferFile = path.join(tmpDir, "pearl_infer_mine");
+  const pctFile = path.join(tmpDir, "pearl_idle_pct");
+  const profileFile = path.join(tmpDir, "pearl_profile");
+  const statsPath = path.join(tmpDir, "pearl_stats.json");
+
+  fs.writeFileSync(profileFile, "med\n", "utf8");
+  fs.writeFileSync(pctFile, "45\n", "utf8");
+  fs.writeFileSync(confPath, "PEARL_ENABLE=1\nPEARL_IDLE_POWER_PCT=45\nPEARL_INFER_MINE=1\n", "utf8");
+
+  // Initially no pearl_infer_mine file; pearl_stats.json reports infer_mine_enabled=false & layers=180
+  const rawStats = JSON.parse(fs.readFileSync(statsPath, "utf8"));
+  rawStats.infer_mine_enabled = false;
+  rawStats.infer_layers_registered = 180;
+  fs.writeFileSync(statsPath, JSON.stringify(rawStats), "utf8");
+
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+
+  const syncedValues = [];
+  const { registerPearlMiningRoutes } = await import(`../pearlMining.js?t=11-${Date.now()}`);
+  const routes = {};
+  const fakeApp = {
+    get: (p, fn) => { routes[`GET ${p}`] = fn; },
+    post: (p, fn) => { routes[`POST ${p}`] = fn; },
+  };
+  const svc = registerPearlMiningRoutes(fakeApp, {
+    monitors,
+    getSettings: () => ({}),
+    syncPeerInferMine: (val) => { syncedValues.push(val); },
+  });
+
+  try {
+    let statusCode = 200;
+    let body = null;
+    const makeRes = () => ({
+      set() { return this; },
+      status(c) { statusCode = c; return this; },
+      json(b) { body = b; return this; },
+    });
+
+    // 1. Reads fallback from pearl_stats.json via both /api/pearl/status and /api/pearl/stats
+    await routes["GET /api/pearl/stats"]({}, makeRes());
+    assert.equal(statusCode, 200);
+    assert.equal(body.infer_mine, false);
+    assert.equal(body.inference.enabled, false);
+    assert.equal(body.inference.layersRegistered, 180);
+    assert.equal(body.config.inferMine, false);
+    assert.equal(body.config.idlePowerPct, 45);
+    assert.equal(body.config.profile, "med");
+
+    // 2. Rejects non-boolean infer_mine values strictly with HTTP 400 and mutates nothing
+    for (const bad of ["true", "false", 1, 0, null, "on", {}]) {
+      statusCode = 200;
+      body = null;
+      routes["POST /api/pearl/config"]({ body: { infer_mine: bad } }, makeRes());
+      assert.equal(statusCode, 400, `expected 400 for infer_mine=${JSON.stringify(bad)}`);
+      assert.ok(body?.error);
+    }
+    assert.equal(fs.existsSync(inferFile), false);
+    assert.deepEqual(syncedValues, []);
+
+    // 3. Toggle infer_mine ON (true) -> writes 1, updates pearl.conf, syncs peers, preserves idle_pct & profile
+    statusCode = 200;
+    routes["POST /api/pearl/config"]({ body: { infer_mine: true } }, makeRes());
+    assert.equal(statusCode, 200);
+    assert.equal(body.infer_mine, true);
+    assert.equal(body.inference.enabled, true);
+    assert.equal(body.config.inferMine, true);
+    assert.equal(body.config.idlePowerPct, 45);
+    assert.equal(body.config.profile, "med");
+    assert.equal(fs.readFileSync(inferFile, "utf8").trim(), "1");
+    assert.equal(fs.readFileSync(pctFile, "utf8").trim(), "45");
+    assert.equal(fs.readFileSync(profileFile, "utf8").trim(), "med");
+    assert.match(fs.readFileSync(confPath, "utf8"), /^PEARL_INFER_MINE=1$/m);
+    assert.deepEqual(syncedValues, [true]);
+
+    // 4. Toggle infer_mine OFF (false) -> writes 0, updates pearl.conf, syncs peers, preserves idle_pct & profile
+    statusCode = 200;
+    routes["POST /api/pearl/config"]({ body: { infer_mine: false } }, makeRes());
+    assert.equal(statusCode, 200);
+    assert.equal(body.infer_mine, false);
+    assert.equal(body.inference.enabled, false);
+    assert.equal(body.config.infer_mine, false);
+    assert.equal(body.config.idlePowerPct, 45);
+    assert.equal(body.config.profile, "med");
+    assert.equal(fs.readFileSync(inferFile, "utf8").trim(), "0");
+    assert.match(fs.readFileSync(confPath, "utf8"), /^PEARL_INFER_MINE=0$/m);
+    assert.deepEqual(syncedValues, [true, false]);
+
+    // 5. Changing profile or idlePowerPct preserves pearl_infer_mine=0 untouched
+    statusCode = 200;
+    routes["POST /api/pearl/config"]({ body: { profile: "low" } }, makeRes());
+    assert.equal(statusCode, 200);
+    assert.equal(body.config.profile, "low");
+    assert.equal(body.config.idlePowerPct, 20);
+    assert.equal(body.infer_mine, false);
+    assert.equal(fs.readFileSync(inferFile, "utf8").trim(), "0");
+
+    statusCode = 200;
+    routes["POST /api/pearl/config"]({ body: { idlePowerPct: 60 } }, makeRes());
+    assert.equal(statusCode, 200);
+    assert.equal(body.config.idlePowerPct, 60);
+    assert.equal(body.infer_mine, false);
+    assert.equal(fs.readFileSync(inferFile, "utf8").trim(), "0");
+    assert.deepEqual(syncedValues, [true, false]);
+  } finally {
+    svc.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

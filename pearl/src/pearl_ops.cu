@@ -2639,6 +2639,13 @@ struct alignas(16) DecPrepScratch {
 };
 static_assert(sizeof(DecPrepScratch) <= 4096, "DecPrepScratch must fit in 4 KB");
 
+__device__ __forceinline__ bool decode_prep_mine_active(const DecodeStats* d_dec_stats) {
+  if (d_dec_stats == nullptr) return true;
+  uint32_t dis;
+  asm volatile("ld.global.cv.u32 %0, [%1];\n" : "=r"(dis) : "l"(&d_dec_stats->mine_disabled));
+  return dis == 0u;
+}
+
 template <bool FUSE_RMSNORM, bool FO_TILED_T>
 __global__ __launch_bounds__(256, 1) void k_decode_prep_a_impl(
     const uint8_t* __restrict__ row_fp8, const uint8_t* __restrict__ ue8m0_row,
@@ -2649,7 +2656,8 @@ __global__ __launch_bounds__(256, 1) void k_decode_prep_a_impl(
     DeviceAKeys* __restrict__ a_keys_out,
     uint8_t* __restrict__ prime_out, float* __restrict__ inv_alpha_out,
     __nv_bfloat16* __restrict__ peel_out,
-    int m, int k) {
+    int m, int k,
+    const DecodeStats* __restrict__ d_dec_stats) {
   extern __shared__ __align__(16) uint8_t dsmem[];
   // 1040B stride per 1024B Merkle leaf (+16B = +4 banks/lane -> ZERO bank conflicts for LDS.128!)
   uint8_t* sCodes_raw = dsmem;                                    // 32 * 1040 = 33,280 B
@@ -2670,6 +2678,7 @@ __global__ __launch_bounds__(256, 1) void k_decode_prep_a_impl(
   __shared__ float sBeta[16];
   __shared__ uint8_t sStripBound[16];
   __shared__ uint8_t sStripExpOr1[16];
+  __shared__ uint32_t sMineOn;
 
   const int tid = threadIdx.x;  // 0..255 (8 warps = 2 warps/SM sub-partition)
   const int wid = tid >> 5;     // 0..7
@@ -2716,6 +2725,9 @@ __global__ __launch_bounds__(256, 1) void k_decode_prep_a_impl(
   if (n_k64 > 0) load_f_stage(0, 0);
   ops_pdl_launch_dependents();
   ops_pdl_wait();
+  if (tid == 0) sMineOn = decode_prep_mine_active(d_dec_stats) ? 1u : 0u;
+  __syncthreads();
+  const bool mine_on = (sMineOn != 0u);
 
   auto sCodePtr = [&](int byte_off) -> uint8_t* {
     return sCodes_raw + byte_off + ((byte_off >> 10) << 4);
@@ -2830,19 +2842,29 @@ __global__ __launch_bounds__(256, 1) void k_decode_prep_a_impl(
       float linf = fmaxf(rndb(rmax), kNormFloor);
       float nb = bf16_fma_f32(delta_r, l2, linf);
       float alpha = rndb(kQuantMax / nb);
-      float beta = rndb(rndb(alpha * l2) * delta_over_std);
       sAlpha[r] = alpha;
-      sBeta[r] = beta;
       inv_alpha_out[r] = __frcp_rn(alpha);
-      float s = __fmul_rn(alpha, l2);
-      float gv = (s < kStripSmallRms) ? kStripGSmall : kStripG;
-      uint8_t gs_e4m3 = f32_to_e4m3_rn(__fmul_rn(gv, s));
-      sStripBound[r] = gs_e4m3 & 0x7Fu;
-      int exp_unbiased = int((__float_as_uint(s) >> 23) & 0xFFu) - 127 - kStripExpOffset + kE4M3Bias;
-      sStripExpOr1[r] = uint8_t(((exp_unbiased & 0xF) << 3) | 1);
+      if (mine_on) {
+        float beta = rndb(rndb(alpha * l2) * delta_over_std);
+        sBeta[r] = beta;
+        float s = __fmul_rn(alpha, l2);
+        float gv = (s < kStripSmallRms) ? kStripGSmall : kStripG;
+        uint8_t gs_e4m3 = f32_to_e4m3_rn(__fmul_rn(gv, s));
+        sStripBound[r] = gs_e4m3 & 0x7Fu;
+        int exp_unbiased = int((__float_as_uint(s) >> 23) & 0xFFu) - 127 - kStripExpOffset + kE4M3Bias;
+        sStripExpOr1[r] = uint8_t(((exp_unbiased & 0xF) << 3) | 1);
+      } else {
+        sBeta[r] = 0.0f;
+        sStripBound[r] = 0;
+        sStripExpOr1[r] = 1;
+      }
     }
   }
 
+  auto sE = [&](int r, int c) -> uint8_t& { return sE_raw[r * 32 + c]; };
+  auto sPrime = [&](int r, int c) -> uint8_t& { return sPrime_raw[r * 64 + c]; };
+
+  if (mine_on) {
   // Zero unused tail of the final code/scale Merkle leaf (disjoint from Stage 1 writes, 0 extra syncs!)
   const size_t bytes_c = (size_t)m * (size_t)k;
   const size_t bytes_s = (size_t)m * (size_t)nblocks * 2ull;
@@ -2880,9 +2902,6 @@ __global__ __launch_bounds__(256, 1) void k_decode_prep_a_impl(
     }
   }
   __syncthreads();
-
-  auto sE = [&](int r, int c) -> uint8_t& { return sE_raw[r * 32 + c]; };
-  auto sPrime = [&](int r, int c) -> uint8_t& { return sPrime_raw[r * 64 + c]; };
 
   // Stage 2b + Stage 3 inside Warp 0 (ping-pong Merkle + finalize_a_keys via L0I-hot b3_compress_blocks_smem!)
   // Meanwhile Warp 1 zeroes unused rows m..15 of sE/sAlpha/sBeta/sStrip concurrently (0 critical-path cycles!).
@@ -3031,6 +3050,18 @@ __global__ __launch_bounds__(256, 1) void k_decode_prep_a_impl(
 #pragma unroll
       for (int i = 0; i < 8; ++i) w[i] = out_r[i];
       decode_prep_e_from_b3_words(w, &sE(r, 0));
+    }
+  }
+  } else {
+    // Live inference mining OFF: skip BLAKE3 Merkle, finalize_a_keys, and noise generation!
+    if (tid < 32) {
+      reinterpret_cast<uint4*>(sE_raw)[tid] = make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (tid < 16 && tid >= m) {
+      sAlpha[tid] = 1.0f;
+      sBeta[tid] = 0.0f;
+      sStripBound[tid] = 0;
+      sStripExpOr1[tid] = 1;
     }
   }
   if (n_k64 > 0) ops_cp_async_wait<0>();
@@ -3210,7 +3241,8 @@ __global__ __launch_bounds__(256, 1) void k_decode_prep_stage123_impl(
     DeviceAKeys* __restrict__ a_keys_out,
     float* __restrict__ inv_alpha_out,
     DecPrepScratch* __restrict__ scratch,
-    int m, int k) {
+    int m, int k,
+    const DecodeStats* __restrict__ d_dec_stats) {
   extern __shared__ __align__(16) uint8_t dsmem[];
   uint8_t* sCodes_raw = dsmem;                                    // 32 * 1040 = 33,280 B
   uint8_t* sScales_raw = dsmem + 33280;                           //  8 * 1040 =  8,320 B
@@ -3223,6 +3255,7 @@ __global__ __launch_bounds__(256, 1) void k_decode_prep_stage123_impl(
   __shared__ alignas(16) uint32_t sKeyA[8];
   __shared__ alignas(16) uint32_t sNka[8];
   __shared__ alignas(16) uint32_t sSeedASubkey[8];
+  __shared__ uint32_t sMineOn;
 
   const int tid = threadIdx.x;  // 0..255
   const int wid = tid >> 5;     // 0..7
@@ -3234,6 +3267,9 @@ __global__ __launch_bounds__(256, 1) void k_decode_prep_stage123_impl(
   if (tid == 0) pearl_subkey_seed_a(sSeedASubkey);
   ops_pdl_launch_dependents();
   ops_pdl_wait();
+  if (tid == 0) sMineOn = decode_prep_mine_active(d_dec_stats) ? 1u : 0u;
+  __syncthreads();
+  const bool mine_on = (sMineOn != 0u);
 
   auto sCodePtr = [&](int byte_off) -> uint8_t* {
     return sCodes_raw + byte_off + ((byte_off >> 10) << 4);
@@ -3347,17 +3383,43 @@ __global__ __launch_bounds__(256, 1) void k_decode_prep_stage123_impl(
       float linf = fmaxf(rndb(rmax), kNormFloor);
       float nb = bf16_fma_f32(delta_r, l2, linf);
       float alpha = rndb(kQuantMax / nb);
-      float beta = rndb(rndb(alpha * l2) * delta_over_std);
       scratch->alpha[r] = alpha;
-      scratch->beta[r] = beta;
       inv_alpha_out[r] = __frcp_rn(alpha);
-      float s = __fmul_rn(alpha, l2);
-      float gv = (s < kStripSmallRms) ? kStripGSmall : kStripG;
-      uint8_t gs_e4m3 = f32_to_e4m3_rn(__fmul_rn(gv, s));
-      scratch->strip_bound[r] = gs_e4m3 & 0x7Fu;
-      int exp_unbiased = int((__float_as_uint(s) >> 23) & 0xFFu) - 127 - kStripExpOffset + kE4M3Bias;
-      scratch->strip_exp[r] = uint8_t(((exp_unbiased & 0xF) << 3) | 1);
+      if (mine_on) {
+        float beta = rndb(rndb(alpha * l2) * delta_over_std);
+        scratch->beta[r] = beta;
+        float s = __fmul_rn(alpha, l2);
+        float gv = (s < kStripSmallRms) ? kStripGSmall : kStripG;
+        uint8_t gs_e4m3 = f32_to_e4m3_rn(__fmul_rn(gv, s));
+        scratch->strip_bound[r] = gs_e4m3 & 0x7Fu;
+        int exp_unbiased = int((__float_as_uint(s) >> 23) & 0xFFu) - 127 - kStripExpOffset + kE4M3Bias;
+        scratch->strip_exp[r] = uint8_t(((exp_unbiased & 0xF) << 3) | 1);
+      } else {
+        scratch->beta[r] = 0.0f;
+        scratch->strip_bound[r] = 0;
+        scratch->strip_exp[r] = 1;
+      }
     }
+  }
+
+  if (!mine_on) {
+    // Live inference mining OFF: skip BLAKE3 Merkle, finalize_a_keys, and E-line generation;
+    // still reset DecPrepScratch accumulators, peel_done, e_lines, and unused rows for split-K kernel!
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    if (tid < 128) {
+      reinterpret_cast<uint4*>(&scratch->peel_accum[0][0])[tid] = z4;
+    }
+    if (tid < 32) {
+      reinterpret_cast<uint4*>(&scratch->e_lines[0][0])[tid] = z4;
+    }
+    if (tid == 0) scratch->peel_done = 0u;
+    if (tid < 16 && tid >= m) {
+      scratch->alpha[tid] = 1.0f;
+      scratch->beta[tid] = 0.0f;
+      scratch->strip_bound[tid] = 0;
+      scratch->strip_exp[tid] = 1;
+    }
+    return;
   }
 
   const size_t bytes_c = (size_t)m * (size_t)k;
@@ -3828,7 +3890,8 @@ inline void launch_decode_prep_dispatch(
     const uint8_t* d_f_a, const uint8_t* d_f_b,
     DeviceAKeys* d_a_keys_out,
     uint8_t* d_prime_out, float* d_inv_alpha_out, __nv_bfloat16* d_peel_out,
-    int m, int k, cudaStream_t st, bool f_b_tiled_t, uint32_t* d_scratch_u32) {
+    int m, int k, cudaStream_t st, bool f_b_tiled_t, uint32_t* d_scratch_u32,
+    const DecodeStats* d_dec_stats) {
   if (m <= 0 || k <= 0) return;
   const int n_k64 = k >> 6;
   const int mode = dec_prep_mode();
@@ -3839,7 +3902,8 @@ inline void launch_decode_prep_dispatch(
     auto* scratch = reinterpret_cast<DecPrepScratch*>(d_scratch_u32);
     launch_pdl_ops(k_decode_prep_stage123_impl<FUSE_RMSNORM>, dim3(1), dim3(256), kDecPrepSmemStage123, st,
                    d_row_fp8, d_ue8m0_row, d_x_bf16, d_norm_w, eps,
-                   d_codes, d_scales, d_key_a8, d_seed_b8, d_a_keys_out, d_inv_alpha_out, scratch, m, k);
+                   d_codes, d_scales, d_key_a8, d_seed_b8, d_a_keys_out, d_inv_alpha_out, scratch, m, k,
+                   d_dec_stats);
     const int g_ctas = std::min(n_k64, (n_k64 >= 32) ? 8 : 4);
     if (f_b_tiled_t) {
       launch_pdl_ops(k_decode_prep_nq_splitk_impl<true>, dim3(g_ctas), dim3(256), 0, st,
@@ -3861,7 +3925,7 @@ inline void launch_decode_prep_dispatch(
     launch_pdl_ops(k_decode_prep_a_impl<FUSE_RMSNORM, true>, dim3(1), dim3(256), kDecPrepSmemTiledT, st,
                    d_row_fp8, d_ue8m0_row, d_x_bf16, d_norm_w, eps,
                    d_codes, d_scales, d_key_a8, d_seed_b8,
-                   d_f_a, d_f_b, d_a_keys_out, d_prime_out, d_inv_alpha_out, d_peel_out, m, k);
+                   d_f_a, d_f_b, d_a_keys_out, d_prime_out, d_inv_alpha_out, d_peel_out, m, k, d_dec_stats);
   } else {
     if (!g_attr_dp[ridx][0]) {
       cudaFuncSetAttribute(k_decode_prep_a_impl<FUSE_RMSNORM, false>,
@@ -3871,7 +3935,7 @@ inline void launch_decode_prep_dispatch(
     launch_pdl_ops(k_decode_prep_a_impl<FUSE_RMSNORM, false>, dim3(1), dim3(256), kDecPrepSmemLegacy, st,
                    d_row_fp8, d_ue8m0_row, d_x_bf16, d_norm_w, eps,
                    d_codes, d_scales, d_key_a8, d_seed_b8,
-                   d_f_a, d_f_b, d_a_keys_out, d_prime_out, d_inv_alpha_out, d_peel_out, m, k);
+                   d_f_a, d_f_b, d_a_keys_out, d_prime_out, d_inv_alpha_out, d_peel_out, m, k, d_dec_stats);
   }
 }
 
@@ -4147,13 +4211,14 @@ void launch_decode_prep_a_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_r
                               DeviceAKeys* d_a_keys_out,
                               uint8_t* d_prime_out, float* d_inv_alpha_out, __nv_bfloat16* d_peel_out,
                               int m, int k, cudaStream_t st,
-                              bool f_b_tiled_t, uint32_t* d_scratch_u32) {
+                              bool f_b_tiled_t, uint32_t* d_scratch_u32,
+                              const DecodeStats* d_dec_stats) {
   launch_decode_prep_dispatch<false>(
       d_row_fp8, d_ue8m0_row, static_cast<const __nv_bfloat16*>(nullptr),
       static_cast<const __nv_bfloat16*>(nullptr), 0.0f,
       d_codes, d_scales, d_key_a8, d_seed_b8,
       d_f_a, d_f_b, d_a_keys_out, d_prime_out, d_inv_alpha_out, d_peel_out,
-      m, k, st, f_b_tiled_t, d_scratch_u32);
+      m, k, st, f_b_tiled_t, d_scratch_u32, d_dec_stats);
 }
 
 void launch_decode_prep_a_rmsnorm(const __nv_bfloat16* d_x_bf16, const __nv_bfloat16* d_norm_w, float eps,
@@ -4163,13 +4228,14 @@ void launch_decode_prep_a_rmsnorm(const __nv_bfloat16* d_x_bf16, const __nv_bflo
                                   DeviceAKeys* d_a_keys_out,
                                   uint8_t* d_prime_out, float* d_inv_alpha_out, __nv_bfloat16* d_peel_out,
                                   int m, int k, cudaStream_t st,
-                                  bool f_b_tiled_t, uint32_t* d_scratch_u32) {
+                                  bool f_b_tiled_t, uint32_t* d_scratch_u32,
+                                  const DecodeStats* d_dec_stats) {
   launch_decode_prep_dispatch<true>(
       static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
       d_x_bf16, d_norm_w, eps,
       d_codes, d_scales, d_key_a8, d_seed_b8,
       d_f_a, d_f_b, d_a_keys_out, d_prime_out, d_inv_alpha_out, d_peel_out,
-      m, k, st, f_b_tiled_t, d_scratch_u32);
+      m, k, st, f_b_tiled_t, d_scratch_u32, d_dec_stats);
 }
 
 void launch_finalize_a_keys(const uint32_t* d_root_codes8, const uint32_t* d_root_scales8,

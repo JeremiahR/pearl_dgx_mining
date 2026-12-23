@@ -1,3 +1,4 @@
+import { execFile } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -13,7 +14,9 @@ const STATS_PATH = path.join(RUN_DIR, "pearl_stats.json");
 const GATEWAY_STATS_PATH = path.join(RUN_DIR, "pearl_gateway_stats.json");
 const PCT_PATH = path.join(RUN_DIR, "pearl_idle_pct");
 const PROFILE_PATH = path.join(RUN_DIR, "pearl_profile");
+const INFER_MINE_PATH = path.join(RUN_DIR, "pearl_infer_mine");
 const WATCHDOG_STATUS_PATH = path.join(RUN_DIR, "pearl_watchdog_status.json");
+const DEFAULT_CLUSTER_HOSTS = ["spark-1", "spark-2", "spark-3", "spark-4"];
 const CONF_PATH = process.env.PEARL_CONF_PATH || path.join(HOME, "code", "fp8dgx4", "scripts", "pearl.conf");
 const HISTORY_PATH = process.env.PEARL_HISTORY_PATH || path.join(ROOT, "config", "pearl-mining-history.json");
 const PRICE_30D_CACHE_PATH =
@@ -178,6 +181,91 @@ function writeIdlePct(pct) {
   return clamped;
 }
 
+function readInferMine(fallback = true) {
+  try {
+    if (!fs.existsSync(INFER_MINE_PATH)) return fallback;
+    const raw = fs.readFileSync(INFER_MINE_PATH, "utf8").trim().toLowerCase();
+    if (!raw) return fallback;
+    if (raw === "0" || raw === "false" || raw === "off") return false;
+    if (raw === "1" || raw === "true" || raw === "on") return true;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function resolvePeerHosts() {
+  const localHost = os.hostname().split(".")[0].toLowerCase();
+  const envHosts = process.env.PEARL_PEER_HOSTS;
+  const rawList =
+    envHosts !== undefined
+      ? envHosts.split(",").map((s) => s.trim()).filter(Boolean)
+      : DEFAULT_CLUSTER_HOSTS;
+  return rawList.filter((h) => /^[a-zA-Z0-9._-]+$/.test(h) && h.split(".")[0].toLowerCase() !== localHost);
+}
+
+function defaultSyncPeerInferMine(enabled) {
+  if (process.env.PEARL_DISABLE_PEER_SYNC === "1") return [];
+  // Avoid SSHing to live cluster nodes during isolated unit tests unless PEARL_PEER_HOSTS is explicitly set
+  if (process.env.PEARL_RUN_DIR && process.env.PEARL_PEER_HOSTS === undefined) return [];
+  const val = enabled ? "1" : "0";
+  const remoteCmd =
+    `mkdir -p ~/dsgb10/service/run && printf '%s\\n' '${val}' > ~/dsgb10/service/run/pearl_infer_mine.tmp ` +
+    `&& mv -f ~/dsgb10/service/run/pearl_infer_mine.tmp ~/dsgb10/service/run/pearl_infer_mine`;
+  const peers = resolvePeerHosts();
+  for (const host of peers) {
+    try {
+      const child = execFile(
+        "ssh",
+        ["-o", "ConnectTimeout=2", "-o", "BatchMode=yes", host, remoteCmd],
+        { timeout: 5000 },
+        () => {
+          // Best-effort non-blocking propagation to peer Sparks
+        }
+      );
+      child.unref?.();
+    } catch {
+      // Non-fatal
+    }
+  }
+  return peers;
+}
+
+function writeInferMine(enabled, syncPeerFn = defaultSyncPeerInferMine) {
+  if (typeof enabled !== "boolean") {
+    throw new Error("infer_mine must be a boolean (true or false)");
+  }
+  const val = enabled ? "1" : "0";
+  fs.mkdirSync(RUN_DIR, { recursive: true });
+  const tmp = `${INFER_MINE_PATH}.tmp`;
+  fs.writeFileSync(tmp, `${val}\n`, "utf8");
+  fs.renameSync(tmp, INFER_MINE_PATH);
+
+  // Also persist to pearl.conf if present so cluster restarts preserve the user's toggle
+  try {
+    if (fs.existsSync(CONF_PATH)) {
+      const text = fs.readFileSync(CONF_PATH, "utf8");
+      const updated = /^PEARL_INFER_MINE=.*/m.test(text)
+        ? text.replace(/^PEARL_INFER_MINE=.*/m, `PEARL_INFER_MINE=${val}`)
+        : `${text.trimEnd()}\nPEARL_INFER_MINE=${val}\n`;
+      const ctmp = `${CONF_PATH}.tmp`;
+      fs.writeFileSync(ctmp, updated, "utf8");
+      fs.renameSync(ctmp, CONF_PATH);
+    }
+  } catch {
+    // Non-fatal: live file is already updated
+  }
+
+  if (typeof syncPeerFn === "function") {
+    try {
+      syncPeerFn(enabled);
+    } catch {
+      // Non-fatal: local Spark is already updated
+    }
+  }
+  return enabled;
+}
+
 function loadPersisted5m() {
   const raw = readJsonSafe(HISTORY_PATH);
   if (!Array.isArray(raw)) return [];
@@ -315,8 +403,9 @@ function loadPersisted30dPrice() {
   };
 }
 
-export function createPearlMiningService({ monitors, getSettings, fetchImpl } = {}) {
+export function createPearlMiningService({ monitors, getSettings, fetchImpl, syncPeerInferMine } = {}) {
   const doFetch = fetchImpl || globalThis.fetch;
+  const doSyncPeerInferMine = syncPeerInferMine || defaultSyncPeerInferMine;
   const history = []; // live 5s points (last 30m)
   const history5m = loadPersisted5m(); // persistent 5m buckets (up to 30d)
   let prevLiveTs = 0;
@@ -1004,6 +1093,15 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
     }
 
     const inferCertVersion = Number(rank0?.infer_cert_version || (certVersion === 4 ? 4 : 0));
+    const rank0InferMine =
+      typeof rank0?.infer_mine_enabled === "boolean" ? rank0.infer_mine_enabled : true;
+    const inferMine = readInferMine(rank0InferMine);
+    const inferLayersRegistered =
+      rank0?.infer_layers_registered !== undefined &&
+      rank0?.infer_layers_registered !== null &&
+      Number.isFinite(Number(rank0.infer_layers_registered))
+        ? Number(rank0.infer_layers_registered)
+        : null;
     const inferGwOnline = Boolean(rank0Fresh && (rank0?.infer_gateway_connected ?? (certVersion === 4 && rank0?.gateway_connected)));
     const inferNetwork = rank0?.infer_network || (certVersion === 4 ? (rank0?.network || "mainnet") : "testnet2");
     const inferCallsTotal = Number(rank0?.infer_calls || 0) * sparkCount;
@@ -1072,13 +1170,14 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
     const overallHealth =
       !rank0Fresh && !mainnetOk
         ? "offline"
-        : mainnetOk && testnetOk && onlineSparks >= totalSparks && marketOk && maxTempC < 82
+        : mainnetOk && (testnetOk || !inferMine) && onlineSparks >= totalSparks && marketOk && maxTempC < 82
           ? "healthy"
           : "degraded";
 
     return {
       ts: nowMs,
       active: Boolean(rank0Fresh && rank0?.gateway_connected && idlePowerPct > 0),
+      infer_mine: inferMine,
       inferringNow,
       minerOnline: Boolean(rank0Fresh),
       gatewayOnline: mainnetOk,
@@ -1127,7 +1226,8 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
         },
       },
       inference: {
-        enabled: true,
+        enabled: inferMine,
+        layersRegistered: inferLayersRegistered,
         gatewayOnline: inferGwOnline,
         network: inferNetwork,
         certVersion: inferCertVersion,
@@ -1140,6 +1240,8 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
       },
       config: {
         idlePowerPct,
+        inferMine,
+        infer_mine: inferMine,
         profile: activeProfile,
         recommendedProfile: "med",
         profiles: Object.values(IDLE_PROFILES),
@@ -1275,6 +1377,7 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
     buildStatus,
     writeIdlePct,
     writeIdleProfile,
+    writeInferMine: (enabled) => writeInferMine(enabled, doSyncPeerInferMine),
     recordSample,
     flushNow() {
       flushCurrentBucket(lastSparkCount, bucket.startTs, true);
@@ -1286,34 +1389,64 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
   };
 }
 
-export function registerPearlMiningRoutes(app, { monitors, getSettings }) {
-  const svc = createPearlMiningService({ monitors, getSettings });
+export function registerPearlMiningRoutes(app, { monitors, getSettings, fetchImpl, syncPeerInferMine } = {}) {
+  const svc = createPearlMiningService({ monitors, getSettings, fetchImpl, syncPeerInferMine });
 
-  app.get("/api/pearl/status", async (_req, res) => {
+  const handleStatus = async (_req, res) => {
     void svc.refreshMarket(false);
     res.set("Cache-Control", "no-store").json(svc.buildStatus());
-  });
+  };
+  app.get("/api/pearl/status", handleStatus);
+  app.get("/api/pearl/stats", handleStatus);
 
   app.post("/api/pearl/config", (req, res) => {
-    const rawProfile = req.body?.profile;
-    if (rawProfile !== undefined && rawProfile !== null && String(rawProfile).trim() !== "") {
-      try {
-        svc.writeIdleProfile(String(rawProfile));
-        return res.set("Cache-Control", "no-store").json(svc.buildStatus());
-      } catch (err) {
-        return res.status(400).json({ error: err.message || "Invalid Pearl mining profile" });
+    const body = req.body || {};
+    const hasInferMine =
+      Object.prototype.hasOwnProperty.call(body, "infer_mine") ||
+      Object.prototype.hasOwnProperty.call(body, "inferMine");
+    const hasProfile =
+      body.profile !== undefined && body.profile !== null && String(body.profile).trim() !== "";
+    const hasIdlePct =
+      Object.prototype.hasOwnProperty.call(body, "idlePowerPct") &&
+      body.idlePowerPct !== undefined &&
+      body.idlePowerPct !== null;
+
+    if (!hasInferMine && !hasProfile && !hasIdlePct) {
+      return res.status(400).json({ error: "Provide idlePowerPct, profile, or infer_mine (boolean)" });
+    }
+
+    let inferMineVal = null;
+    if (hasInferMine) {
+      const rawInfer = Object.prototype.hasOwnProperty.call(body, "infer_mine")
+        ? body.infer_mine
+        : body.inferMine;
+      if (typeof rawInfer !== "boolean") {
+        return res.status(400).json({ error: "infer_mine must be a boolean (true or false)" });
+      }
+      inferMineVal = rawInfer;
+    }
+
+    let pctVal = null;
+    if (!hasProfile && hasIdlePct) {
+      pctVal = Number(body.idlePowerPct);
+      if (!Number.isFinite(pctVal) || pctVal < 0 || pctVal > 100) {
+        return res.status(400).json({ error: "idlePowerPct must be a number between 0 and 100" });
       }
     }
-    const raw = req.body?.idlePowerPct;
-    const pct = Number(raw);
-    if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
-      return res.status(400).json({ error: "idlePowerPct must be a number between 0 and 100" });
-    }
+
     try {
-      svc.writeIdlePct(pct);
+      if (hasProfile) {
+        svc.writeIdleProfile(String(body.profile));
+      } else if (hasIdlePct) {
+        svc.writeIdlePct(pctVal);
+      }
+      if (hasInferMine) {
+        svc.writeInferMine(inferMineVal);
+      }
       return res.set("Cache-Control", "no-store").json(svc.buildStatus());
     } catch (err) {
-      return res.status(500).json({ error: err.message || "Failed to update Pearl mining config" });
+      const isBadProfile = hasProfile && /profile must be one of/i.test(String(err?.message || ""));
+      return res.status(isBadProfile ? 400 : 500).json({ error: err.message || "Failed to update Pearl mining config" });
     }
   });
 

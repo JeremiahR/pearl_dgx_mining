@@ -626,3 +626,110 @@
   background: rgb(234 179 8 / 0.12);
   color: #fde047;
 }
+
+/* Live Inference Mining ON/OFF Toggle */
+.pm-infer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-elevated);
+}
+
+.pm-infer-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.pm-infer-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-strong);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pm-infer-note {
+  font-size: 11px;
+  color: var(--color-muted);
+  line-height: 1.35;
+}
+
+.pm-infer-note--warn {
+  color: #facc15;
+}
+
+.pm-infer-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-surface);
+  color: var(--color-muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.pm-infer-toggle:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  color: var(--color-text-strong);
+}
+
+.pm-infer-toggle:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.pm-infer-toggle.is-on {
+  border-color: rgb(34 197 94 / 0.55);
+  background: rgb(34 197 94 / 0.14);
+  color: #4ade80;
+}
+
+.pm-infer-toggle.is-off {
+  border-color: rgb(148 163 184 / 0.4);
+  background: var(--color-surface-elevated);
+  color: var(--color-muted);
+}
+
+.pm-infer-toggle__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.pm-infer-toggle--sm {
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: 7px;
+  gap: 5px;
+}
+
+.pm-ov-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pm-infer-err {
+  font-size: 11px;
+  color: #f87171;
+}
