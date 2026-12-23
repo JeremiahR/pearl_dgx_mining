@@ -157,6 +157,35 @@ On 4× DGX Sparks, standalone Pearl V4 FP8 reaches `~590 TFLOP/s` peak (`2048×1
 
 </details>
 
+### 4. How Much Pearl Mining Cuts Live Cloud TEE & Batched-TEE Prices
+
+Private local inference on your own LAN provides an equivalent data-privacy boundary to cloud **Trusted Execution Environments (TEEs)**. Pulling live keyless API prices via [`scripts/fetch_tee_prices.py`](scripts/fetch_tee_prices.py) ([`benchmarks/tee_prices_live.json`](benchmarks/tee_prices_live.json), `2026-12-23`) shows where `DeepSeek-V4.1-Flash` TEE and batched background TEE prices sit today — and exactly how much Pearl mining reduces them at **`$1.6104/PRL` (30d avg, `2026-11-23..2026-12-23`)**, `106.79 E-MAC/s`, `$0.145/kWh`:
+
+| Live TEE Provider (`DeepSeek-V4.1-Flash`) | Model / Endpoint | Sync In / Out (per 1M) | Sync 80/20 Blend | Batched Background (50% Est.)* | Batched 80/20 Blend |
+|---|---|---:|---:|---:|---:|
+| **Near AI** (OpenRouter) | `deepseek/deepseek-v4.1-flash-1017:tee` | `$0.300` / `$1.200` | `$0.480/M` | `$0.150` / `$0.600` | `$0.240/M` |
+| **Phala** (RedPill GPU TEE) | `deepseek/deepseek-v4.1-flash-1214` | `$0.300` / `$1.200` | `$0.480/M` | `$0.150` / `$0.600` | `$0.240/M` |
+| **Chutes** (OpenRouter) | `deepseek/deepseek-v4.1-flash-1214:tee` | `$0.550` / `$1.400` | `$0.720/M` | `$0.275` / `$0.700` | `$0.360/M` |
+| **Tinfoil** (OpenRouter) | `deepseek/deepseek-v4.1-flash-1214:tee` | `$0.600` / `$1.450` | `$0.770/M` | `$0.300` / `$0.725` | `$0.385/M` |
+
+*\*No major TEE host currently sells a dedicated `:tee:batch` SKU; the batched column applies the standard 50% async batch discount (verified live on OpenRouter's non-TEE Morph `:batch` SKU at `$0.037/$0.144` vs `$0.074/$0.287` sync).*
+
+**Two distinct regimes for Pearl mining price reduction:**
+1. **Direct per-token V4 FP8 inference PoUW alone (100%-busy node, 0 idle hours):** `DeepSeek-V4.1-Flash` executes `3,723 TF` of dense FP8 per 1M cold input tokens = **`$0.00030/M` gross (`$0.00023/M` net)** — a **`0.04%–0.08%`** cut off sync TEE input (`0.08%–0.16%` off batched TEE). At today's `$1.61/PRL` and sparse MoE density, pure per-token inference PoUW alone does not materially reduce saturated cloud TEE pricing.
+2. **Cluster-level idle-gap + hybrid Pearl subsidy (realistic private/TEE utilization):** Most private or confidential clusters spend 75%–98% of the day idle between prompts or batch windows. Crediting net Pearl mining profit (`med` `+$46.86/mo` · `high 75W` `+$66.49/mo` per 4× Spark cluster) against an `80%` input / `20%` output workload produces substantial reductions:
+
+| Monthly Private / TEE Volume (80/20 In/Out) | Cloud Sync TEE Bill | Batched Background TEE Bill | Pearl Subsidy (`high 75W`) | **Sync TEE Price Cut** | **Batched TEE Price Cut** |
+|---|---:|---:|---:|---:|---:|
+| **`100M` tok/mo** *(individual / small team)* | `$48.00–$77.00` | `$24.00–$38.50` | **`-$0.665/M`** (`+$66.49/mo`) | **`-86.4% to -100%`** | **`-100%`** *(net cash positive)* |
+| **`500M` tok/mo** *(active agents / batch)* | `$240.00–$385.00` | `$120.00–$192.50` | **`-$0.133/M`** (`+$66.49/mo`) | **`-17.3% to -27.7%`** | **`-34.5% to -55.4%`** |
+| **`1B` tok/mo** *(heavy team / CI pipelines)* | `$480.00–$770.00` | `$240.00–$385.00` | **`-$0.067/M`** (`+$66.49/mo`) | **`-8.6% to -13.9%`** | **`-17.3% to -27.7%`** |
+| **`15B` tok/mo** *(`500M`/day, 25% active)* | `$7,200–$11,550` | `$3,600–$5,775` | **`-$0.0044/M`** (`+$66.49/mo`) | **`-0.6% to -0.9%`** | **`-1.2% to -1.8%`** |
+
+```bash
+# Refresh live TEE & batched-TEE prices + Pearl subsidy table anytime:
+python3 scripts/fetch_tee_prices.py --out benchmarks/tee_prices_live.json --markdown
+```
+
 ---
 
 ## How Mining Really Impacts Your Daily AI Experience
