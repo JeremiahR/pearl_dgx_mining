@@ -15,10 +15,11 @@ Every release page includes a **Plain-English Guide**, committed benchmark JSONs
 
 ---
 
-## Release Progression (`v0.1.0` → `v0.4.1`)
+## Release Progression (`v0.1.0` → `v0.5.0`)
 
 | Release | Scope | Headline Milestone | Historical / Verified AI Metric | Useful FP8 (`testnet2`) | Live Idle (`mainnet`) / Power | Dedicated Page |
 |---|:---:|---|---:|---:|---:|---|
+| **[`v0.5.0`](v0.5.0.md)** | `[AI]+[PEARL]` | **Upstream Mia `v1.7` (`TP=4 Lossless v19`), Exact `sparkDash` A/B Tables, CPU-15 Pin Fix (`+12–15%` Decode Recovery) & Self-Reporting Benchmarks** | `×4: 165.9` (`-1.4%`), `×8: 212.6` (`-2.0%`), `256K: 9,723` (`-7.1%`) | **`1,005.3 TF`** @ 256K (`236.4 TF` @ 64K) | **`259.6 T-MAC/s`** (`1.821 TOP/s/W`) | [Read `v0.5.0` →](v0.5.0.md) |
 | **[`v0.4.1`](v0.4.1.md)** | `[AI]` | **PearlQuant `E8-3bit + RHT` Live Cold SSD Spill (`2.13×` Smaller, Lossy KV) + Standalone Synthetic Indexer Microbench** | Warm `15.4K` reload `328 ms` | — (`[AI]` only) | **`2.13×`** smaller 16K SSD spill | [Read `v0.4.1` →](v0.4.1.md) |
 | **[`v0.4.0`](v0.4.0.md)** | `[AI]` | **Deterministic TP=4 Cross-Session SAM Drafter (`0.44 µs`, `0` Heap Allocs) + `C=1` Micro-Profiler** | `152.2 ctok/s` (`C=4` 1-shot repeat)† | — (`[AI]` only) | Hardware-checked `Cmd::sam_hash` | [Read `v0.4.0` →](v0.4.0.md) |
 | **[`v0.3.5`](v0.3.5.md)** | `[PEARL]` | **Opt-In Shared FP8 Expert `[w1;w3]` PoUW (`+25.3%` Useful FP8 at `+5.0%` TTFT / `+4.2%` `c=8` pf cost) + Native `mxf4` Study** | `+5.0%` 64K TTFT (`+4.2%` `c=8` pf)† | **`386.7 TF`** (`43.9 TF/s`) | `0.243 TF/s/W` (1-shot, `2190 MHz`)† | [Read `v0.3.5` →](v0.3.5.md) |

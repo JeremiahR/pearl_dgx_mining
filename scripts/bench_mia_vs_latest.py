@@ -118,6 +118,111 @@ def sha256_file(path: Optional[Path]) -> Optional[str]:
     return h.hexdigest()[:16]
 
 
+def _fmt_dur(sec: Optional[float]) -> str:
+    if sec is None or not math.isfinite(sec) or sec < 0:
+        return "--"
+    s = int(round(sec))
+    m, rem = divmod(s, 60)
+    if m >= 60:
+        h, mm = divmod(m, 60)
+        return f"{h}h{mm:02d}m"
+    return f"{m}m{rem:02d}s" if m > 0 else f"{rem}s"
+
+
+class BenchProgress:
+    """Atomic JSON progress & ETA reporter so long runs are always self-reporting."""
+
+    def __init__(
+        self,
+        progress_file: Optional[Path],
+        suite: str,
+        label: str,
+        total_steps: int,
+        pass_index: int = 1,
+        pass_total: int = 1,
+        out_path: Optional[Path] = None,
+    ) -> None:
+        self.progress_file = progress_file
+        self.suite = suite
+        self.label = label
+        self.total_steps = max(1, int(total_steps))
+        self.pass_index = max(1, int(pass_index))
+        self.pass_total = max(1, int(pass_total))
+        self.out_path = str(out_path) if out_path else None
+        self.started_ts = time.time()
+        self.started_iso = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        self.completed = 0
+        self.phase = "init"
+        self.current_item = "starting"
+        self.last_summary = ""
+        self.status = "running"
+        self.recent: List[Dict[str, str]] = []
+
+    def prefix(self) -> str:
+        elapsed = time.time() - self.started_ts
+        pct = min(100.0, (self.completed / self.total_steps) * 100.0)
+        eta = (elapsed / self.completed) * (self.total_steps - self.completed) if self.completed > 0 else None
+        ptag = f"P{self.pass_index}/{self.pass_total} " if self.pass_total > 1 else ""
+        return f"[{time.strftime('%H:%M:%S')}] [{ptag}{self.completed}/{self.total_steps} | {pct:3.0f}% | ETA {_fmt_dur(eta)}]"
+
+    def _write(self) -> None:
+        if not self.progress_file:
+            return
+        now = time.time()
+        elapsed = now - self.started_ts
+        pct = min(100.0, (self.completed / self.total_steps) * 100.0)
+        eta = max(0.0, (elapsed / self.completed) * (self.total_steps - self.completed)) if self.completed > 0 else None
+        eta_local = time.strftime("%H:%M:%S", time.localtime(now + eta)) if eta is not None else None
+        payload = {
+            "schema": 1,
+            "suite": self.suite,
+            "label": self.label,
+            "status": self.status,
+            "phase": self.phase,
+            "pass_index": self.pass_index,
+            "pass_total": self.pass_total,
+            "current_step": self.completed,
+            "total_steps": self.total_steps,
+            "pct_complete": round(pct, 1),
+            "started_at": self.started_iso,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "elapsed_s": round(elapsed, 1),
+            "eta_s": round(eta, 1) if eta is not None else None,
+            "eta_local": eta_local,
+            "current_item": self.current_item,
+            "last_summary": self.last_summary,
+            "recent": self.recent[-12:],
+            "out_path": self.out_path,
+            "pid": os.getpid(),
+        }
+        try:
+            self.progress_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.progress_file.with_suffix(f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self.progress_file)
+        except Exception:
+            pass
+
+    def step_start(self, phase: str, item: str) -> None:
+        self.phase = phase
+        self.current_item = item
+        self._write()
+
+    def step_done(self, phase: str, item: str, summary: str) -> None:
+        self.phase = phase
+        self.completed += 1
+        self.current_item = item
+        self.last_summary = summary
+        self.recent.append({"ts": time.strftime("%H:%M:%S"), "phase": phase, "item": item, "summary": summary})
+        self._write()
+
+    def finish(self, status: str = "done", summary: str = "") -> None:
+        self.status = status
+        if summary:
+            self.last_summary = summary
+        self._write()
+
+
 def get_git_commit() -> str:
     try:
         return subprocess.check_output(
@@ -516,6 +621,7 @@ def run_c1_prompt(
     sample_power: bool,
     cold_prefix: bool,
     gap_idle_s: int = 0,
+    progress: Optional[BenchProgress] = None,
 ) -> Dict[str, Any]:
     def make_prompt(idx: int) -> str:
         # Constant-width numeric-only cold tag `[00001] ` (workload_id + 4-digit rep)
@@ -534,6 +640,8 @@ def run_c1_prompt(
     t_all0 = time.perf_counter()
 
     for r in range(1, reps + 1):
+        if progress:
+            progress.step_start("c1", f"{name} rep {r}/{reps}")
         gap_tmac_med = None
         gap_idle_tf_4x = 0.0
         if gap_idle_s > 0:
@@ -592,8 +700,15 @@ def run_c1_prompt(
             "output_sha256": res["output_sha256"],
         }
         trials.append(trial)
+        summary = (
+            f"TTFT={trial['ttft_ms']:.1f}ms dec={trial['decode_tok_s']:.2f} tok/s "
+            f"ms/step={trial['ms_per_step']} drafts={trial['drafts_accepted']} TF={trial['cluster_tf_total']:.2f}"
+        )
+        if progress:
+            progress.step_done("c1", f"{name} rep {r}/{reps}", summary)
+        pfx = f"{progress.prefix()} " if progress else "  "
         print(
-            f"  [C=1 {name:15s} rep {r}/{reps}] ptok={ptok:6d} reused={trial['reused_tokens']} "
+            f"{pfx}[C=1 {name:15s} rep {r}/{reps}] ptok={ptok:6d} reused={trial['reused_tokens']} "
             f"TTFT={trial['ttft_ms']:7.1f}ms TTLT={trial['ttlt_ms']:8.1f}ms "
             f"dec={trial['decode_tok_s']:6.2f} tok/s "
             f"ms/step={str(trial['ms_per_step']):>6s} drafts={str(trial['drafts_accepted']):>5s} "
@@ -650,12 +765,15 @@ def run_concurrent_workload(
     sample_power: bool,
     cold_prefix: bool = False,
     gap_idle_s: int = 0,
+    progress: Optional[BenchProgress] = None,
 ) -> Dict[str, Any]:
     trials: List[Dict[str, Any]] = []
     sampler = ClusterPowerSampler(enabled=sample_power)
     sampler.start()
 
     for r in range(1, reps + 1):
+        if progress:
+            progress.step_start("concurrent", f"{name} rep {r}/{reps}")
         gap_tmac_med = None
         gap_idle_tf_4x = 0.0
         if gap_idle_s > 0:
@@ -732,8 +850,15 @@ def run_concurrent_workload(
             **pd,
         }
         trials.append(trial)
+        summary = (
+            f"wall={trial['wall_s']:.2f}s ptok/s={trial['ptok_s']:.1f} "
+            f"agg={trial['agg_ctok_s']:.2f} tok/s TF/s={tfs_4x:.2f}"
+        )
+        if progress:
+            progress.step_done("concurrent", f"{name} rep {r}/{reps}", summary)
+        pfx = f"{progress.prefix()} " if progress else "  "
         print(
-            f"  [CONC {name:16s} rep {r}/{reps}] wall={trial['wall_s']:6.2f}s "
+            f"{pfx}[CONC {name:16s} rep {r}/{reps}] wall={trial['wall_s']:6.2f}s "
             f"ptok/s={trial['ptok_s']:7.1f} agg={trial['agg_ctok_s']:6.2f} tok/s "
             f"stream={trial['median_stream_dec_tok_s']:5.2f} medTTFT={trial['median_ttft_ms']:7.1f}ms "
             f"ms/step={str(trial['batch_ms_per_step']):>6s} rows/step={str(trial['batch_rows_per_step']):>5s} "
@@ -778,15 +903,20 @@ def run_mode_b_idle_v3(
     settle_s: int,
     quiet_base_w: float,
     binary_path: Optional[Path],
+    progress: Optional[BenchProgress] = None,
 ) -> Dict[str, Any]:
     """Mode B — Standalone Idle V3 Mining (zero inference traffic, exact power cap, 5 repeats)."""
     print(f"=== Mode B Standalone Idle V3 [{label}] ({power_cap_w}W cap, {reps}x{window_s}s, settle={settle_s}s) ===", flush=True)
     idle_pct_file.write_text(f"{power_cap_w}\n", encoding="utf-8")
     hw_start = record_hardware_snapshot(enabled=True)
+    if progress:
+        progress.step_start("mode_b_idle", f"settling {settle_s}s @ {power_cap_w}W")
     time.sleep(settle_s)
 
     trials: List[Dict[str, Any]] = []
     for r in range(1, reps + 1):
+        if progress:
+            progress.step_start("mode_b_idle", f"idle V3 rep {r}/{reps}")
         tmacs: List[float] = []
         powers: List[float] = []
         temps: List[float] = []
@@ -815,8 +945,15 @@ def run_mode_b_idle_v3(
             "tops_per_dw": round(med_tops / dw, 4) if mean_w > quiet_base_w else 0.0,
         }
         trials.append(trial)
+        summary = (
+            f"{trial['tmac_s']:.1f} T-MAC/s ({trial['tops_s']:.1f} TOP/s) @ "
+            f"{trial['cluster_w']:.1f}W ({trial['tops_per_w']:.3f} TOP/s/W)"
+        )
+        if progress:
+            progress.step_done("mode_b_idle", f"idle V3 rep {r}/{reps}", summary)
+        pfx = f"{progress.prefix()} " if progress else "  "
         print(
-            f"  [IDLE-V3 rep {r}/{reps}] {trial['tmac_s']:6.1f} T-MAC/s ({trial['tops_s']:6.1f} TOP/s) "
+            f"{pfx}[IDLE-V3 rep {r}/{reps}] {trial['tmac_s']:6.1f} T-MAC/s ({trial['tops_s']:6.1f} TOP/s) "
             f"@ {trial['cluster_w']:5.1f}W (maxT={trial['max_temp_c']:4.1f}C) -> "
             f"{trial['tops_per_w']:.3f} TOP/s/W | {trial['tops_per_dw']:.3f} TOP/s/dW",
             flush=True,
@@ -1267,6 +1404,9 @@ def main() -> None:
     ap.add_argument("--no-cold-prefix", action="store_true", help="Send literal identical frozen prompts (requires --session-gib 0 --disk-gib 0)")
     ap.add_argument("--no-power", action="store_true")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--progress-file", type=Path, default=Path("/tmp/pearl_bench_progress.json"))
+    ap.add_argument("--pass-index", type=int, default=1)
+    ap.add_argument("--pass-total", type=int, default=1)
     # Mode B standalone idle
     ap.add_argument("--mode-b-idle", action="store_true")
     ap.add_argument("--idle-reps", type=int, default=10)
@@ -1377,32 +1517,36 @@ def main() -> None:
             "c1": {},
             "concurrent": {},
         }
+        total_c_steps = args.long_reps + 2 * args.conc_reps
+        prog_c = BenchProgress(args.progress_file, "mode_c_gap", args.label, total_c_steps, args.pass_index, args.pass_total, args.out)
         out_c["c1"]["64k_code_frozen"] = run_c1_prompt(
             name="64k_code_frozen", workload_id=0, base_prompt=f64["prompt"], prompt_sha256=f64["sha256"],
             max_tokens=1024, reps=args.long_reps, url=args.url, model=args.model, api_key=args.api_key,
             rank0_log=args.rank0_log, pearl_stats_path=args.pearl_stats, sample_power=not args.no_power,
-            cold_prefix=cold_pf, gap_idle_s=args.gap_s,
+            cold_prefix=cold_pf, gap_idle_s=args.gap_s, progress=prog_c,
         )
         out_c["concurrent"]["c1_mixed_32k_512"] = run_concurrent_workload(
             name="c1_mixed_32k_512", workload_id=1, prompts=[p32k], concurrency=1, max_tokens=512,
             reps=args.conc_reps, url=args.url, model=args.model, api_key=args.api_key,
             rank0_log=args.rank0_log, pearl_stats_path=args.pearl_stats, sample_power=not args.no_power,
-            cold_prefix=cold_pf, gap_idle_s=args.gap_s,
+            cold_prefix=cold_pf, gap_idle_s=args.gap_s, progress=prog_c,
         )
         out_c["concurrent"]["c8_distinct_code"] = run_concurrent_workload(
             name="c8_distinct_code", workload_id=4, prompts=pack["c8_distinct_code"]["prompts"], concurrency=8, max_tokens=512,
             reps=args.conc_reps, url=args.url, model=args.model, api_key=args.api_key,
             rank0_log=args.rank0_log, pearl_stats_path=args.pearl_stats, sample_power=not args.no_power,
-            cold_prefix=cold_pf, gap_idle_s=args.gap_s,
+            cold_prefix=cold_pf, gap_idle_s=args.gap_s, progress=prog_c,
         )
         args.idle_pct_file.write_text("0\n", encoding="utf-8")
         if args.out:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(out_c, indent=2) + "\n", encoding="utf-8")
             print(f"Saved Mode C gap mining JSON -> {args.out}", flush=True)
+        prog_c.finish("done", f"Saved Mode C -> {args.out}")
         return
 
     if args.mode_b_idle:
+        prog_b = BenchProgress(args.progress_file, "mode_b_idle", args.label, args.idle_reps, args.pass_index, args.pass_total, args.out)
         res = run_mode_b_idle_v3(
             label=args.label,
             pearl_stats_path=args.pearl_stats,
@@ -1413,17 +1557,22 @@ def main() -> None:
             settle_s=args.idle_settle_s,
             quiet_base_w=args.quiet_base_w,
             binary_path=args.binary_path,
+            progress=prog_b,
         )
         res["category"] = args.category
         if args.out:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
             print(f"Saved Mode B idle JSON -> {args.out}", flush=True)
+        prog_b.finish("done", f"Saved Mode B -> {args.out}")
         return
 
     pack = load_and_verify_pack(args.prompts)
     hw_start = record_hardware_snapshot(enabled=not args.no_power)
-    print(f"=== Mode A Inference Benchmark [{args.label} | {args.category}] | pack={pack['pack_name']} sha={pack['pack_sha256'][:16]} ===", flush=True)
+    short_steps = 0 if args.skip_short_mia else len(pack["c1_mia_prompts"]) * args.c1_reps
+    total_a_steps = args.long_reps + short_steps + 4 * args.conc_reps
+    prog_a = BenchProgress(args.progress_file, "mode_a_inference", args.label, total_a_steps, args.pass_index, args.pass_total, args.out)
+    print(f"=== Mode A Inference Benchmark [{args.label} | {args.category}] | pack={pack['pack_name']} sha={pack['pack_sha256'][:16]} ({total_a_steps} steps) ===", flush=True)
 
     out: Dict[str, Any] = {
         "mode": "A_inference_duplex",
@@ -1460,6 +1609,7 @@ def main() -> None:
         pearl_stats_path=args.pearl_stats,
         sample_power=not args.no_power,
         cold_prefix=cold_pf,
+        progress=prog_a,
     )
 
     if not args.skip_short_mia:
@@ -1478,6 +1628,7 @@ def main() -> None:
                 pearl_stats_path=args.pearl_stats,
                 sample_power=not args.no_power,
                 cold_prefix=cold_pf,
+                progress=prog_a,
             )
 
     # Frozen concurrent workloads (literal identical prompts when --no-cold-prefix + --session-gib 0 --disk-gib 0!)
@@ -1487,31 +1638,32 @@ def main() -> None:
         name="c1_mixed_32k_512", workload_id=1, prompts=[p32k], concurrency=1, max_tokens=512,
         reps=args.conc_reps, url=args.url, model=args.model, api_key=args.api_key,
         rank0_log=args.rank0_log, pearl_stats_path=args.pearl_stats, sample_power=not args.no_power,
-        cold_prefix=cold_pf,
+        cold_prefix=cold_pf, progress=prog_a,
     )
     out["concurrent"]["c8_mixed_16k_512"] = run_concurrent_workload(
         name="c8_mixed_16k_512", workload_id=2, prompts=[p16k] * 8, concurrency=8, max_tokens=512,
         reps=args.conc_reps, url=args.url, model=args.model, api_key=args.api_key,
         rank0_log=args.rank0_log, pearl_stats_path=args.pearl_stats, sample_power=not args.no_power,
-        cold_prefix=cold_pf,
+        cold_prefix=cold_pf, progress=prog_a,
     )
     out["concurrent"]["c8_prefill_64k_1"] = run_concurrent_workload(
         name="c8_prefill_64k_1", workload_id=3, prompts=[f64["prompt"]] * 8, concurrency=8, max_tokens=1,
         reps=args.conc_reps, url=args.url, model=args.model, api_key=args.api_key,
         rank0_log=args.rank0_log, pearl_stats_path=args.pearl_stats, sample_power=not args.no_power,
-        cold_prefix=cold_pf,
+        cold_prefix=cold_pf, progress=prog_a,
     )
     out["concurrent"]["c8_distinct_code"] = run_concurrent_workload(
         name="c8_distinct_code", workload_id=4, prompts=pack["c8_distinct_code"]["prompts"], concurrency=8, max_tokens=512,
         reps=args.conc_reps, url=args.url, model=args.model, api_key=args.api_key,
         rank0_log=args.rank0_log, pearl_stats_path=args.pearl_stats, sample_power=not args.no_power,
-        cold_prefix=cold_pf,
+        cold_prefix=cold_pf, progress=prog_a,
     )
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
         print(f"Saved Mode A inference JSON -> {args.out}", flush=True)
+    prog_a.finish("done", f"Saved Mode A -> {args.out}")
 
 
 if __name__ == "__main__":

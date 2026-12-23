@@ -7,6 +7,26 @@ For standalone shareable release pages with embedded charts and interpretation g
 
 ---
 
+## [0.5.0] — 2026-12-23
+
+### Added — Upstream Mia `v1.7` (`TP=4 Lossless v19`), Exact `sparkDash` A/B Tables, CPU-15 Pin Fix & Self-Reporting Benchmarks ([`docs/releases/v0.5.0.md`](docs/releases/v0.5.0.md))
+- **`[AI]` Full Upstream Mia `v1.7` (`TP=4 lossless v19` / `9eff6b8`) Integration:**
+  - Updated [`scripts/patch_ds41f.py`](scripts/patch_ds41f.py), [`scripts/patch_ds41f_e8_spill.py`](scripts/patch_ds41f_e8_spill.py), and [`scripts/build-ds41f-pearl.sh`](scripts/build-ds41f-pearl.sh) for Mia `v1.7`/`v19` (`m16` small-M MoE, `PF_AB_4K` + `WO_K0=1` + `DMR_RSB=4`, compact64 W2, 6-slot Direct-MR prefill, native `DSGB10_COPY_SAM=1`, `DSGB10_PF_SCRATCH=1`, and PR #21 `state_unspill` page-for-snapshot exchange).
+  - Hooked Mia `v19`'s new `plan.grouped_pq` + `run_wo_grouped_pq_half` fast `wo_b` prefill path so Pearl continues mining **100% of dense FP8 attention** (mining **`1,005.3 TF` / >1 PFLOP** on a single 256K prompt).
+  - Updated [`start.sh`](start.sh) to respect Mia `v1.7`'s lossless `DSGB10_COPY_SHARED=0` default, pass `PEARL_TMA=1` + `DSGB10_SPILL_E8=1`, and allow `DSGB10_BIN` overrides for clean binary A/B testing.
+- **`[PEARL]` CPU-15 Pin Contention Fix (`scripts/patch_ds41f.py`):**
+  - Moved `pearl_rt.start()`, layer prep, and deferred `m.spec_graphs()` **before** Mia's `pin_self(15)` in `engine/server/main.cpp` so Pearl's background `poll_thr` / Plonky2 `submit_thr` and CUDA graph capture never contend with CPU core 15. Cut graph capture time `9×` (`0.9 s → 0.1 s`, `3.5 s → 0.4 s`) and recovered **`+12%` to `+15%` short-decode throughput** (`×2: 105.0 → 118.4 tok/s`, `×4: 146.7 → 165.9 tok/s`, `×8: 193.9 → 212.6 tok/s`).
+- **Exact `sparkDash` Performance Table A/B vs. Stock Mia `v1.7` (`scripts/bench_sparkdash_table.mjs`):**
+  - Replicated Mia's exact `sparkDash` Decode (`Prose`, `temp=1.0`, `thinking on`, `×1..×16`) and Prefill (`4K..256K`) tables back-to-back on our 4× DGX Spark switchless ring (`2190 MHz`): **`-1.4%` to `-3.2%`** multi-stream decode (`×2: 118.4 vs 121.1`, `×4: 165.9 vs 168.3`, `×8: 212.6 vs 217.0`, `×16: 252.0 vs 260.3`), **`-6.6%`** (`+12 ms` TTFT) on `×1` (`81.8 vs 87.6 tok/s`), and **`9,722.5 tok/s` (`-7.1%` / `+1.92 s`) mining `1,005.3 TF`** at `256K` prefill (while beating Mia's published `v1.5.2` 200G-switch reference at `8K` and `32K` even with mining ON!).
+  - Explicitly separated **Technical / Hardware Overhead** from **User-Observable Impact** across [`README.md`](README.md) and [`docs/releases/v0.5.0.md`](docs/releases/v0.5.0.md).
+- **Self-Reporting Benchmark Progress & Live ETA Suite (`scripts/bench_status.py`, `scripts/bench_sparkdash_table.mjs`, `scripts/bench_mia_vs_latest.py`):**
+  - Added atomic `/tmp/pearl_bench_progress.json` telemetry (`step/total`, `%`, elapsed, wall-clock ETA, rolling metrics) to all benchmark runners plus a live local/SSH watcher CLI (`python3 scripts/bench_status.py --host spark-1 -w 5`).
+- **Home-Mining-First README Rewrite & Cluster Hardening:**
+  - Rewrote [`README.md`](README.md) around home Pearl mining economics, cluster payoff, daily AI feel, and Pearl vs. DeepSeek AI engineering tracks.
+  - Added a `LimitMEMLOCK=infinity` (`systemd-run --user`) remote worker fallback for Tailscale SSH clusters where `tailscaled` caps `ulimit -l` at 8 MiB (below Mia `v1.7`'s new 386 MiB Direct-MR buffer).
+
+---
+
 ## [0.4.1] — 2026-12-22
 
 ### Added — `[AI]` PearlQuant `E8-3bit + RHT` Live Cold Session Store & Standalone 128K–1M Indexer Microbenchmark ([`docs/releases/v0.4.1.md`](docs/releases/v0.4.1.md))

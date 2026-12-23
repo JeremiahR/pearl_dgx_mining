@@ -38,13 +38,26 @@ mkdir -p "${DERIVED}"
 rsync -a --delete --exclude='engine/build' --exclude='frontend/target' --exclude='.git' \
   "${MIA_SRC}/" "${DERIVED}/"
 python3 "${ROOT}/scripts/patch_ds41f.py" "${DERIVED}" "${ROOT}/pearl"
+python3 "${ROOT}/scripts/patch_ds41f_e8_spill.py" "${DERIVED}"
 
-echo "=== [4/4] Configure & compile dsgb10_rank + pearl-fp8-miner (sm_121a) ==="
+# Pip nvidia-cu13 wheels omit cuda_profiler_api.h; install a minimal stub if missing
+if [[ ! -f "${CUDA_HOME}/include/cuda_profiler_api.h" && ! -f "${DERIVED}/engine/cuda_profiler_api.h" ]]; then
+  cat > "${DERIVED}/engine/cuda_profiler_api.h" << 'EOF'
+#pragma once
+#include <cuda_runtime_api.h>
+extern "C" {
+cudaError_t cudaProfilerStart(void);
+cudaError_t cudaProfilerStop(void);
+}
+EOF
+fi
+
+echo "=== [4/4] Configure & compile dsgb10_rank + pearl-fp8-miner + test_pearl_v4_e2e (sm_121a) ==="
 cmake -S "${DERIVED}/engine" -B "${DERIVED}/engine/build" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER="${CUDA_HOME}/bin/nvcc" \
   -DCUDAToolkit_ROOT="${CUDA_HOME}"
-cmake --build "${DERIVED}/engine/build" --target dsgb10_rank pearl-fp8-miner -j"$(nproc)"
+cmake --build "${DERIVED}/engine/build" --target dsgb10_rank pearl-fp8-miner test_pearl_v3_e2e test_pearl_v4_e2e -j"$(nproc)"
 
 echo ""
 echo "Build complete!"
