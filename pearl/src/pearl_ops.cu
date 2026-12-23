@@ -1476,8 +1476,24 @@ __device__ __forceinline__ uint4 ldg_coherent_u4(const void* ptr) {
   return v;
 }
 
-__device__ __forceinline__ void stg_cs_u4(void* dst, uint4 v) {
-  asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n"
+__device__ __forceinline__ uint4 ldg_cs_u4(const void* ptr) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr));
+  return v;
+}
+
+__device__ __forceinline__ uint2 ldg_cs_u2(const void* ptr) {
+  uint2 v;
+  asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];\n"
+               : "=r"(v.x), "=r"(v.y)
+               : "l"(ptr));
+  return v;
+}
+
+__device__ __forceinline__ void stg_wb_u4(void* dst, uint4 v) {
+  asm volatile("st.global.wb.v4.u32 [%0], {%1, %2, %3, %4};\n"
                :
                : "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                : "memory");
@@ -1651,7 +1667,7 @@ void k_prequant_row_fp8_merkle_stream(
           for (int h = 0; h < 2; ++h) {
             const int q = h * 8 + lane8;
             const int u4_idx = lir * 64 + ch * 16 + q;
-            uint4 raw = __ldg(x_row4 + u4_idx);
+            uint4 raw = ldg_cs_u4(x_row4 + u4_idx);
             uint8_t s_byte = __ldg(sc_row + (u4_idx >> 1));
             float a_scale = __uint_as_float(uint32_t(s_byte) << 23);
 
@@ -1783,7 +1799,7 @@ void k_prequant_row_fp8_merkle_leaves(
       uint32_t* gs_row2 = reinterpret_cast<uint32_t*>(scales + (size_t)grow * (K >> 3));
 
       for (int u4_idx = lane16; u4_idx < NBLOCKS16; u4_idx += 16) {
-        uint4 raw = __ldg(x_row4 + u4_idx);
+        uint4 raw = ldg_cs_u4(x_row4 + u4_idx);
         uint8_t s_byte = __ldg(sc_row + (u4_idx >> 1));
         float a_scale = __uint_as_float(uint32_t(s_byte) << 23);
 
@@ -2039,11 +2055,11 @@ void k_noisy_quant_tc_peel_a_bk128(
   uint8_t* p_ptr1 = prime_out + (size_t)r1 * (size_t)k + 16 * t;
 
   // Issue initial DRAM loads for kt=0 (first 64 cols of codes + full 128 cols = 32B sector of scales)
-  uint4 c0_h0 = (n_k128 > 0 && v0) ? __ldg(reinterpret_cast<const uint4*>(c_ptr0)) : make_uint4(0u, 0u, 0u, 0u);
-  uint4 c1_h0 = (n_k128 > 0 && v1) ? __ldg(reinterpret_cast<const uint4*>(c_ptr1)) : make_uint4(0u, 0u, 0u, 0u);
-  uint2 sc0 = (n_k128 > 0 && v0 && s_ptr0) ? __ldg(reinterpret_cast<const uint2*>(s_ptr0))
+  uint4 c0_h0 = (n_k128 > 0 && v0) ? ldg_cs_u4(c_ptr0) : make_uint4(0u, 0u, 0u, 0u);
+  uint4 c1_h0 = (n_k128 > 0 && v1) ? ldg_cs_u4(c_ptr1) : make_uint4(0u, 0u, 0u, 0u);
+  uint2 sc0 = (n_k128 > 0 && v0 && s_ptr0) ? ldg_cs_u2(s_ptr0)
                                            : make_uint2(0x3F803F80u, 0x3F803F80u);
-  uint2 sc1 = (n_k128 > 0 && v1 && s_ptr1) ? __ldg(reinterpret_cast<const uint2*>(s_ptr1))
+  uint2 sc1 = (n_k128 > 0 && v1 && s_ptr1) ? ldg_cs_u2(s_ptr1)
                                            : make_uint2(0x3F803F80u, 0x3F803F80u);
 
   ops_cp_async_wait<0>();
@@ -2150,14 +2166,14 @@ void k_noisy_quant_tc_peel_a_bk128(
     uint32_t w0_1 = __byte_perm(ep0[2], ep0[3], 0x5410u);
     uint32_t w0_2 = __byte_perm(ep0[0], ep0[1], 0x7632u);
     uint32_t w0_3 = __byte_perm(ep0[2], ep0[3], 0x7632u);
-    if (v0) stg_cs_u4(p_ptr0 + k_off, make_uint4(w0_0, w0_1, w0_2, w0_3));
+    if (v0) stg_wb_u4(p_ptr0 + k_off, make_uint4(w0_0, w0_1, w0_2, w0_3));
 
     transpose4x4_u32_lanes(ep1[0], ep1[1], ep1[2], ep1[3], t);
     uint32_t w1_0 = __byte_perm(ep1[0], ep1[1], 0x5410u);
     uint32_t w1_1 = __byte_perm(ep1[2], ep1[3], 0x5410u);
     uint32_t w1_2 = __byte_perm(ep1[0], ep1[1], 0x7632u);
     uint32_t w1_3 = __byte_perm(ep1[2], ep1[3], 0x7632u);
-    if (v1) stg_cs_u4(p_ptr1 + k_off, make_uint4(w1_0, w1_1, w1_2, w1_3));
+    if (v1) stg_wb_u4(p_ptr1 + k_off, make_uint4(w1_0, w1_1, w1_2, w1_3));
 
     // 4. In-register transpose -> exact m16n8k32 A fragments for A' @ F_B (ks=0 and ks=32, zero SMEM!)
     transpose4x4_u32_lanes(w0_0, w0_1, w0_2, w0_3, t);
@@ -2193,8 +2209,8 @@ void k_noisy_quant_tc_peel_a_bk128(
     if (kt + 1 < n_k128) load_f_stage(nxt, int(k0 + 128ull));
 
     // Prefetch second 64 cols (same 128B cache line!) while computing first 64 cols
-    uint4 c0_h1 = v0 ? __ldg(reinterpret_cast<const uint4*>(c_ptr0 + k0 + 64ull)) : make_uint4(0u, 0u, 0u, 0u);
-    uint4 c1_h1 = v1 ? __ldg(reinterpret_cast<const uint4*>(c_ptr1 + k0 + 64ull)) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 c0_h1 = v0 ? ldg_cs_u4(c_ptr0 + k0 + 64ull) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 c1_h1 = v1 ? ldg_cs_u4(c_ptr1 + k0 + 64ull) : make_uint4(0u, 0u, 0u, 0u);
 
     process_half64(cur, 0, k0, c0_h0, c1_h0, sc0, sc1);
 
@@ -2205,10 +2221,10 @@ void k_noisy_quant_tc_peel_a_bk128(
     uint2 sc1_nxt = make_uint2(0x3F803F80u, 0x3F803F80u);
     if (kt + 1 < n_k128) {
       const size_t k_nxt = k0 + 128ull;
-      if (v0) c0_nxt = __ldg(reinterpret_cast<const uint4*>(c_ptr0 + k_nxt));
-      if (v1) c1_nxt = __ldg(reinterpret_cast<const uint4*>(c_ptr1 + k_nxt));
-      if (v0 && s_ptr0) sc0_nxt = __ldg(reinterpret_cast<const uint2*>(s_ptr0 + (k_nxt >> 3)));
-      if (v1 && s_ptr1) sc1_nxt = __ldg(reinterpret_cast<const uint2*>(s_ptr1 + (k_nxt >> 3)));
+      if (v0) c0_nxt = ldg_cs_u4(c_ptr0 + k_nxt);
+      if (v1) c1_nxt = ldg_cs_u4(c_ptr1 + k_nxt);
+      if (v0 && s_ptr0) sc0_nxt = ldg_cs_u2(s_ptr0 + (k_nxt >> 3));
+      if (v1 && s_ptr1) sc1_nxt = ldg_cs_u2(s_ptr1 + (k_nxt >> 3));
     }
 
     process_half64(cur, 1, k0 + 64ull, c0_h1, c1_h1, sc0, sc1);
