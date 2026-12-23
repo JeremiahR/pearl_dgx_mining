@@ -94,8 +94,130 @@ def main() -> None:
     )
 
     # 5. engine/model/model.cu: Model::set_pearl + touch_active + CUDA-graph-safe decode mining (wq_b & wo_b)
+    model_cu_path = eng / "model" / "model.cu"
+    model_cu_has_dec_idx_ov = "if (!dec_idx_ov) dsk::rmsnorm" in model_cu_path.read_text()
+    if model_cu_has_dec_idx_ov:
+        wqb_decode_old = (
+            "  } else if (wide) {\n"
+            "    if (!dec_idx_ov) dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));\n"
+            "    dsk::gemm_fp8_p(oq, os, R, qseg, q_nseg, kQLora, st);\n"
+            "  } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)\n"
+            "    if (!dec_idx_ov) dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy\n"
+            "    if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)\n"
+            "      dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, q_nseg, kQLora, c8k, st, sk_ix);\n"
+            "    else\n"
+            "      dsk::gemv_fp8_multi(oq, os, R, qseg, q_nseg, kQLora, c8k, st, sk_ix);\n"
+            "  } else {\n"
+            "    dsk::GemvCfg cq = c8k;\n"
+            "    if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
+            "    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, q_nseg, kQLora, cq, st, nullptr, nullptr, nullptr,\n"
+            "                       sk_ix);\n"
+            "  }"
+        )
+        wqb_decode_new = (
+            "  } else if (wide) {\n"
+            "    if (!dec_idx_ov) dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));\n"
+            "    const int r4 = R & ~3;\n"
+            "    if (pearl_rt && pearl_wqb_handles[L] >= 0 && r4 > 0 &&\n"
+            "        pearl_rt->try_decode_gemm_fp8(pearl_wqb_handles[L], oq, os, q, r4, st)) {\n"
+            "      if (R > r4) {\n"
+            "        const dsk::Fp8Seg qt{w.wqb, w.sqb, q + (size_t)r4 * kQ, kQ};\n"
+            "        dsk::gemm_fp8_p(oq + (size_t)r4 * kQLora, os + (size_t)r4 * (kQLora / 32), R - r4, &qt, 1, kQLora, st);\n"
+            "      }\n"
+            "      if (q_nseg > 1) dsk::gemm_fp8_p(oq, os, R, &qseg[1], 1, kQLora, st);\n"
+            "    } else {\n"
+            "      dsk::gemm_fp8_p(oq, os, R, qseg, q_nseg, kQLora, st);\n"
+            "    }\n"
+            "  } else if (pearl_rt && pearl_rt->decode_enabled() && pearl_wqb_handles[L] >= 0 && R >= 4 && (R % 4) == 0 &&\n"
+            "             pearl_rt->try_decode_gemm_rmsnorm(pearl_wqb_handles[L], qa, w.q_norm, kNormEps, q, R, st)) {\n"
+            "    if (q_nseg > 1) {\n"
+            "      if (R > dsk::kLowRows && unfused16()) {\n"
+            "        dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, sb, norm_nt(c8k, R));\n"
+            "        if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)\n"
+            "          dsk::gemv_fp8_r16_mt2(oq, os, R, &qseg[1], 1, kQLora, c8k, sb, sk_ix);\n"
+            "        else\n"
+            "          dsk::gemv_fp8_multi(oq, os, R, &qseg[1], 1, kQLora, c8k, sb, sk_ix);\n"
+            "      } else {\n"
+            "        dsk::GemvCfg cq = c8k;\n"
+            "        if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
+            "        dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, &qseg[1], 1, kQLora, cq, sb, nullptr, nullptr, nullptr, sk_ix);\n"
+            "      }\n"
+            "    }\n"
+            "  } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)\n"
+            "    if (!dec_idx_ov) dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy\n"
+            "    if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)\n"
+            "      dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, q_nseg, kQLora, c8k, st, sk_ix);\n"
+            "    else\n"
+            "      dsk::gemv_fp8_multi(oq, os, R, qseg, q_nseg, kQLora, c8k, st, sk_ix);\n"
+            "  } else {\n"
+            "    dsk::GemvCfg cq = c8k;\n"
+            "    if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
+            "    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, q_nseg, kQLora, cq, st, nullptr, nullptr, nullptr,\n"
+            "                       sk_ix);\n"
+            "  }"
+        )
+    else:
+        wqb_decode_old = (
+            "  } else if (wide) {\n"
+            "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));\n"
+            "    dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);\n"
+            "  } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)\n"
+            "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy\n"
+            "    if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)\n"
+            "      dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
+            "    else\n"
+            "      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
+            "  } else {\n"
+            "    dsk::GemvCfg cq = c8k;\n"
+            "    if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
+            "    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st, nullptr, nullptr, nullptr,\n"
+            "                       sk_ix);\n"
+            "  }"
+        )
+        wqb_decode_new = (
+            "  } else if (wide) {\n"
+            "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));\n"
+            "    const int r4 = R & ~3;\n"
+            "    if (pearl_rt && pearl_wqb_handles[L] >= 0 && r4 > 0 &&\n"
+            "        pearl_rt->try_decode_gemm_fp8(pearl_wqb_handles[L], oq, os, q, r4, st)) {\n"
+            "      if (R > r4) {\n"
+            "        const dsk::Fp8Seg qt{w.wqb, w.sqb, q + (size_t)r4 * kQ, kQ};\n"
+            "        dsk::gemm_fp8_p(oq + (size_t)r4 * kQLora, os + (size_t)r4 * (kQLora / 32), R - r4, &qt, 1, kQLora, st);\n"
+            "      }\n"
+            "      if (idx_src(L)) dsk::gemm_fp8_p(oq, os, R, &qseg[1], 1, kQLora, st);\n"
+            "    } else {\n"
+            "      dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);\n"
+            "    }\n"
+            "  } else if (pearl_rt && pearl_rt->decode_enabled() && pearl_wqb_handles[L] >= 0 && R >= 4 && (R % 4) == 0 &&\n"
+            "             pearl_rt->try_decode_gemm_rmsnorm(pearl_wqb_handles[L], qa, w.q_norm, kNormEps, q, R, st)) {\n"
+            "    if (idx_src(L)) {\n"
+            "      if (R > dsk::kLowRows && unfused16()) {\n"
+            "        dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, sb, norm_nt(c8k, R));\n"
+            "        if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)\n"
+            "          dsk::gemv_fp8_r16_mt2(oq, os, R, &qseg[1], 1, kQLora, c8k, sb, sk_ix);\n"
+            "        else\n"
+            "          dsk::gemv_fp8_multi(oq, os, R, &qseg[1], 1, kQLora, c8k, sb, sk_ix);\n"
+            "      } else {\n"
+            "        dsk::GemvCfg cq = c8k;\n"
+            "        if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
+            "        dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, &qseg[1], 1, kQLora, cq, sb, nullptr, nullptr, nullptr, sk_ix);\n"
+            "      }\n"
+            "    }\n"
+            "  } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)\n"
+            "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy\n"
+            "    if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)\n"
+            "      dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
+            "    else\n"
+            "      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
+            "  } else {\n"
+            "    dsk::GemvCfg cq = c8k;\n"
+            "    if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
+            "    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st, nullptr, nullptr, nullptr,\n"
+            "                       sk_ix);\n"
+            "  }"
+        )
     patch_file(
-        eng / "model" / "model.cu",
+        model_cu_path,
         [
             (
                 "void Model::set_ctl(uint32_t v) { __atomic_store_n(d_->ctl_h, v, __ATOMIC_RELEASE); }",
@@ -117,55 +239,7 @@ def main() -> None:
                 "  const int slot = (int)(n % ops::kOutSlots);\n"
                 "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));",
             ),
-            (
-                "  } else if (wide) {\n"
-                "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));\n"
-                "    dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);\n"
-                "  } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)\n"
-                "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy\n"
-                "    if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)\n"
-                "      dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
-                "    else\n"
-                "      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
-                "  } else {\n"
-                "    dsk::GemvCfg cq = c8k;\n"
-                "    if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
-                "    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st, nullptr, nullptr, nullptr,\n"
-                "                       sk_ix);\n"
-                "  }",
-                "  } else if (wide) {\n"
-                "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));\n"
-                "    const int r4 = R & ~3;\n"
-                "    if (pearl_rt && pearl_wqb_handles[L] >= 0 && r4 > 0 &&\n"
-                "        pearl_rt->try_decode_gemm_fp8(pearl_wqb_handles[L], oq, os, q, r4, st)) {\n"
-                "      if (R > r4) {\n"
-                "        const dsk::Fp8Seg qt{w.wqb, w.sqb, q + (size_t)r4 * kQ, kQ};\n"
-                "        dsk::gemm_fp8_p(oq + (size_t)r4 * kQLora, os + (size_t)r4 * (kQLora / 32), R - r4, &qt, 1, kQLora, st);\n"
-                "      }\n"
-                "      if (idx_src(L)) dsk::gemm_fp8_p(oq, os, R, &qseg[1], 1, kQLora, st);\n"
-                "    } else {\n"
-                "      dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);\n"
-                "    }\n"
-                "  } else if (pearl_rt && pearl_rt->decode_enabled() && pearl_wqb_handles[L] >= 0 && R >= 4 && (R % 4) == 0 &&\n"
-                "             pearl_rt->try_decode_gemm_rmsnorm(pearl_wqb_handles[L], qa, w.q_norm, kNormEps, q, R, st)) {\n"
-                "    if (idx_src(L)) {\n"
-                "      dsk::GemvCfg cq = c8k;\n"
-                "      if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
-                "      dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, &qseg[1], 1, kQLora, cq, sb, nullptr, nullptr, nullptr, nullptr);\n"
-                "    }\n"
-                "  } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)\n"
-                "    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy\n"
-                "    if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)\n"
-                "      dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
-                "    else\n"
-                "      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);\n"
-                "  } else {\n"
-                "    dsk::GemvCfg cq = c8k;\n"
-                "    if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
-                "    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st, nullptr, nullptr, nullptr,\n"
-                "                       sk_ix);\n"
-                "  }",
-            ),
+            (wqb_decode_old, wqb_decode_new),
             (
                 "  } else if (wide) {\n"
                 "    dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oq, os, st);\n"
@@ -1099,6 +1173,250 @@ def main() -> None:
             ),
         ],
         "PEARL_V4_FUSE_WQ_WKV",
+    )
+
+    # 13. v0.7.0 Decode L2PF Redirection, R=12 ix_wqb Fix, Decode Quiesce Hook, and TOA wq_b cat4 split4 Wiring.
+    #     Uses distinct marker "PEARL_V4_V070" so it applies cleanly to both fresh and v0.6.0-patched ds41f trees.
+    patch_file(
+        eng / "model" / "impl.h",
+        [
+            (
+                "  std::array<int, kLayers> pearl_wq_wkv_handles = [] { std::array<int, kLayers> a; a.fill(-1); return a; }();  // PEARL_V4_FUSE_WQ_WKV\n"
+                "  void pearl_register_prefill_layers();",
+                "  std::array<int, kLayers> pearl_wq_wkv_handles = [] { std::array<int, kLayers> a; a.fill(-1); return a; }();  // PEARL_V4_FUSE_WQ_WKV\n"
+                "  std::array<int, kLayers> pearl_toa_wqb4_h = [] { std::array<int, kLayers> a; a.fill(-1); return a; }();  // PEARL_V4_V070\n"
+                "  void pearl_register_prefill_layers();",
+            )
+        ],
+        "PEARL_V4_V070",
+    )
+
+    model_cu_v070_replacements = [
+        (
+            "  if (pearl_rt) pearl_rt->touch_active();\n"
+            "  const int slot = (int)(n % ops::kOutSlots);\n"
+            "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));",
+            "  if (pearl_rt) { pearl_rt->touch_active(); pearl_rt->wait_prep_quiesce(); }  // PEARL_V4_V070\n"
+            "  const int slot = (int)(n % ops::kOutSlots);\n"
+            "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));",
+        ),
+        (
+            "  const dsk::L2pfTarget t[dsk::kL2pfTargets] = {\n"
+            "      {{w.wqa, w.sqa, w.wkv, w.skv},\n"
+            "       {(size_t)kQaPart * kDim, s8(kQaPart, kDim), (size_t)kKvPart * kDim, s8(kKvPart, kDim)}},\n"
+            "      {{w.wqb, w.sqb, w.ix_wqb, w.ix_sqb}, {(size_t)kQ * kQLora, s8(kQ, kQLora), ix, ix ? s8(kIdxQ, kQLora) : 0}},\n"
+            "      {{w.woa, w.soa}, {(size_t)kOPart * kWoaK, s8(kOPart, kWoaK)}},\n"
+            "      {{w.wob, w.sob}, {(size_t)kDim * kOPart, s8(kDim, kOPart)}},\n"
+            "      {{w.gate}, {(size_t)kExperts * kDim * 2}},\n"
+            "      // the shared expert (FP8, this rank's intermediate columns); only a DSGB10_L2PF plan uses them\n"
+            "      {{w.moe.sh_w1, w.moe.sh_s1, w.moe.sh_w3, w.moe.sh_s3},\n"
+            "       {(size_t)kInterTile * kDim, s8(kInterTile, kDim), (size_t)kInterTile * kDim, s8(kInterTile, kDim)}},\n"
+            "      {{w.moe.sh_w2, w.moe.sh_s2}, {(size_t)kDim * kInterTile, s8(kDim, kInterTile)}}};\n"
+            "  fork(sc);",
+            "  dsk::L2pfTarget t[dsk::kL2pfTargets] = {\n"
+            "      {{w.wqa, w.sqa, w.wkv, w.skv},\n"
+            "       {(size_t)kQaPart * kDim, s8(kQaPart, kDim), (size_t)kKvPart * kDim, s8(kKvPart, kDim)}},\n"
+            "      {{w.wqb, w.sqb, w.ix_wqb, w.ix_sqb}, {(size_t)kQ * kQLora, s8(kQ, kQLora), ix, ix ? s8(kIdxQ, kQLora) : 0}},\n"
+            "      {{w.woa, w.soa}, {(size_t)kOPart * kWoaK, s8(kOPart, kWoaK)}},\n"
+            "      {{w.wob, w.sob}, {(size_t)kDim * kOPart, s8(kDim, kOPart)}},\n"
+            "      {{w.gate}, {(size_t)kExperts * kDim * 2}},\n"
+            "      // the shared expert (FP8, this rank's intermediate columns); only a DSGB10_L2PF plan uses them\n"
+            "      {{w.moe.sh_w1, w.moe.sh_s1, w.moe.sh_w3, w.moe.sh_s3},\n"
+            "       {(size_t)kInterTile * kDim, s8(kInterTile, kDim), (size_t)kInterTile * kDim, s8(kInterTile, kDim)}},\n"
+            "      {{w.moe.sh_w2, w.moe.sh_s2}, {(size_t)kDim * kInterTile, s8(kDim, kInterTile)}}};\n"
+            "  // PEARL_V4_V070: redirect L2 prefetch from unused Mia w.wqb/w.wob to Pearl's d_b_prime/d_b_peel on mined decode layers\n"
+            "  static const bool pearl_l2pf_redir =\n"
+            "      !std::getenv(\"PEARL_L2PF_REDIRECT\") || std::atoi(std::getenv(\"PEARL_L2PF_REDIRECT\")) != 0;\n"
+            "  if (pearl_l2pf_redir && pearl_rt && pearl_rt->decode_enabled()) {\n"
+            "    const int p_stride = pearl_rt->decode_layer_stride();\n"
+            "    if (p_stride > 0 && (L % p_stride) == 0 && R >= 4 && R <= pearl_rt->decode_max_m() && (R % 4) == 0) {\n"
+            "      if (pearl_wqb_handles[L] >= 0) {\n"
+            "        const void *bp = nullptr, *bpeel = nullptr;\n"
+            "        size_t bp_bytes = 0, bpeel_bytes = 0;\n"
+            "        if (pearl_rt->get_layer_b_ptrs(pearl_wqb_handles[L], &bp, &bp_bytes, &bpeel, &bpeel_bytes) &&\n"
+            "            bp && bp_bytes >= 16) {\n"
+            "          t[dsk::kL2pfWqb].p[0] = bp;\n"
+            "          t[dsk::kL2pfWqb].n[0] = bp_bytes;\n"
+            "          t[dsk::kL2pfWqb].p[1] = (bpeel && bpeel_bytes >= 16) ? bpeel : nullptr;\n"
+            "          t[dsk::kL2pfWqb].n[1] = (bpeel && bpeel_bytes >= 16) ? bpeel_bytes : 0;\n"
+            "        }\n"
+            "      }\n"
+            "      if (pearl_wob_handles[L][rank] >= 0) {\n"
+            "        const void *bp = nullptr, *bpeel = nullptr;\n"
+            "        size_t bp_bytes = 0, bpeel_bytes = 0;\n"
+            "        if (pearl_rt->get_layer_b_ptrs(pearl_wob_handles[L][rank], &bp, &bp_bytes, &bpeel, &bpeel_bytes) &&\n"
+            "            bp && bp_bytes >= 16) {\n"
+            "          t[dsk::kL2pfWob].p[0] = bp;\n"
+            "          t[dsk::kL2pfWob].n[0] = bp_bytes;\n"
+            "          t[dsk::kL2pfWob].p[1] = (bpeel && bpeel_bytes >= 16) ? bpeel : nullptr;\n"
+            "          t[dsk::kL2pfWob].n[1] = (bpeel && bpeel_bytes >= 16) ? bpeel_bytes : 0;\n"
+            "        }\n"
+            "      }\n"
+            "    }\n"
+            "  }\n"
+            "  fork(sc);",
+        ),
+    ]
+    old_ix_wqb_bug = (
+        "    if (idx_src(L)) {\n"
+        "      dsk::GemvCfg cq = c8k;\n"
+        "      if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
+        "      dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, &qseg[1], 1, kQLora, cq, sb, nullptr, nullptr, nullptr, nullptr);\n"
+        "    }"
+    )
+    if old_ix_wqb_bug in model_cu_path.read_text():
+        model_cu_v070_replacements.append(
+            (
+                old_ix_wqb_bug,
+                "    if (idx_src(L)) {\n"
+                "      if (R > dsk::kLowRows && unfused16()) {\n"
+                "        dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, sb, norm_nt(c8k, R));\n"
+                "        if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)\n"
+                "          dsk::gemv_fp8_r16_mt2(oq, os, R, &qseg[1], 1, kQLora, c8k, sb, sk_ix);\n"
+                "        else\n"
+                "          dsk::gemv_fp8_multi(oq, os, R, &qseg[1], 1, kQLora, c8k, sb, sk_ix);\n"
+                "      } else {\n"
+                "        dsk::GemvCfg cq = c8k;\n"
+                "        if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;\n"
+                "        dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, &qseg[1], 1, kQLora, cq, sb, nullptr, nullptr, nullptr, sk_ix);\n"
+                "      }\n"
+                "    }",
+            )
+        )
+    patch_file(model_cu_path, model_cu_v070_replacements, "PEARL_V4_V070")
+
+    patch_file(
+        eng / "model" / "spec.cu",
+        [
+            (
+                "  const cudaGraphExec_t e = spec_graph(scan_ctx(pos_last));\n"
+                "  const int slot = (int)(n % ops::kOutSlots);\n"
+                "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));\n"
+                "  CUDA_CHECK(cudaGraphLaunch(e, st));",
+                "  const cudaGraphExec_t e = spec_graph(scan_ctx(pos_last));\n"
+                "  if (pearl_rt) pearl_rt->wait_prep_quiesce();  // PEARL_V4_V070\n"
+                "  const int slot = (int)(n % ops::kOutSlots);\n"
+                "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));\n"
+                "  CUDA_CHECK(cudaGraphLaunch(e, st));",
+            ),
+            (
+                "  const cudaGraphExec_t e = spec_graph(scan_ctx(std::min(pos_bound, opt.max_ctx - 1)));\n"
+                "  const int slot = (int)(n % ops::kOutSlots);\n"
+                "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));\n"
+                "  CUDA_CHECK(cudaGraphLaunch(e, st));",
+                "  const cudaGraphExec_t e = spec_graph(scan_ctx(std::min(pos_bound, opt.max_ctx - 1)));\n"
+                "  if (pearl_rt) pearl_rt->wait_prep_quiesce();\n"
+                "  const int slot = (int)(n % ops::kOutSlots);\n"
+                "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));\n"
+                "  CUDA_CHECK(cudaGraphLaunch(e, st));",
+            ),
+            (
+                "  const cudaGraphExec_t e = spec_batch_graph(scan_ctx(pos_last));\n"
+                "  const int slot = (int)(n % ops::kOutSlots);\n"
+                "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));\n"
+                "  CUDA_CHECK(cudaGraphLaunch(e, st));",
+                "  const cudaGraphExec_t e = spec_batch_graph(scan_ctx(pos_last));\n"
+                "  if (pearl_rt) pearl_rt->wait_prep_quiesce();\n"
+                "  const int slot = (int)(n % ops::kOutSlots);\n"
+                "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));\n"
+                "  CUDA_CHECK(cudaGraphLaunch(e, st));",
+            ),
+            (
+                "  const cudaGraphExec_t e = spec_batch_graph(scan_ctx(std::min(b.pos_bound, opt.max_ctx - 1)), in.copy_on != 0);\n"
+                "  const int slot = (int)(n % ops::kOutSlots);\n"
+                "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));\n"
+                "  CUDA_CHECK(cudaGraphLaunch(e, st));",
+                "  const cudaGraphExec_t e = spec_batch_graph(scan_ctx(std::min(b.pos_bound, opt.max_ctx - 1)), in.copy_on != 0);\n"
+                "  if (pearl_rt) pearl_rt->wait_prep_quiesce();\n"
+                "  const int slot = (int)(n % ops::kOutSlots);\n"
+                "  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));\n"
+                "  CUDA_CHECK(cudaGraphLaunch(e, st));",
+            ),
+        ],
+        "PEARL_V4_V070",
+    )
+
+    patch_file(
+        eng / "model" / "prefill.cu",
+        [
+            (
+                "  int reg_wq_wkv = 0, reg_wqa = 0, reg_wkv = 0, reg_wqb = 0, reg_toa_wqb = 0, reg_wob = 0, reg_sh13 = 0;",
+                "  int reg_wq_wkv = 0, reg_wqa = 0, reg_wkv = 0, reg_wqb = 0, reg_toa_wqb = 0, reg_toa_wqb4 = 0, reg_wob = 0, reg_sh13 = 0;  // PEARL_V4_V070",
+            ),
+            (
+                "    if (do_toa_wqb && L < 20 && pf->toa && g.wqb && g.sqb) {\n"
+                "      for (int k = 0; k < kRanks; ++k) {\n"
+                "        if (pearl_toa_wqb_handles[L][k] < 0) {\n"
+                "          int h = pearl_rt->register_infer_layer_l1_fp8(L, g.wqb + k * wqb_b, g.sqb + k * sqb_b, kQ, kQLora, st);\n"
+                "          if (h >= 0) { pearl_toa_wqb_handles[L][k] = h; ++reg_toa_wqb; }\n"
+                "        }\n"
+                "      }\n"
+                "      if (pearl_wqb_handles[L] < 0 && pearl_toa_wqb_handles[L][rank] >= 0)\n"
+                "        pearl_wqb_handles[L] = pearl_toa_wqb_handles[L][rank];  // zero-VRAM alias for decode!\n"
+                "    } else if (do_wqb && pearl_wqb_handles[L] < 0 && lw[L].wqb && lw[L].sqb) {",
+                "    if (do_toa_wqb && L < 20 && pf->toa && g.wqb && g.sqb) {\n"
+                "      if (pearl_rt->fuse_toa_wqb() && kRanks == 4) {\n"
+                "        if (pearl_toa_wqb4_h[L] < 0) {\n"
+                "          int h = pearl_rt->register_infer_layer_fp8_cat4(\n"
+                "              \"toa_wqb_L\" + std::to_string(L), g.wqb,\n"
+                "              reinterpret_cast<const uint32_t*>(g.sqb), 4 * kQ, kQLora, kQ);\n"
+                "          if (h >= 0) { pearl_toa_wqb4_h[L] = h; ++reg_toa_wqb4; }\n"
+                "        }\n"
+                "        const int dec_stride = pearl_rt->decode_layer_stride();\n"
+                "        if (do_wqb && pearl_rt->decode_enabled() && dec_stride > 0 && (L % dec_stride) == 0 &&\n"
+                "            pearl_wqb_handles[L] < 0 && lw[L].wqb && lw[L].sqb) {\n"
+                "          int h = pearl_rt->register_infer_layer_l1_fp8(L, lw[L].wqb, lw[L].sqb, kQ, kQLora, st);\n"
+                "          if (h >= 0) { pearl_wqb_handles[L] = h; ++reg_wqb; }\n"
+                "        }\n"
+                "      } else {\n"
+                "        for (int k = 0; k < kRanks; ++k) {\n"
+                "          if (pearl_toa_wqb_handles[L][k] < 0) {\n"
+                "            int h = pearl_rt->register_infer_layer_l1_fp8(L, g.wqb + k * wqb_b, g.sqb + k * sqb_b, kQ, kQLora, st);\n"
+                "            if (h >= 0) { pearl_toa_wqb_handles[L][k] = h; ++reg_toa_wqb; }\n"
+                "          }\n"
+                "        }\n"
+                "        if (pearl_wqb_handles[L] < 0 && pearl_toa_wqb_handles[L][rank] >= 0)\n"
+                "          pearl_wqb_handles[L] = pearl_toa_wqb_handles[L][rank];  // zero-VRAM alias for decode!\n"
+                "      }\n"
+                "    } else if (do_wqb && pearl_wqb_handles[L] < 0 && lw[L].wqb && lw[L].sqb) {",
+            ),
+            (
+                '  if (rank == 0 && (reg_wq_wkv + reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob + reg_sh13) > 0)\n'
+                '    std::printf("pearl[rank 0]: registered VRAM-slim FP8 layers: wq_wkv=%d wq_a=%d wkv=%d wq_b=%d toa_wqb=%d wo_b=%d sh13=%d (total=%d)\\n",\n'
+                "                reg_wq_wkv, reg_wqa, reg_wkv, reg_wqb, reg_toa_wqb, reg_wob, reg_sh13,\n"
+                "                reg_wq_wkv + reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_wob + reg_sh13);",
+                '  if (rank == 0 && (reg_wq_wkv + reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_toa_wqb4 + reg_wob + reg_sh13) > 0)\n'
+                '    std::printf("pearl[rank 0]: registered VRAM-slim FP8 layers: wq_wkv=%d wq_a=%d wkv=%d wq_b=%d toa_wqb=%d toa_wqb4=%d wo_b=%d sh13=%d (total=%d)\\n",\n'
+                "                reg_wq_wkv, reg_wqa, reg_wkv, reg_wqb, reg_toa_wqb, reg_toa_wqb4, reg_wob, reg_sh13,\n"
+                "                reg_wq_wkv + reg_wqa + reg_wkv + reg_wqb + reg_toa_wqb + reg_toa_wqb4 + reg_wob + reg_sh13);",
+            ),
+            (
+                "    const int n4 = n & ~3;\n"
+                "    if (pearl_rt && L < 20 && n4 > 0) {\n"
+                "      int hs[kRanks];\n"
+                "      bf16* outs[kRanks];",
+                "    const int n4 = n & ~3;\n"
+                "    if (pearl_rt && L < 20 && kRanks == 4 && pearl_toa_wqb4_h[L] >= 0 && n4 > 0) {\n"
+                "      bf16* const out0 = p.q + (size_t)0 * n * kQ;\n"
+                "      bf16* const out1 = p.q + (size_t)1 * n * kQ;\n"
+                "      bf16* const out2 = p.q + (size_t)2 * n * kQ;\n"
+                "      bf16* const out3 = p.q + (size_t)3 * n * kQ;\n"
+                "      if (pearl_rt->try_infer_gemm_fp8_split4(pearl_toa_wqb4_h[L], n4, p.qr, out0, out1, out2, out3, kQ, st)) {\n"
+                "        if (n > n4) {\n"
+                "          for (int k = 0; k < kRanks; ++k) {\n"
+                "            const dsk::Fp8Seg qseg_t{g.wqb + k * wqb_b, g.sqb + k * sqb_b, p.q + ((size_t)k * n + n4) * kQ, kQ};\n"
+                "            dsk::gemm_fp8_p(qq_loc + (size_t)n4 * kQLora, qs_loc + (size_t)n4 * (kQLora / 32), n - n4, &qseg_t, 1, kQLora, st);\n"
+                "          }\n"
+                "        }\n"
+                "        return;\n"
+                "      }\n"
+                "    }\n"
+                "    if (pearl_rt && L < 20 && n4 > 0) {\n"
+                "      int hs[kRanks];\n"
+                "      bf16* outs[kRanks];",
+            ),
+        ],
+        "PEARL_V4_V070",
     )
 
     print("All ds41f patches applied cleanly!")
