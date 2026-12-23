@@ -323,8 +323,8 @@ pub fn build_ssh_control_args(ctrl_path: &str) -> Vec<String> {
     ]
 }
 
-/// Single remote SSH probe command: collects GPU power/temp/clock, MemAvailable, and pearl_stats.json in one round-trip.
-pub const REMOTE_PROBE_QUERY: &str = "nvidia-smi --query-gpu=power.draw,temperature.gpu,clocks.gr --format=csv,noheader,nounits | head -n1; awk '/^MemAvailable:/{printf \"MEM_MIB=%d\\n\", int($2/1024)}' /proc/meminfo; if [ -r ~/dsgb10/service/run/pearl_stats.json ]; then printf 'PEARL_STATS_BEGIN\\n'; cat ~/dsgb10/service/run/pearl_stats.json 2>/dev/null || true; printf '\\nPEARL_STATS_END\\n'; fi";
+/// Single remote SSH probe command: collects GPU power/temp/clock, MemAvailable, and the newest pearl_stats[_rank*].json in one round-trip.
+pub const REMOTE_PROBE_QUERY: &str = "nvidia-smi --query-gpu=power.draw,temperature.gpu,clocks.gr --format=csv,noheader,nounits | head -n1; awk '/^MemAvailable:/{printf \"MEM_MIB=%d\\n\", int($2/1024)}' /proc/meminfo; sf=$(ls -t ~/dsgb10/service/run/pearl_stats_rank*.json ~/dsgb10/service/run/pearl_stats.json 2>/dev/null | head -n1); if [ -n \"$sf\" ] && [ -r \"$sf\" ]; then printf 'PEARL_STATS_BEGIN\\n'; cat \"$sf\" 2>/dev/null || true; printf '\\nPEARL_STATS_END\\n'; fi";
 
 fn probe_single_host(
     host: &str,

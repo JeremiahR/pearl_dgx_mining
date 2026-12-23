@@ -707,6 +707,7 @@ def main() -> None:
                 "      wd.started = now_s();\n"
                 "      if (m.pearl() && c.spec_thresh >= 0.0f) m.pearl()->set_idle_power_pct((double)c.spec_thresh);\n"
                 "      m.pearl_mine_idle_slice(c.n > 0 ? c.n : 1);\n"
+                "      ring.barrier();\n"
                 "      wd.started = 0;",
             ),
             (
@@ -867,6 +868,7 @@ def main() -> None:
                 "      bcast(ring_, c);\n"
                 "      wd_.started = now_s();\n"
                 "      pearl_sleep_ms_ = m_.pearl_mine_idle_slice(c.n);\n"
+                "      ring_.barrier();\n"
                 "      wd_.started = 0;\n"
                 "    }\n"
                 "  }\n"
@@ -1414,6 +1416,27 @@ def main() -> None:
                 "    if (pearl_rt && L < 20 && n4 > 0) {\n"
                 "      int hs[kRanks];\n"
                 "      bf16* outs[kRanks];",
+            ),
+            (
+                "uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced,\n"
+                "                        int lbeg, int lend) {\n"
+                "  return d_->prefill(a, M, sp, handle, snaps, ced, lbeg, lend);\n"
+                "}",
+                "uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced,\n"
+                "                        int lbeg, int lend) {\n"
+                "  if (d_->pearl_rt) d_->pearl_rt->touch_active();  // PEARL_V4_V070\n"
+                "  return d_->prefill(a, M, sp, handle, snaps, ced, lbeg, lend);\n"
+                "}",
+            ),
+            (
+                "  d_->prefill_pair(slot0, M0, handle0, sp0, slot1, M1, handle1, sp1, lbeg, lend, out0, out1);",
+                "  if (d_->pearl_rt) d_->pearl_rt->touch_active();  // PEARL_V4_V070\n"
+                "  d_->prefill_pair(slot0, M0, handle0, sp0, slot1, M1, handle1, sp1, lbeg, lend, out0, out1);",
+            ),
+            (
+                "  return d_->prefill_ced_replay(P, sp, handle, snaps, lbeg, lend);",
+                "  if (d_->pearl_rt) d_->pearl_rt->touch_active();  // PEARL_V4_V070\n"
+                "  return d_->prefill_ced_replay(P, sp, handle, snaps, lbeg, lend);",
             ),
         ],
         "PEARL_V4_V070",

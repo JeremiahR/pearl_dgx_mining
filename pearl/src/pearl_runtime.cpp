@@ -1958,14 +1958,19 @@ struct PearlRuntime::Impl {
         }
         if (matched) continue;
       }
-      // Yield B-prep whenever live inference is active (or within 250 ms turn gap) —
-      // applies to BOTH initial warmup and ancestor rotation so background prep_st
-      // never causes a ~2.6 s latency spike during an active prefill/decode request!
+      // Yield B-prep whenever live inference is active or recently active:
+      // - Initial startup warmup (!was_ready): yield only during active inference (< 0.25 s) so startup finishes fast.
+      // - Ancestor block rotation (was_ready): require >= 5.0 s of true quiet idle AND cap to 8 layers/tick so
+      //   background prep_st NEVER collides with back-to-back prompts, replay, or batch-16 decode!
       {
         const double tnow = now_s();
         sync_infer_activity_ts(tnow);
+        const double min_idle_s = was_ready ? 5.0 : 0.25;
         if (infer_in_flight.load(std::memory_order_acquire) > 0 ||
-            (tnow - last_infer_call_s.load(std::memory_order_acquire)) < 0.25) {
+            (tnow - last_infer_call_s.load(std::memory_order_acquire)) < min_idle_s) {
+          break;
+        }
+        if (was_ready && newly_prepared >= 8) {
           break;
         }
       }
