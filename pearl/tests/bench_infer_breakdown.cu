@@ -133,6 +133,7 @@ struct PreparedSliceB {
   float* d_inv_alpha_b = nullptr;
   uint8_t* d_f_a = nullptr;
   uint8_t* d_f_b = nullptr;
+  uint8_t* d_f_b_t = nullptr;
   uint32_t* d_hb = nullptr;
   uint32_t* d_seed_b = nullptr;
   uint32_t* d_nk_b = nullptr;
@@ -206,6 +207,7 @@ struct PreparedSliceB {
     CUDA_CHECK(cudaMalloc(&d_inv_alpha_b, size_t(n) * 4));
     CUDA_CHECK(cudaMalloc(&d_f_a, size_t(k) * 32));
     CUDA_CHECK(cudaMalloc(&d_f_b, size_t(k) * 32));
+    CUDA_CHECK(cudaMalloc(&d_f_b_t, size_t(k) * 32));
     CUDA_CHECK(cudaMalloc(&d_hb, 32));
     CUDA_CHECK(cudaMalloc(&d_seed_b, 32));
     CUDA_CHECK(cudaMalloc(&d_nk_b, 32));
@@ -245,7 +247,7 @@ struct PreparedSliceB {
     CUDA_CHECK(cudaMemcpy(d_seed_b, sb, 32, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_nk_b, nkb, 32, cudaMemcpyHostToDevice));
     pearl::launch_generate_noise_lines(d_nk_b, 0, 1, d_f_a, k, 0);
-    pearl::launch_generate_noise_lines(d_nk_b, 1, 1, d_f_b, k, 0);
+    pearl::launch_generate_noise_lines(d_nk_b, 1, 1, d_f_b, k, 0, d_f_b_t);
     pearl::launch_noisy_quant(d_bc, d_bs, d_ssq, d_amax, d_nk_b, 1, d_f_b, d_f_a,
                               d_b_prime, nullptr, d_inv_alpha_b, d_b_peel, n, k, 0);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -267,7 +269,7 @@ struct PreparedSliceB {
   void destroy() {
     auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     freep(d_b_prime); freep(d_b_peel); freep(d_inv_alpha_b);
-    freep(d_f_a); freep(d_f_b); freep(d_hb); freep(d_seed_b); freep(d_nk_b);
+    freep(d_f_a); freep(d_f_b); freep(d_f_b_t); freep(d_hb); freep(d_seed_b); freep(d_nk_b);
   }
 };
 
@@ -1070,8 +1072,9 @@ static void bench_decode_shape(const char* name, int M, int N, int K,
   CUDA_CHECK(cudaMemcpy(d_bnd, bnd_h, 32, cudaMemcpyHostToDevice));
 
   double prep_us = time_us(ws, warmup, iters, [&] {
-    pearl::launch_decode_prep_a_fp8(d_x, d_xs, ws.d_ac[0], ws.d_as[0], d_ka, B.d_seed_b, B.d_f_a, B.d_f_b,
-                                    ws.d_ak[0], ws.d_ap[0], ws.d_inva[0], ws.d_apeel[0], M, K, ws.st);
+    pearl::launch_decode_prep_a_fp8(d_x, d_xs, ws.d_ac[0], ws.d_as[0], d_ka, B.d_seed_b, B.d_f_a, B.d_f_b_t,
+                                    ws.d_ak[0], ws.d_ap[0], ws.d_inva[0], ws.d_apeel[0], M, K, ws.st,
+                                    true, ws.d_scr[0]);
   });
   double gemm_us = time_us(ws, warmup, iters, [&] {
     pearl::launch_decode_gemm_sm121(ws.d_ap[0], B.d_b_prime, ws.d_apeel[0], B.d_b_peel, ws.d_inva[0], B.d_inv_alpha_b,
@@ -1079,8 +1082,9 @@ static void bench_decode_shape(const char* name, int M, int N, int K,
                                     ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.d_dec_stats, ws.st);
   });
   double tot_us = time_us(ws, warmup, iters, [&] {
-    pearl::launch_decode_prep_a_fp8(d_x, d_xs, ws.d_ac[0], ws.d_as[0], d_ka, B.d_seed_b, B.d_f_a, B.d_f_b,
-                                    ws.d_ak[0], ws.d_ap[0], ws.d_inva[0], ws.d_apeel[0], M, K, ws.st);
+    pearl::launch_decode_prep_a_fp8(d_x, d_xs, ws.d_ac[0], ws.d_as[0], d_ka, B.d_seed_b, B.d_f_a, B.d_f_b_t,
+                                    ws.d_ak[0], ws.d_ap[0], ws.d_inva[0], ws.d_apeel[0], M, K, ws.st,
+                                    true, ws.d_scr[0]);
     pearl::launch_decode_gemm_sm121(ws.d_ap[0], B.d_b_prime, ws.d_apeel[0], B.d_b_peel, ws.d_inva[0], B.d_inv_alpha_b,
                                     d_out, M, N, K, ws.d_ak[0], B.d_hb, d_bnd, 0u, ws.h_hit,
                                     ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.d_dec_stats, ws.st);

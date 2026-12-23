@@ -2425,10 +2425,12 @@ struct PearlRuntime::Impl {
     infer_activity_gen.fetch_add(1, std::memory_order_release);
 
     if (m <= 16 && (size_t)m * (size_t)k <= 32768ull) {
-      // Track B: 2-kernel fused decode path (1-CTA A-prep + BM=16 BN=128 BK=64 decode GEMM!)
+      // Track B: fused decode path (slim-L1I 256T / PDL multi-CTA A-prep with d_f_b_t + BM=16 BN=128 BK=64 decode GEMM!)
+      const bool use_fb_t = (L->d_f_b_t != nullptr);
       launch_decode_prep_a_fp8(d_x_fp8, d_x_ue8m0, d_fa_codes[0], d_fa_scales[0],
-                               d_dec_ka, L->d_seed_b, L->d_f_a, L->d_f_b,
-                               d_fak[0], d_fa_prime[0], d_fa_inva[0], d_fa_peel[0], m, k, st);
+                               d_dec_ka, L->d_seed_b, L->d_f_a, use_fb_t ? L->d_f_b_t : L->d_f_b,
+                               d_fak[0], d_fa_prime[0], d_fa_inva[0], d_fa_peel[0], m, k, st,
+                               use_fb_t, d_fscr[0]);
       launch_decode_gemm_sm121(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel,
                                d_fa_inva[0], L->d_inv_alpha_b, d_out_bf16, m, n, k,
                                d_fak[0], L->d_hb, d_bnd, uint32_t(handle), h_fhit,
@@ -2474,9 +2476,11 @@ struct PearlRuntime::Impl {
 
     inf_prev_x = nullptr;
     infer_activity_gen.fetch_add(1, std::memory_order_release);
+    const bool use_fb_t = (L->d_f_b_t != nullptr);
     launch_decode_prep_a_rmsnorm(d_x_bf16, d_norm_w, eps, d_fa_codes[0], d_fa_scales[0],
-                                 d_dec_ka, L->d_seed_b, L->d_f_a, L->d_f_b,
-                                 d_fak[0], d_fa_prime[0], d_fa_inva[0], d_fa_peel[0], m, k, st);
+                                 d_dec_ka, L->d_seed_b, L->d_f_a, use_fb_t ? L->d_f_b_t : L->d_f_b,
+                                 d_fak[0], d_fa_prime[0], d_fa_inva[0], d_fa_peel[0], m, k, st,
+                                 use_fb_t, d_fscr[0]);
     launch_decode_gemm_sm121(d_fa_prime[0], L->d_b_prime, d_fa_peel[0], L->d_b_peel,
                              d_fa_inva[0], L->d_inv_alpha_b, d_out_bf16, m, n, k,
                              d_fak[0], L->d_hb, d_bnd, uint32_t(handle), h_fhit,
