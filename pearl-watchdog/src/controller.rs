@@ -441,10 +441,12 @@ impl WatchdogController {
         (false, String::new())
     }
 
-    /// Return `(should_restart_infer_gateway, reason)` if the V4 FP8 inference gateway wedges.
+    /// Return `(should_restart_infer_gateway, reason)` if the V4 FP8 inference gateway wedges
+    /// or its TCP bridge endpoint becomes unreachable.
     pub fn check_infer_gateway_heal(
         &mut self,
         pearl_stats: Option<&JsonValue>,
+        bridge_tcp_ok: bool,
         now_ts: f64,
     ) -> (bool, String) {
         let Some(stats) = pearl_stats else {
@@ -462,7 +464,7 @@ impl WatchdogController {
             .get("infer_gateway_connected")
             .and_then(JsonValue::as_bool)
             .unwrap_or(true);
-        if !connected {
+        if !connected || !bridge_tcp_ok {
             if self.infer_gw_unhealthy_since == 0.0 {
                 self.infer_gw_unhealthy_since = now_ts;
             } else if (now_ts - self.infer_gw_unhealthy_since) >= self.cfg.gw_disconnect_s
@@ -472,7 +474,18 @@ impl WatchdogController {
                 self.last_infer_gw_restart_ts = now_ts;
                 self.infer_gw_unhealthy_since = 0.0;
                 self.infer_gw_restarts += 1;
-                let reason = format!("infer gateway ({infer_network}) disconnected for {dur}s");
+                let reason = match (connected, bridge_tcp_ok) {
+                    (false, false) => format!(
+                        "infer gateway ({infer_network}) disconnected & bridge TCP unreachable for {dur}s"
+                    ),
+                    (true, false) => format!(
+                        "infer gateway bridge TCP unreachable ({infer_network}) for {dur}s"
+                    ),
+                    (false, true) => {
+                        format!("infer gateway ({infer_network}) disconnected for {dur}s")
+                    }
+                    (true, true) => unreachable!(),
+                };
                 self.last_action = format!("self_heal_infer_gateway: {reason}");
                 self.last_action_ts = now_ts;
                 return (true, reason);
@@ -697,12 +710,21 @@ mod tests {
 
         // Testnet2 infer gateway self-heal after >= 60s disconnect
         let disc = parse(r#"{"infer_network": "testnet2", "infer_gateway_connected": false}"#).unwrap();
-        let (heal, _) = c.check_infer_gateway_heal(Some(&disc), 1000.0);
+        let (heal, _) = c.check_infer_gateway_heal(Some(&disc), true, 1000.0);
         assert!(!heal);
-        let (heal2, reason2) = c.check_infer_gateway_heal(Some(&disc), 1065.0);
+        let (heal2, reason2) = c.check_infer_gateway_heal(Some(&disc), true, 1065.0);
         assert!(heal2);
         assert!(reason2.contains("testnet2"));
         assert_eq!(c.infer_gw_restarts, 1);
+
+        // Bridge TCP unreachable triggers self-heal even if pearl_stats still shows connected=true
+        let conn = parse(r#"{"infer_network": "testnet2", "infer_gateway_connected": true}"#).unwrap();
+        let (heal3, _) = c.check_infer_gateway_heal(Some(&conn), false, 1400.0);
+        assert!(!heal3);
+        let (heal4, reason4) = c.check_infer_gateway_heal(Some(&conn), false, 1465.0);
+        assert!(heal4);
+        assert!(reason4.contains("bridge TCP unreachable"));
+        assert_eq!(c.infer_gw_restarts, 2);
     }
 
     #[test]

@@ -62,10 +62,16 @@ class PerynGateway:
         self._load_persisted_counts()
 
         self._pool_writer: asyncio.StreamWriter | None = None
+        self.conn_epoch: int = 0
         self._rpc_id = 10
         self._pending_submits: dict[int, asyncio.Future] = {}
         self._connected_ev = asyncio.Event()
         self._stop = asyncio.Event()
+        self._ready_ev = asyncio.Event()
+        self._client_writers: set[asyncio.StreamWriter] = set()
+        self._client_tasks: set[asyncio.Task] = set()
+        self._unix_srv: asyncio.AbstractServer | None = None
+        self._tcp_srv: asyncio.AbstractServer | None = None
 
     def _load_persisted_counts(self) -> None:
         if not self.stats_path:
@@ -165,6 +171,7 @@ class PerynGateway:
             "diff": float(params.get("diff", 0)),
             "ancestor_headers": anc_b64,
             "received_ts": time.time(),
+            "conn_epoch": self.conn_epoch,
         }
         self.current_job = job
         res_obj = {
@@ -220,6 +227,7 @@ class PerynGateway:
                 )
                 self._configure_keepalive(writer)
                 self._pool_writer = writer
+                self.conn_epoch += 1
 
                 # Subscribe & authorize
                 await self._send_pool(
@@ -307,9 +315,13 @@ class PerynGateway:
                 if self._pool_writer is not None:
                     try:
                         self._pool_writer.close()
-                        await self._pool_writer.wait_closed()
+                        await asyncio.wait_for(self._pool_writer.wait_closed(), timeout=2.0)
                     except Exception:
-                        pass
+                        try:
+                            if self._pool_writer.transport is not None:
+                                self._pool_writer.transport.abort()
+                        except Exception:
+                            pass
                     self._pool_writer = None
                 pool_idx += 1
                 wait_s = 0.5 if "failback to primary" in str(e) else backoff
@@ -333,12 +345,17 @@ class PerynGateway:
                 await asyncio.wait_for(self._connected_ev.wait(), timeout=reconnect_wait_s)
             except asyncio.TimeoutError:
                 pass
-            cur = self.current_job
-            if cur is not None and job.get("height", 0) and cur.get("height", 0) > job.get("height", 0):
-                self.shares_stale += 1
-                return False, "stale job (new block during reconnect)"
         if not self.connected or self._pool_writer is None:
             return False, "pool disconnected"
+        if job.get("conn_epoch") != self.conn_epoch:
+            self.shares_stale += 1
+            self.write_stats()
+            return False, "stale_epoch"
+        cur = self.current_job
+        if cur is not None and job.get("height", 0) and cur.get("height", 0) > job.get("height", 0):
+            self.shares_stale += 1
+            self.write_stats()
+            return False, "stale job (new block during reconnect)"
 
         self._rpc_id += 1
         rid = self._rpc_id
@@ -365,11 +382,21 @@ class PerynGateway:
             self.consecutive_submit_errors += 1
             self.write_stats()
             if self.consecutive_submit_errors >= 3 and self._pool_writer is not None:
-                print("peryn-gateway: 3 consecutive submit timeouts/errors -> forcing pool reconnect", file=sys.stderr, flush=True)
+                print(
+                    "peryn-gateway: 3 consecutive submit timeouts/errors -> aborting pool transport",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 try:
-                    self._pool_writer.close()
+                    if self._pool_writer.transport is not None:
+                        self._pool_writer.transport.abort()
+                    else:
+                        self._pool_writer.close()
                 except Exception:
-                    pass
+                    try:
+                        self._pool_writer.close()
+                    except Exception:
+                        pass
             return False, f"submit error: {e}"
 
         if resp.get("result") is True:
@@ -395,6 +422,10 @@ class PerynGateway:
         return False, msg
 
     async def _handle_miner(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._client_tasks.add(task)
+        self._client_writers.add(writer)
         try:
             while not self._stop.is_set():
                 line = await reader.readline()
@@ -439,14 +470,21 @@ class PerynGateway:
 
                 writer.write((json.dumps(resp, separators=(",", ":")) + "\n").encode())
                 await writer.drain()
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             pass
         finally:
+            self._client_writers.discard(writer)
+            if task is not None:
+                self._client_tasks.discard(task)
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
             except Exception:
-                pass
+                try:
+                    if writer.transport is not None:
+                        writer.transport.abort()
+                except Exception:
+                    pass
 
     async def run(self) -> None:
         if self.unix_path:
@@ -459,6 +497,9 @@ class PerynGateway:
         tcp_srv = await asyncio.start_server(
             self._handle_miner, host=self.tcp_host, port=self.tcp_port, limit=16 * 1024 * 1024
         )
+        self._unix_srv = unix_srv
+        self._tcp_srv = tcp_srv
+        self._ready_ev.set()
         print(
             f"peryn-gateway: listening on unix://{self.unix_path} and tcp://{self.tcp_host}:{self.tcp_port}",
             flush=True,
@@ -466,16 +507,51 @@ class PerynGateway:
 
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, self._stop.set)
+            try:
+                loop.add_signal_handler(sig, self._stop.set)
+            except (NotImplementedError, RuntimeError):
+                pass
 
         pool_task = asyncio.create_task(self._pool_loop())
         stats_task = asyncio.create_task(self._stats_loop())
         await self._stop.wait()
         pool_task.cancel()
         stats_task.cancel()
+        if self._pool_writer is not None:
+            try:
+                if self._pool_writer.transport is not None:
+                    self._pool_writer.transport.abort()
+                else:
+                    self._pool_writer.close()
+            except Exception:
+                pass
+        # Actively close/cancel persistent miner client sockets so Python 3.12+ wait_closed() never hangs
+        for w in list(self._client_writers):
+            try:
+                w.close()
+                if w.transport is not None:
+                    w.transport.abort()
+            except Exception:
+                pass
+        for t in list(self._client_tasks):
+            if not t.done():
+                t.cancel()
+        if self._client_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*list(self._client_tasks), return_exceptions=True),
+                    timeout=2.0,
+                )
+            except asyncio.TimeoutError:
+                pass
         unix_srv.close()
         tcp_srv.close()
-        await asyncio.gather(unix_srv.wait_closed(), tcp_srv.wait_closed(), return_exceptions=True)
+        await asyncio.gather(
+            asyncio.wait_for(unix_srv.wait_closed(), timeout=2.0),
+            asyncio.wait_for(tcp_srv.wait_closed(), timeout=2.0),
+            return_exceptions=True,
+        )
+        await asyncio.gather(pool_task, stats_task, return_exceptions=True)
 
 
 def parse_pools(url_list: str) -> list[tuple[str, int]]:

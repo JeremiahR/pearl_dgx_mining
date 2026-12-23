@@ -17,8 +17,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cluster::{
-    check_inference_health, check_tcp_port, heal_infer_gateway, heal_mainnet_gateway,
-    sample_cluster_telemetry, SparkTelemetry,
+    aggregate_cluster_stats, check_inference_health, check_tcp_port, heal_infer_gateway,
+    heal_mainnet_gateway, sample_cluster_telemetry, SparkTelemetry,
 };
 use controller::{get_profile, WatchdogController};
 use json_mini::{parse as parse_json, JsonValue};
@@ -72,6 +72,8 @@ struct Args {
     profile: Option<String>,
     metrics_url: String,
     vision_addr: String,
+    infer_bridge_addr: String,
+    infer_gateway_host: Option<String>,
     install_systemd: bool,
 }
 
@@ -100,6 +102,15 @@ impl Args {
         let mut profile: Option<String> = None;
         let mut metrics_url = "http://127.0.0.1:8888/metrics".to_string();
         let mut vision_addr = "10.99.0.2:18950".to_string();
+        let mut infer_bridge_addr = env::var("PEARL_INFER_BRIDGE_ADDR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "127.0.0.1:8338".to_string());
+        let mut infer_gateway_host = env::var("PEARL_INFER_GATEWAY_HOST")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let mut install_systemd = false;
 
         let raw_args: Vec<String> = iter.into_iter().map(|s| s.as_ref().to_string()).collect();
@@ -171,6 +182,13 @@ impl Args {
                 "--vision-addr" => {
                     vision_addr = next_val("--vision-addr")?;
                 }
+                "--infer-bridge-addr" => {
+                    infer_bridge_addr = next_val("--infer-bridge-addr")?;
+                }
+                "--infer-gateway-host" => {
+                    let h = next_val("--infer-gateway-host")?.trim().to_string();
+                    infer_gateway_host = if h.is_empty() { None } else { Some(h) };
+                }
                 "--install-systemd" => {
                     install_systemd = true;
                 }
@@ -199,6 +217,8 @@ impl Args {
             profile,
             metrics_url,
             vision_addr,
+            infer_bridge_addr,
+            infer_gateway_host,
             install_systemd,
         }))
     }
@@ -222,6 +242,8 @@ OPTIONS:
   --gw-service <UNIT>        Systemd user unit for mainnet gateway (default: pearl-gateway-mainnet.service)
   --metrics-url <URL>        dsfront metrics endpoint (default: http://127.0.0.1:8888/metrics)
   --vision-addr <HOST:PORT>  Vision encoder TCP health address (default: 10.99.0.2:18950)
+  --infer-bridge-addr <ADDR> Infer gateway bridge TCP address (default: $PEARL_INFER_BRIDGE_ADDR or 127.0.0.1:8338)
+  --infer-gateway-host <H>   SSH host for remote infer gateway self-heal (default: $PEARL_INFER_GATEWAY_HOST or parsed from bridge addr)
   --install-systemd          Install and start ~/.config/systemd/user/pearl-watchdog.service
   -V, --version              Print version
   -h, --help                 Print this help message",
@@ -417,6 +439,7 @@ fn build_status_json(
     infer_active: bool,
     dsfront_healthy: bool,
     vision_healthy: bool,
+    infer_bridge_healthy: bool,
     min_mem_gib: Option<f64>,
     mem_tight_host: &str,
 ) -> JsonValue {
@@ -437,6 +460,7 @@ fn build_status_json(
     }
 
     let cluster_w = round_2(power_sum);
+    let cluster_stats = aggregate_cluster_stats(telem, now_ts, 20.0);
     let min_mem_json = match min_mem_gib {
         Some(v) => JsonValue::Float(v),
         None => JsonValue::Null,
@@ -458,11 +482,13 @@ fn build_status_json(
         ("infer_active", JsonValue::Bool(infer_active)),
         ("dsfront_healthy", JsonValue::Bool(dsfront_healthy)),
         ("vision_healthy", JsonValue::Bool(vision_healthy)),
+        ("infer_bridge_healthy", JsonValue::Bool(infer_bridge_healthy)),
         ("hottest_spark", JsonValue::Str(hottest_host)),
         ("hottest_temp_c", JsonValue::Float(hottest_temp)),
         ("min_mem_avail_gib", min_mem_json),
         ("mem_tight_spark", JsonValue::Str(mem_tight_host.to_string())),
         ("cluster_power_w", JsonValue::Float(cluster_w)),
+        ("cluster_stats", cluster_stats.to_json()),
         ("sparks", JsonValue::Object(sparks_entries)),
         (
             "thermal_adjustments",
@@ -502,6 +528,12 @@ fn install_systemd(args: &Args) -> io::Result<()> {
     }
     if let Some(ref prof) = args.profile {
         exec_cmd.push_str(&format!(" --profile {prof}"));
+    }
+    if args.infer_bridge_addr != "127.0.0.1:8338" {
+        exec_cmd.push_str(&format!(" --infer-bridge-addr {}", args.infer_bridge_addr));
+    }
+    if let Some(ref host) = args.infer_gateway_host {
+        exec_cmd.push_str(&format!(" --infer-gateway-host {host}"));
     }
 
     let unit = format!(
@@ -577,7 +609,7 @@ fn main() {
         }
 
         // 3. Sample all Sparks in parallel & run derivative-damped, inference-aware, memory-guarded thermal control
-        let telem = sample_cluster_telemetry(&args.hosts);
+        let telem = sample_cluster_telemetry(&args.hosts, &args.run_dir);
         let temps: BTreeMap<String, f64> =
             telem.iter().map(|(h, v)| (h.clone(), v.temp_c)).collect();
 
@@ -594,6 +626,8 @@ fn main() {
 
         let (dsfront_healthy, infer_active) = check_inference_health(&args.metrics_url);
         let vision_healthy = check_tcp_port(&args.vision_addr, Duration::from_millis(400));
+        let infer_bridge_healthy =
+            check_tcp_port(&args.infer_bridge_addr, Duration::from_millis(400));
 
         let (new_pct, changed) = ctrl.step_thermal(
             &temps,
@@ -620,12 +654,12 @@ fn main() {
 
         let pearl_stats = read_json_file(&sync.paths.stats_file);
         let (should_heal_inf, inf_reason) =
-            ctrl.check_infer_gateway_heal(pearl_stats.as_ref(), now);
+            ctrl.check_infer_gateway_heal(pearl_stats.as_ref(), infer_bridge_healthy, now);
         if should_heal_inf {
             log_line(&format!(
                 "pearl-watchdog: SELF-HEALING testnet2 gateway + bridge ({inf_reason})"
             ));
-            heal_infer_gateway();
+            heal_infer_gateway(&args.infer_bridge_addr, args.infer_gateway_host.as_deref());
         }
 
         // 5. Write atomic status JSON for pearl-ctl.sh & sparkDash
@@ -636,6 +670,7 @@ fn main() {
             infer_active,
             dsfront_healthy,
             vision_healthy,
+            infer_bridge_healthy,
             min_mem_gib,
             &mem_tight_host,
         );
@@ -670,6 +705,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::RankPearlStats;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -731,6 +767,14 @@ mod tests {
                 temp_c: 66.0,
                 clock_mhz: 2100,
                 mem_avail_gib: Some(18.5),
+                pearl_stats: Some(RankPearlStats {
+                    ts: 1766464995.0,
+                    tmac_s: 36.2,
+                    infer_tflops: 10.5,
+                    infer_calls: 120,
+                    infer_proofs_submitted: 3,
+                    infer_proofs_accepted: 3,
+                }),
             },
         );
         telem.insert(
@@ -740,6 +784,14 @@ mod tests {
                 temp_c: 69.5,
                 clock_mhz: 2150,
                 mem_avail_gib: Some(14.25),
+                pearl_stats: Some(RankPearlStats {
+                    ts: 1766464996.0,
+                    tmac_s: 38.8,
+                    infer_tflops: 11.25,
+                    infer_calls: 125,
+                    infer_proofs_submitted: 4,
+                    infer_proofs_accepted: 3,
+                }),
             },
         );
         let temps: BTreeMap<String, f64> =
@@ -751,6 +803,7 @@ mod tests {
             &ctrl,
             &telem,
             false,
+            true,
             true,
             true,
             Some(14.25),
@@ -776,11 +829,13 @@ mod tests {
             "infer_active",
             "dsfront_healthy",
             "vision_healthy",
+            "infer_bridge_healthy",
             "hottest_spark",
             "hottest_temp_c",
             "min_mem_avail_gib",
             "mem_tight_spark",
             "cluster_power_w",
+            "cluster_stats",
             "sparks",
             "thermal_adjustments",
             "thermal_backoffs",
@@ -819,6 +874,83 @@ mod tests {
             parsed.get("min_mem_avail_gib").and_then(JsonValue::as_f64),
             Some(14.25)
         );
+        assert_eq!(
+            parsed
+                .get("infer_bridge_healthy")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let cs = parsed.get("cluster_stats").expect("cluster_stats");
+        assert_eq!(cs.get("ranks_reporting").and_then(JsonValue::as_i64), Some(2));
+        assert_eq!(cs.get("cluster_tmac_s").and_then(JsonValue::as_f64), Some(75.0));
+        assert_eq!(
+            cs.get("cluster_infer_tflops").and_then(JsonValue::as_f64),
+            Some(21.75)
+        );
+        assert_eq!(
+            cs.get("cluster_infer_calls").and_then(JsonValue::as_i64),
+            Some(245)
+        );
+        assert_eq!(
+            cs.get("cluster_infer_proofs_submitted")
+                .and_then(JsonValue::as_i64),
+            Some(7)
+        );
+        assert_eq!(
+            cs.get("cluster_infer_proofs_accepted")
+                .and_then(JsonValue::as_i64),
+            Some(6)
+        );
+        let per_rank = cs.get("per_rank_tmac_s").expect("per_rank_tmac_s");
+        assert_eq!(per_rank.get("spark-1").and_then(JsonValue::as_f64), Some(36.2));
+        assert_eq!(per_rank.get("spark-3").and_then(JsonValue::as_f64), Some(38.8));
+    }
+
+    #[test]
+    fn status_json_4_rank_cluster_stats_full_fleet() {
+        let ctrl = WatchdogController::new("med");
+        let now = 1766466000.0;
+        let mut telem = BTreeMap::new();
+        for (host, tmac, tf, calls, sub, acc) in [
+            ("spark-1", 40.0, 25.0, 100, 4, 4),
+            ("spark-2", 35.5, 24.5, 98, 5, 4),
+            ("spark-3", 28.0, 25.25, 101, 3, 3),
+            ("spark-4", 41.25, 25.75, 103, 6, 5),
+        ] {
+            telem.insert(
+                host.to_string(),
+                SparkTelemetry {
+                    power_w: 50.0,
+                    temp_c: 66.0,
+                    clock_mhz: 2100,
+                    mem_avail_gib: Some(16.0),
+                    pearl_stats: Some(RankPearlStats {
+                        ts: now - 5.0,
+                        tmac_s: tmac,
+                        infer_tflops: tf,
+                        infer_calls: calls,
+                        infer_proofs_submitted: sub,
+                        infer_proofs_accepted: acc,
+                    }),
+                },
+            );
+        }
+        let status = build_status_json(now, &ctrl, &telem, false, true, true, false, Some(16.0), "spark-1");
+        let parsed = parse_json(&status.to_pretty_string()).expect("valid JSON");
+        assert_eq!(
+            parsed
+                .get("infer_bridge_healthy")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        let cs = parsed.get("cluster_stats").expect("cluster_stats");
+        assert_eq!(cs.get("ranks_reporting").and_then(JsonValue::as_i64), Some(4));
+        // 40 + 35.5 + 28 + 41.25 = 144.75 (NOT 40 * 4 = 160!)
+        assert_eq!(cs.get("cluster_tmac_s").and_then(JsonValue::as_f64), Some(144.75));
+        assert_eq!(cs.get("cluster_infer_tflops").and_then(JsonValue::as_f64), Some(100.5));
+        assert_eq!(cs.get("cluster_infer_calls").and_then(JsonValue::as_i64), Some(402));
+        assert_eq!(cs.get("cluster_infer_proofs_submitted").and_then(JsonValue::as_i64), Some(18));
+        assert_eq!(cs.get("cluster_infer_proofs_accepted").and_then(JsonValue::as_i64), Some(16));
     }
 
     #[test]

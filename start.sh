@@ -20,7 +20,7 @@ PEARL_IDLE_POWER_PCT="${PEARL_IDLE_POWER_PCT:-45}"
 PEARL_MAX_POWER_W="${PEARL_MAX_POWER_W:-100}"
 PEARL_MAX_TEMP_C="${PEARL_MAX_TEMP_C:-78}"
 PEARL_IDLE_RESUME_MS="${PEARL_IDLE_RESUME_MS:-250}"
-PEARL_STALE_JOB_TIMEOUT_S="${PEARL_STALE_JOB_TIMEOUT_S:-180}"
+PEARL_STALE_JOB_TIMEOUT_S="${PEARL_STALE_JOB_TIMEOUT_S:-480}"
 PEARL_IDLE_M="${PEARL_IDLE_M:-4096}"
 PEARL_IDLE_N="${PEARL_IDLE_N:-16384}"
 PEARL_IDLE_K="${PEARL_IDLE_K:-4096}"
@@ -36,9 +36,10 @@ PEARL_DECODE_LAYER_STRIDE="${PEARL_DECODE_LAYER_STRIDE:-2}"
 PEARL_DECODE_MAX_M="${PEARL_DECODE_MAX_M:-12}"
 PEARL_REGISTER_LATE_LAYERS="${PEARL_REGISTER_LATE_LAYERS:-0}"
 PEARL_INFER_NETWORK="${PEARL_INFER_NETWORK:-testnet2}"
-PEARL_INFER_BRIDGE_PORT="${PEARL_INFER_BRIDGE_PORT:-8338}"
 PEARL_GATEWAY_BRIDGE_HOST="${PEARL_GATEWAY_BRIDGE_HOST:-127.0.0.1}"
 PEARL_GATEWAY_BRIDGE_PORT="${PEARL_GATEWAY_BRIDGE_PORT:-8337}"
+PEARL_INFER_BRIDGE_HOST="${PEARL_INFER_BRIDGE_HOST:-${PEARL_GATEWAY_BRIDGE_HOST}}"
+PEARL_INFER_BRIDGE_PORT="${PEARL_INFER_BRIDGE_PORT:-8338}"
 DSGB10_COPY_SAM="${DSGB10_COPY_SAM:-0}"
 DSGB10_COPY_SHARED="${DSGB10_COPY_SHARED:-0}"
 DSGB10_SPILL_E8="${DSGB10_SPILL_E8:-1}"
@@ -50,8 +51,20 @@ else
   RANK0_GW="unix:///tmp/pearlgw-testnet.sock"
 fi
 WORKER_GW="tcp://${PEARL_GATEWAY_BRIDGE_HOST}:${PEARL_GATEWAY_BRIDGE_PORT}"
-INFER_RANK0_GW="${PEARL_INFER_GATEWAY_RANK0_ADDR:-unix:///tmp/pearlgw-testnet.sock}"
-INFER_WORKER_GW="${PEARL_INFER_GATEWAY_ADDR:-tcp://${PEARL_GATEWAY_BRIDGE_HOST}:${PEARL_INFER_BRIDGE_PORT}}"
+if [[ -n "${PEARL_INFER_GATEWAY_RANK0_ADDR:-}" ]]; then
+  INFER_RANK0_GW="${PEARL_INFER_GATEWAY_RANK0_ADDR}"
+elif [[ "${PEARL_INFER_BRIDGE_HOST}" != "${PEARL_GATEWAY_BRIDGE_HOST}" ]]; then
+  INFER_RANK0_GW="tcp://${PEARL_INFER_BRIDGE_HOST}:${PEARL_INFER_BRIDGE_PORT}"
+else
+  INFER_RANK0_GW="unix:///tmp/pearlgw-testnet.sock"
+fi
+if [[ -n "${PEARL_INFER_GATEWAY_ADDR:-}" ]]; then
+  INFER_WORKER_GW="${PEARL_INFER_GATEWAY_ADDR}"
+elif [[ "${INFER_RANK0_GW}" == tcp://* ]]; then
+  INFER_WORKER_GW="${INFER_RANK0_GW}"
+else
+  INFER_WORKER_GW="tcp://${PEARL_INFER_BRIDGE_HOST}:${PEARL_INFER_BRIDGE_PORT}"
+fi
 
 BIN="${DSGB10_BIN:-${ROOT}/ds41f-engine/engine/build/server/dsgb10_rank}"
 if [[ ! -x "${BIN}" ]]; then
@@ -63,12 +76,11 @@ if [[ "${PEARL_ENABLE}" == "1" && "${PEARL_SKIP_SETUP:-0}" != "1" ]]; then
   bash "${ROOT}/scripts/setup-pearl-node.sh" "${PEARL_NETWORK}"
 fi
 
-# Preserve existing live pearl_idle_pct if already set by sparkDash/pearl-ctl.sh, else seed default
+# Seed pearl_idle_pct if missing, but do NOT overwrite PEARL_IDLE_POWER_PCT from the
+# transient watchdog file (which may hold a mem_guard/thermal-throttled 0/5/20% value).
 mkdir -p "$HOME/dsgb10/service/run"
 if [[ ! -f "$HOME/dsgb10/service/run/pearl_idle_pct" ]]; then
   echo "${PEARL_IDLE_POWER_PCT}" > "$HOME/dsgb10/service/run/pearl_idle_pct"
-else
-  PEARL_IDLE_POWER_PCT="$(cat "$HOME/dsgb10/service/run/pearl_idle_pct" | tr -d '[:space:]')"
 fi
 
 # Preserve existing live pearl_infer_mine if already set by sparkDash/pearl-ctl.sh, else seed default
@@ -136,6 +148,7 @@ echo "Starting 4x DGX Spark cluster with Pearl V3/V4 mining:"
 echo "  Binary:      ${DSGB10_BIN}"
 echo "  Idle net:    ${PEARL_NETWORK} (${PEARL_POOL_NAME}, wallet=${PEARL_MINING_ADDRESS})"
 echo "  Gateway:     rank0=${RANK0_GW}, workers=${WORKER_GW}"
+echo "  Infer GW:    rank0=${INFER_RANK0_GW}, workers=${INFER_WORKER_GW}"
 echo "  Idle cap:    ${PEARL_IDLE_POWER_PCT}% of ${PEARL_MAX_POWER_W}W/Spark (temp cap ${PEARL_MAX_TEMP_C}C)"
 echo "  Infer mine:  ${PEARL_INFER_MINE} (net=${PEARL_INFER_NETWORK}, decode=${PEARL_DECODE_MINE}, min_m=${PEARL_INFER_MIN_M}, stride=${PEARL_INFER_LAYER_STRIDE})"
 

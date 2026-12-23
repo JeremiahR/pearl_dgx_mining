@@ -766,3 +766,104 @@ test("idle bucket power is clamped to idle floor when idle mining is paused (pct
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("wd.cluster_stats overrides rank0 x sparkCount when fresh & >=2 ranks, honors safety guards, and falls back when stale", async () => {
+  // rank0 has tmac=40.0, inferTflops=10.0, inferCalls=100, proofsSubmitted=1, proofsAccepted=1; monitors has 2 sparks
+  // Extrapolated rank0 * 2 would be: tmac=80.0, inferTflops=20.0, inferCalls=200, proofs=2/2
+  const { tmpDir, confPath, histPath, monitors } = setupFixture({
+    tmac: 40.0,
+    inferTflops: 10.0,
+    inferCalls: 100,
+  });
+  const wdPath = path.join(tmpDir, "pearl_watchdog_status.json");
+  const pctPath = path.join(tmpDir, "pearl_idle_pct");
+  const nowS = Math.floor(Date.now() / 1000);
+
+  fs.writeFileSync(
+    wdPath,
+    JSON.stringify({
+      ts: nowS,
+      mode: "thermal",
+      profile: "med",
+      infer_active: false,
+      hottest_spark: "spark-3",
+      hottest_temp_c: 69.2,
+      cluster_stats: {
+        ranks_reporting: 4,
+        cluster_tmac_s: 144.75,
+        cluster_infer_tflops: 98.5,
+        cluster_infer_calls: 412,
+        cluster_infer_proofs_submitted: 19,
+        cluster_infer_proofs_accepted: 17,
+        per_rank_tmac_s: {
+          "spark-1": 40.0,
+          "spark-2": 35.5,
+          "spark-3": 28.0,
+          "spark-4": 41.25,
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+
+  const { createPearlMiningService } = await import(`../pearlMining.js?t=13-${Date.now()}`);
+  const svc = createPearlMiningService({ monitors, getSettings: () => ({}) });
+  try {
+    // 1. Fresh 4-rank cluster_stats overrides rank0 * sparkCount accurately
+    const st = svc.buildStatus();
+    assert.equal(st.hashrate.clusterTmacS, 144.75);
+    assert.equal(st.hashrate.clusterTflopsS, 289.5);
+    assert.equal(st.hashrate.ranksReporting, 4);
+    assert.equal(st.inference.tflopsDone, 98.5);
+    assert.equal(st.inference.calls, 412);
+    assert.equal(st.inference.proofsSubmitted, 19);
+    assert.equal(st.inference.proofsAccepted, 17);
+    assert.equal(st.inference.proofsRejected, 2);
+
+    // 2. Safety guard: wd.infer_active=true zeroes clusterTmacS even if cluster_stats.cluster_tmac_s > 0
+    const wdInfer = JSON.parse(fs.readFileSync(wdPath, "utf8"));
+    wdInfer.infer_active = true;
+    fs.writeFileSync(wdPath, JSON.stringify(wdInfer), "utf8");
+    const stInfer = svc.buildStatus();
+    assert.equal(stInfer.hashrate.clusterTmacS, 0);
+    assert.equal(stInfer.hashrate.clusterTflopsS, 0);
+    // Inference totals still report true 4-rank sums during inference
+    assert.equal(stInfer.inference.tflopsDone, 98.5);
+
+    // 3. Safety guard: idlePowerPct === 0 zeroes clusterTmacS even if cluster_stats.cluster_tmac_s > 0
+    wdInfer.infer_active = false;
+    fs.writeFileSync(wdPath, JSON.stringify(wdInfer), "utf8");
+    fs.writeFileSync(pctPath, "0\n", "utf8");
+    const stPaused = svc.buildStatus();
+    assert.equal(stPaused.hashrate.clusterTmacS, 0);
+    assert.equal(stPaused.hashrate.clusterTflopsS, 0);
+
+    // 4. Fallback to rank0 * sparkCount when watchdog status is stale (>35s)
+    fs.writeFileSync(pctPath, "50\n", "utf8");
+    wdInfer.ts = nowS - 60;
+    fs.writeFileSync(wdPath, JSON.stringify(wdInfer), "utf8");
+    const stStale = svc.buildStatus();
+    assert.equal(stStale.hashrate.clusterTmacS, 80.0);
+    assert.equal(stStale.inference.tflopsDone, 20.0);
+    assert.equal(stStale.inference.calls, 200);
+    assert.equal(stStale.inference.proofsSubmitted, 2);
+    assert.equal(stStale.inference.proofsAccepted, 2);
+
+    // 5. Fallback to rank0 * sparkCount when ranks_reporting < 2
+    wdInfer.ts = nowS;
+    wdInfer.cluster_stats.ranks_reporting = 1;
+    fs.writeFileSync(wdPath, JSON.stringify(wdInfer), "utf8");
+    const stSingle = svc.buildStatus();
+    assert.equal(stSingle.hashrate.clusterTmacS, 80.0);
+    assert.equal(stSingle.inference.calls, 200);
+  } finally {
+    svc.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

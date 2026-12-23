@@ -1037,9 +1037,21 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl, syn
     const sparkCount = fleet.count || 4;
     lastSparkCount = sparkCount;
     const nowMs = Date.now();
+    const wdCluster = wdFresh && wd?.cluster_stats && typeof wd.cluster_stats === "object" ? wd.cluster_stats : null;
+    const useClusterStats = Boolean(
+      wdCluster && Number.isFinite(Number(wdCluster.ranks_reporting)) && Number(wdCluster.ranks_reporting) >= 2
+    );
     const rawIdleIters = Number(rank0?.idle_iters || 0);
-    const rawInferCalls = Number(rank0?.infer_calls || 0) * sparkCount;
-    const rawInferTflops = Math.round(Number(rank0?.infer_tflops || 0) * sparkCount * 1000) / 1000;
+    const inferCallsTotal =
+      useClusterStats && Number.isFinite(Number(wdCluster.cluster_infer_calls))
+        ? Number(wdCluster.cluster_infer_calls)
+        : Number(rank0?.infer_calls || 0) * sparkCount;
+    const inferTflopsTotal =
+      useClusterStats && Number.isFinite(Number(wdCluster.cluster_infer_tflops))
+        ? Math.round(Number(wdCluster.cluster_infer_tflops) * 1000) / 1000
+        : Math.round(Number(rank0?.infer_tflops || 0) * sparkCount * 1000) / 1000;
+    const rawInferCalls = inferCallsTotal;
+    const rawInferTflops = inferTflopsTotal;
     // Detect real inference vs idle activity via monotonic counters (guards against stale rank0.tmac_s during long prefill)
     const inferAdvancedNow =
       (prevLiveInferCalls !== null && rawInferCalls > prevLiveInferCalls) ||
@@ -1051,15 +1063,24 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl, syn
       idleAdvancedNow || (lastIdleActivityTs > 0 && nowMs - lastIdleActivityTs < 15_000);
     const wdInferActive = Boolean(wdFresh && wd?.infer_active);
     const idleStaleDuringInfer = Boolean(
-      rank0Fresh &&
+      (rank0Fresh || useClusterStats) &&
         (wdInferActive ||
           (inferAdvancedNow && prevLiveIdleIters !== null && !idleAdvancedNow) ||
           (inferRecentlyActive && prevLiveIdleIters !== null && !idleRecentlyActive))
     );
-    const rank0Tmac = rank0Fresh && !idleStaleDuringInfer ? Number(rank0.tmac_s || 0) : 0;
-    const rank0Tflops = rank0Fresh && !idleStaleDuringInfer ? Number(rank0.tflops_s || 0) : 0;
-    const clusterTmacS = Math.round(rank0Tmac * sparkCount * 100) / 100;
-    const clusterTflopsS = Math.round(rank0Tflops * sparkCount * 100) / 100;
+    const idleGuardZero = idleStaleDuringInfer || idlePowerPct <= 0;
+    const rank0Tmac = rank0Fresh && !idleGuardZero ? Number(rank0.tmac_s || 0) : 0;
+    const rank0Tflops = rank0Fresh && !idleGuardZero ? Number(rank0.tflops_s || 0) : 0;
+    const clusterTmacS = idleGuardZero
+      ? 0
+      : useClusterStats && Number.isFinite(Number(wdCluster.cluster_tmac_s))
+        ? Math.round(Number(wdCluster.cluster_tmac_s) * 100) / 100
+        : Math.round(rank0Tmac * sparkCount * 100) / 100;
+    const clusterTflopsS = idleGuardZero
+      ? 0
+      : useClusterStats && Number.isFinite(Number(wdCluster.cluster_tmac_s))
+        ? Math.round(Number(wdCluster.cluster_tmac_s) * 2 * 100) / 100
+        : Math.round(rank0Tflops * sparkCount * 100) / 100;
     const maxPowerW = Number(rank0?.max_power_w || 100);
     const totalGpuPowerW =
       fleet.count > 0 ? fleet.totalW : Math.round(Number(rank0?.gpu_power_w || 0) * sparkCount * 10) / 10;
@@ -1108,11 +1129,20 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl, syn
         : null;
     const inferGwOnline = Boolean(rank0Fresh && (rank0?.infer_gateway_connected ?? (certVersion === 4 && rank0?.gateway_connected)));
     const inferNetwork = rank0?.infer_network || (certVersion === 4 ? (rank0?.network || "mainnet") : "testnet2");
-    const inferCallsTotal = Number(rank0?.infer_calls || 0) * sparkCount;
-    const inferTflopsTotal = Math.round(Number(rank0?.infer_tflops || 0) * sparkCount * 1000) / 1000;
-    const inferProofsSubmitted = Number(rank0?.infer_proofs_submitted || 0) * sparkCount;
-    const inferProofsAccepted = Number(rank0?.infer_proofs_accepted || 0) * sparkCount;
-    const inferProofsRejected = Number(rank0?.infer_proofs_rejected || 0) * sparkCount;
+    const inferProofsSubmitted =
+      useClusterStats && Number.isFinite(Number(wdCluster.cluster_infer_proofs_submitted))
+        ? Number(wdCluster.cluster_infer_proofs_submitted)
+        : Number(rank0?.infer_proofs_submitted || 0) * sparkCount;
+    const inferProofsAccepted =
+      useClusterStats && Number.isFinite(Number(wdCluster.cluster_infer_proofs_accepted))
+        ? Number(wdCluster.cluster_infer_proofs_accepted)
+        : Number(rank0?.infer_proofs_accepted || 0) * sparkCount;
+    const inferProofsRejected =
+      useClusterStats &&
+      Number.isFinite(Number(wdCluster.cluster_infer_proofs_submitted)) &&
+      Number.isFinite(Number(wdCluster.cluster_infer_proofs_accepted))
+        ? Math.max(0, inferProofsSubmitted - inferProofsAccepted)
+        : Number(rank0?.infer_proofs_rejected || 0) * sparkCount;
 
     const mainnetIsFp8 = certVersion === 4;
     const idleLabel = mainnetIsFp8 ? "mainnet-fp8 (idle)" : "mainnet-int7";
@@ -1293,6 +1323,8 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl, syn
         rank0TflopsS: Math.round(rank0Tflops * 100) / 100,
         clusterTmacS,
         clusterTflopsS,
+        ranksReporting: useClusterStats ? Number(wdCluster.ranks_reporting) : (rank0Fresh ? 1 : 0),
+        perRankTmacS: useClusterStats && wdCluster.per_rank_tmac_s ? wdCluster.per_rank_tmac_s : null,
         avg60mTmacS,
         idleIters: rawIdleIters,
         totalTflopsDone: Number(rank0?.total_tflops || 0) * sparkCount,

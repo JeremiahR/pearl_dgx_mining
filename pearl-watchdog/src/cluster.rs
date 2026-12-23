@@ -10,7 +10,17 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::json_mini::JsonValue;
+use crate::json_mini::{parse as parse_json, JsonValue};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankPearlStats {
+    pub ts: f64,
+    pub tmac_s: f64,
+    pub infer_tflops: f64,
+    pub infer_calls: i64,
+    pub infer_proofs_submitted: i64,
+    pub infer_proofs_accepted: i64,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SparkTelemetry {
@@ -18,6 +28,85 @@ pub struct SparkTelemetry {
     pub temp_c: f64,
     pub clock_mhz: i64,
     pub mem_avail_gib: Option<f64>,
+    pub pearl_stats: Option<RankPearlStats>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusterStats {
+    pub ranks_reporting: usize,
+    pub cluster_tmac_s: f64,
+    pub cluster_infer_tflops: f64,
+    pub cluster_infer_calls: i64,
+    pub cluster_infer_proofs_submitted: i64,
+    pub cluster_infer_proofs_accepted: i64,
+    pub per_rank_tmac_s: BTreeMap<String, f64>,
+}
+
+impl ClusterStats {
+    pub fn to_json(&self) -> JsonValue {
+        let per_rank: Vec<(String, JsonValue)> = self
+            .per_rank_tmac_s
+            .iter()
+            .map(|(host, tmac)| (host.clone(), JsonValue::Float(*tmac)))
+            .collect();
+        JsonValue::obj(vec![
+            ("ranks_reporting", JsonValue::Int(self.ranks_reporting as i64)),
+            ("cluster_tmac_s", JsonValue::Float(self.cluster_tmac_s)),
+            (
+                "cluster_infer_tflops",
+                JsonValue::Float(self.cluster_infer_tflops),
+            ),
+            ("cluster_infer_calls", JsonValue::Int(self.cluster_infer_calls)),
+            (
+                "cluster_infer_proofs_submitted",
+                JsonValue::Int(self.cluster_infer_proofs_submitted),
+            ),
+            (
+                "cluster_infer_proofs_accepted",
+                JsonValue::Int(self.cluster_infer_proofs_accepted),
+            ),
+            ("per_rank_tmac_s", JsonValue::Object(per_rank)),
+        ])
+    }
+}
+
+/// Sum per-rank `pearl_stats.json` metrics across all fresh ranks (`now_ts - ts <= max_age_s`).
+pub fn aggregate_cluster_stats(
+    telem: &BTreeMap<String, SparkTelemetry>,
+    now_ts: f64,
+    max_age_s: f64,
+) -> ClusterStats {
+    let mut ranks_reporting = 0usize;
+    let mut cluster_tmac_s = 0.0f64;
+    let mut cluster_infer_tflops = 0.0f64;
+    let mut cluster_infer_calls = 0i64;
+    let mut cluster_infer_proofs_submitted = 0i64;
+    let mut cluster_infer_proofs_accepted = 0i64;
+    let mut per_rank_tmac_s = BTreeMap::new();
+
+    for (host, t) in telem {
+        if let Some(ref s) = t.pearl_stats {
+            if (now_ts - s.ts) <= max_age_s {
+                ranks_reporting += 1;
+                cluster_tmac_s += s.tmac_s;
+                cluster_infer_tflops += s.infer_tflops;
+                cluster_infer_calls += s.infer_calls;
+                cluster_infer_proofs_submitted += s.infer_proofs_submitted;
+                cluster_infer_proofs_accepted += s.infer_proofs_accepted;
+                per_rank_tmac_s.insert(host.clone(), round_decimals(s.tmac_s, 2));
+            }
+        }
+    }
+
+    ClusterStats {
+        ranks_reporting,
+        cluster_tmac_s: round_decimals(cluster_tmac_s, 2),
+        cluster_infer_tflops: round_decimals(cluster_infer_tflops, 3),
+        cluster_infer_calls,
+        cluster_infer_proofs_submitted,
+        cluster_infer_proofs_accepted,
+        per_rank_tmac_s,
+    }
 }
 
 impl SparkTelemetry {
@@ -57,8 +146,47 @@ fn read_local_mem_avail_gib() -> Option<f64> {
     parse_proc_meminfo(&contents)
 }
 
+/// Parse a single Spark's `pearl_stats.json` payload for 4-rank aggregation.
+pub fn parse_rank_pearl_stats(raw_json: &str) -> Option<RankPearlStats> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let v = parse_json(trimmed).ok()?;
+    let ts = v.get("ts").and_then(JsonValue::as_f64)?;
+    if !ts.is_finite() || ts <= 0.0 {
+        return None;
+    }
+    let non_neg_f64 = |key: &str| -> f64 {
+        v.get(key)
+            .and_then(JsonValue::as_f64)
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .unwrap_or(0.0)
+    };
+    let non_neg_i64 = |key: &str| -> i64 {
+        v.get(key)
+            .and_then(JsonValue::as_f64)
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .map(|x| x.round() as i64)
+            .unwrap_or(0)
+    };
+    Some(RankPearlStats {
+        ts,
+        tmac_s: round_decimals(non_neg_f64("tmac_s"), 2),
+        infer_tflops: round_decimals(non_neg_f64("infer_tflops"), 3),
+        infer_calls: non_neg_i64("infer_calls"),
+        infer_proofs_submitted: non_neg_i64("infer_proofs_submitted"),
+        infer_proofs_accepted: non_neg_i64("infer_proofs_accepted"),
+    })
+}
+
+fn read_local_pearl_stats(run_dir: &Path) -> Option<RankPearlStats> {
+    let raw = fs::read_to_string(run_dir.join("pearl_stats.json")).ok()?;
+    parse_rank_pearl_stats(&raw)
+}
+
 /// Parse output from `nvidia-smi --query-gpu=power.draw,temperature.gpu,clocks.gr --format=csv,noheader,nounits`
-/// plus optional trailing `MEM_MIB=<int>` line.
+/// plus optional trailing `MEM_MIB=<int>` line and optional `PEARL_STATS_BEGIN`..`PEARL_STATS_END` JSON block.
 pub fn parse_probe_output(raw: &str, fallback_mem_gib: Option<f64>) -> Option<SparkTelemetry> {
     let lines: Vec<&str> = raw
         .lines()
@@ -79,7 +207,23 @@ pub fn parse_probe_output(raw: &str, fallback_mem_gib: Option<f64>) -> Option<Sp
     };
 
     let mut mem_avail_gib = fallback_mem_gib;
+    let mut in_stats = false;
+    let mut stats_buf = String::new();
     for line in &lines[1..] {
+        if *line == "PEARL_STATS_BEGIN" {
+            in_stats = true;
+            stats_buf.clear();
+            continue;
+        }
+        if *line == "PEARL_STATS_END" {
+            in_stats = false;
+            continue;
+        }
+        if in_stats {
+            stats_buf.push_str(line);
+            stats_buf.push('\n');
+            continue;
+        }
         if let Some(val) = line.strip_prefix("MEM_MIB=") {
             if let Ok(mib) = val.trim().parse::<f64>() {
                 mem_avail_gib = Some(round_decimals(mib / 1024.0, 2));
@@ -87,11 +231,14 @@ pub fn parse_probe_output(raw: &str, fallback_mem_gib: Option<f64>) -> Option<Sp
         }
     }
 
+    let pearl_stats = parse_rank_pearl_stats(&stats_buf);
+
     Some(SparkTelemetry {
         power_w,
         temp_c,
         clock_mhz,
         mem_avail_gib,
+        pearl_stats,
     })
 }
 
@@ -156,7 +303,35 @@ fn ensure_socket_dir(dir: &Path) -> bool {
     true
 }
 
-fn probe_single_host(host: &str, is_local: bool, ctrl_path: &str) -> Option<SparkTelemetry> {
+/// Build hardened SSH ControlMaster arguments with aggressive keepalive so dead mux sockets fail fast.
+pub fn build_ssh_control_args(ctrl_path: &str) -> Vec<String> {
+    vec![
+        "-o".to_string(),
+        "ConnectTimeout=2".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ControlMaster=auto".to_string(),
+        "-o".to_string(),
+        "ControlPersist=300".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=5".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=2".to_string(),
+        "-o".to_string(),
+        format!("ControlPath={ctrl_path}"),
+    ]
+}
+
+/// Single remote SSH probe command: collects GPU power/temp/clock, MemAvailable, and pearl_stats.json in one round-trip.
+pub const REMOTE_PROBE_QUERY: &str = "nvidia-smi --query-gpu=power.draw,temperature.gpu,clocks.gr --format=csv,noheader,nounits | head -n1; awk '/^MemAvailable:/{printf \"MEM_MIB=%d\\n\", int($2/1024)}' /proc/meminfo; if [ -r ~/dsgb10/service/run/pearl_stats.json ]; then printf 'PEARL_STATS_BEGIN\\n'; cat ~/dsgb10/service/run/pearl_stats.json 2>/dev/null || true; printf '\\nPEARL_STATS_END\\n'; fi";
+
+fn probe_single_host(
+    host: &str,
+    is_local: bool,
+    ctrl_path: &str,
+    run_dir: &Path,
+) -> Option<SparkTelemetry> {
     let timeout = Duration::from_secs(4);
     if is_local {
         let mut cmd = Command::new("nvidia-smi");
@@ -166,31 +341,23 @@ fn probe_single_host(host: &str, is_local: bool, ctrl_path: &str) -> Option<Spar
         ]);
         let out = run_command_with_timeout(&mut cmd, timeout)?;
         let mem = read_local_mem_avail_gib();
-        parse_probe_output(&out, mem)
+        let mut telem = parse_probe_output(&out, mem)?;
+        telem.pearl_stats = read_local_pearl_stats(run_dir);
+        Some(telem)
     } else {
-        let query = "nvidia-smi --query-gpu=power.draw,temperature.gpu,clocks.gr --format=csv,noheader,nounits | head -n1; awk '/^MemAvailable:/{printf \"MEM_MIB=%d\\n\", int($2/1024)}' /proc/meminfo";
         let mut cmd = Command::new("ssh");
-        cmd.args([
-            "-o",
-            "ConnectTimeout=2",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ControlMaster=auto",
-            "-o",
-            "ControlPersist=300",
-            "-o",
-            &format!("ControlPath={ctrl_path}"),
-            host,
-            query,
-        ]);
+        cmd.args(build_ssh_control_args(ctrl_path));
+        cmd.args([host, REMOTE_PROBE_QUERY]);
         let out = run_command_with_timeout(&mut cmd, timeout)?;
         parse_probe_output(&out, None)
     }
 }
 
 /// Probe all hosts concurrently in parallel threads.
-pub fn sample_cluster_telemetry(hosts: &[String]) -> BTreeMap<String, SparkTelemetry> {
+pub fn sample_cluster_telemetry(
+    hosts: &[String],
+    run_dir: &Path,
+) -> BTreeMap<String, SparkTelemetry> {
     if hosts.is_empty() {
         return BTreeMap::new();
     }
@@ -203,7 +370,7 @@ pub fn sample_cluster_telemetry(hosts: &[String]) -> BTreeMap<String, SparkTelem
             .map(|host| {
                 let is_local = host == "localhost" || host == "127.0.0.1" || host == first_host;
                 let ctrl = ctrl_path.as_str();
-                s.spawn(move || (host.clone(), probe_single_host(host, is_local, ctrl)))
+                s.spawn(move || (host.clone(), probe_single_host(host, is_local, ctrl, run_dir)))
             })
             .collect();
 
@@ -222,9 +389,10 @@ pub fn sample_cluster_telemetry(hosts: &[String]) -> BTreeMap<String, SparkTelem
     map
 }
 
-/// Non-blocking TCP reachability check (e.g., vision encoder at `10.99.0.2:18950`).
+/// Non-blocking TCP reachability check (e.g., vision encoder at `10.99.0.2:18950` or infer bridge `192.168.1.33:8338`).
 pub fn check_tcp_port(addr: &str, timeout: Duration) -> bool {
-    let Ok(mut addrs) = addr.to_socket_addrs() else {
+    let clean = addr.trim().strip_prefix("tcp://").unwrap_or(addr.trim());
+    let Ok(mut addrs) = clean.to_socket_addrs() else {
         return false;
     };
     let Some(sock) = addrs.next() else {
@@ -356,16 +524,67 @@ pub fn heal_mainnet_gateway(gw_service: &str, gateway_script: Option<&Path>) {
     }
 }
 
-/// Non-invasive self-heal of testnet2 inference gateway + TCP bridge.
-pub fn heal_infer_gateway() {
-    let _ = Command::new("systemctl")
-        .args([
-            "--user",
-            "restart",
-            "pearl-gateway-testnet.service",
-            "pearl-gateway-bridge-testnet.service",
-        ])
-        .status();
+fn is_local_host_name(host: &str) -> bool {
+    let h = host.trim();
+    h.is_empty()
+        || h.eq_ignore_ascii_case("localhost")
+        || h == "127.0.0.1"
+        || h == "::1"
+        || h == "0.0.0.0"
+}
+
+/// Resolve the SSH target host for healing the testnet2 infer gateway + bridge.
+/// Returns `None` when the gateway runs locally (`127.0.0.1`/`localhost`), or `Some(host)` when remote.
+pub fn resolve_infer_gateway_ssh_target(
+    bridge_addr: &str,
+    explicit_host: Option<&str>,
+) -> Option<String> {
+    if let Some(h) = explicit_host.map(str::trim).filter(|s| !s.is_empty()) {
+        return if is_local_host_name(h) {
+            None
+        } else {
+            Some(h.to_string())
+        };
+    }
+    let clean = bridge_addr
+        .trim()
+        .strip_prefix("tcp://")
+        .unwrap_or(bridge_addr.trim());
+    let host = if let Some(rest) = clean.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if let Some((h, _port)) = clean.rsplit_once(':') {
+        h
+    } else {
+        clean
+    };
+    if is_local_host_name(host) {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// Non-invasive self-heal of testnet2 inference gateway + TCP bridge (locally or over SSH when remote).
+pub fn heal_infer_gateway(bridge_addr: &str, explicit_host: Option<&str>) {
+    if let Some(remote_host) = resolve_infer_gateway_ssh_target(bridge_addr, explicit_host) {
+        let ctrl_path = ssh_control_path();
+        let mut cmd = Command::new("ssh");
+        cmd.args(build_ssh_control_args(&ctrl_path));
+        cmd.args([
+            remote_host.as_str(),
+            "systemctl --user restart pearl-gateway-testnet.service pearl-gateway-bridge-testnet.service",
+        ]);
+        let _ = run_command_with_timeout(&mut cmd, Duration::from_secs(10));
+    } else {
+        let _ = Command::new("systemctl")
+            .args([
+                "--user",
+                "restart",
+                "pearl-gateway-testnet.service",
+                "pearl-gateway-bridge-testnet.service",
+            ])
+            .status();
+    }
 }
 
 #[cfg(test)]
@@ -449,5 +668,93 @@ Buffers:           512000 kB
         let res = run_command_with_timeout(&mut cmd, Duration::from_millis(120));
         assert!(res.is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn ssh_control_args_include_server_alive_keepalive() {
+        let args = build_ssh_control_args("/tmp/pearl-wd-%r@%h");
+        let joined = args.join(" ");
+        assert!(joined.contains("-o ServerAliveInterval=5"));
+        assert!(joined.contains("-o ServerAliveCountMax=2"));
+        assert!(joined.contains("-o ControlMaster=auto"));
+        assert!(joined.contains("-o ControlPath=/tmp/pearl-wd-%r@%h"));
+        assert!(REMOTE_PROBE_QUERY.contains("pearl_stats.json"));
+    }
+
+    #[test]
+    fn parse_probe_output_with_pearl_stats_and_aggregate_4_ranks() {
+        let now = 1766465000.0;
+        let s1 = parse_probe_output(
+            "45.1, 64, 2100\nMEM_MIB=16384\nPEARL_STATS_BEGIN\n{\"ts\":1766464995,\"tmac_s\":36.5,\"infer_tflops\":12.25,\"infer_calls\":100,\"infer_proofs_submitted\":4,\"infer_proofs_accepted\":3}\nPEARL_STATS_END\n",
+            None,
+        )
+        .unwrap();
+        let s2 = parse_probe_output(
+            "46.2, 65, 2110\nMEM_MIB=15360\nPEARL_STATS_BEGIN\n{\"ts\":1766464990,\"tmac_s\":38.2,\"infer_tflops\":12.50,\"infer_calls\":102,\"infer_proofs_submitted\":5,\"infer_proofs_accepted\":5}\nPEARL_STATS_END\n",
+            None,
+        )
+        .unwrap();
+        let s3 = parse_probe_output(
+            "47.0, 68, 2090\nMEM_MIB=14336\nPEARL_STATS_BEGIN\n{\"ts\":1766464985,\"tmac_s\":34.8,\"infer_tflops\":11.75,\"infer_calls\":98,\"infer_proofs_submitted\":3,\"infer_proofs_accepted\":3}\nPEARL_STATS_END\n",
+            None,
+        )
+        .unwrap();
+        // Stale rank (ts 35s old > 20s) must be excluded from cluster_stats
+        let s4_stale = parse_probe_output(
+            "44.0, 63, 2050\nMEM_MIB=15000\nPEARL_STATS_BEGIN\n{\"ts\":1766464965,\"tmac_s\":40.0,\"infer_tflops\":99.0,\"infer_calls\":999,\"infer_proofs_submitted\":9,\"infer_proofs_accepted\":9}\nPEARL_STATS_END\n",
+            None,
+        )
+        .unwrap();
+
+        let mut telem = BTreeMap::new();
+        telem.insert("spark-1".to_string(), s1);
+        telem.insert("spark-2".to_string(), s2);
+        telem.insert("spark-3".to_string(), s3);
+        telem.insert("spark-4".to_string(), s4_stale);
+
+        let agg = aggregate_cluster_stats(&telem, now, 20.0);
+        assert_eq!(agg.ranks_reporting, 3);
+        assert_eq!(agg.cluster_tmac_s, 109.5);
+        assert_eq!(agg.cluster_infer_tflops, 36.5);
+        assert_eq!(agg.cluster_infer_calls, 300);
+        assert_eq!(agg.cluster_infer_proofs_submitted, 12);
+        assert_eq!(agg.cluster_infer_proofs_accepted, 11);
+        assert_eq!(agg.per_rank_tmac_s.len(), 3);
+        assert_eq!(agg.per_rank_tmac_s.get("spark-1"), Some(&36.5));
+        assert_eq!(agg.per_rank_tmac_s.get("spark-2"), Some(&38.2));
+        assert_eq!(agg.per_rank_tmac_s.get("spark-3"), Some(&34.8));
+        assert!(!agg.per_rank_tmac_s.contains_key("spark-4"));
+
+        let j = agg.to_json();
+        assert_eq!(j.get("ranks_reporting").and_then(JsonValue::as_i64), Some(3));
+        assert_eq!(j.get("cluster_tmac_s").and_then(JsonValue::as_f64), Some(109.5));
+        assert_eq!(
+            j.get("cluster_infer_calls").and_then(JsonValue::as_i64),
+            Some(300)
+        );
+        let per = j.get("per_rank_tmac_s").expect("per_rank_tmac_s");
+        assert_eq!(per.get("spark-2").and_then(JsonValue::as_f64), Some(38.2));
+    }
+
+    #[test]
+    fn resolve_infer_gateway_ssh_target_local_and_remote() {
+        assert_eq!(resolve_infer_gateway_ssh_target("127.0.0.1:8338", None), None);
+        assert_eq!(resolve_infer_gateway_ssh_target("localhost:8338", None), None);
+        assert_eq!(
+            resolve_infer_gateway_ssh_target("192.168.1.33:8338", None).as_deref(),
+            Some("192.168.1.33")
+        );
+        assert_eq!(
+            resolve_infer_gateway_ssh_target("tcp://192.168.1.33:8338", None).as_deref(),
+            Some("192.168.1.33")
+        );
+        assert_eq!(
+            resolve_infer_gateway_ssh_target("192.168.1.33:8338", Some("spark-4")).as_deref(),
+            Some("spark-4")
+        );
+        assert_eq!(
+            resolve_infer_gateway_ssh_target("192.168.1.33:8338", Some("localhost")),
+            None
+        );
     }
 }
