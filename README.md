@@ -193,6 +193,23 @@ Live keyless API prices pulled via [`scripts/fetch_tee_prices.py`](scripts/fetch
 python3 scripts/fetch_tee_prices.py --out benchmarks/tee_prices_live.json --markdown
 ```
 
+### 5. When Does Inference Mining Make Sense? (Hashrate, Difficulty & Price Regime Map)
+
+Because every Pearl V4 FP8 mining threshold scales linearly with the ratio **`PRL Price / Network Hashrate`** (and `Difficulty ≈ 0.645M × Hashrate(E-MAC/s)`), all five operating regimes form clean diagonal boundaries in log–log space (`Gross USD/1M TF = 5.351 × Price / Hashrate(E-MAC/s)`):
+
+![When Pearl V4 FP8 Inference Mining Makes Sense: Price vs Network Hashrate and Difficulty](assets/inference-mining-viability.svg)
+
+- **Below `$0.35/PRL` @ `105 E-MAC/s` (`> 478 E-MAC/s` @ `$1.61`):** Below duplex marginal power (`0.447 J/TF` at `$0.145/kWh`) — turn all mining OFF.
+- **`$0.35–$0.46/PRL` @ `105 E-MAC/s` (`367–478 E-MAC/s` @ `$1.61`):** **Duplex-only survival zone** — standalone idle (`0.582 J/TF`) is unprofitable on electricity, while duplex inference PoUW stays cash-flow positive.
+- **Today (`$1.61/PRL` 30d avg, `105.1 E-MAC/s`, `D = 67.8M`):** Profitable on marginal power (`91%` margin) for **unattended batch jobs and overnight agents** (`$0.18/hr` of extra wait on 92K), but does not pay for an interactive human waiting at the screen — use **Path 1 (`PEARL_INFER_MINE=0`)** for live chat and let idle `mainnet` V3 capture 95%–98% of revenue.
+- **`~$8.3–$8.8/PRL` @ `105 E-MAC/s` (`~20 E-MAC/s` @ `$1.61`, `~5.1×` today's `Price / Hashrate`):** Reaches **`1%` pure-duplex batched-TEE discount** (even at `100%` busy / `0%` idle) and **`$1.00/hr`** of extra wait time.
+- **`~$20/PRL` (dense 70B FP8) / `~$88/PRL` (sparse `DeepSeek-V4.1-Flash`) @ `105 E-MAC/s`:** Reaches **`$10/hr`** of extra wait time (`~10%` pure-duplex batched-TEE discount at `100%` busy), making always-on inference mining attractive even on interactive workloads.
+
+```bash
+# Regenerate this chart from your latest benchmarks/prl_price_30d.json snapshot:
+python3 scripts/gen_viability_chart.py
+```
+
 ---
 
 ## How Mining Really Impacts Your Daily AI Experience
