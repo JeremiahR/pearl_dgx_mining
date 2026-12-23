@@ -137,7 +137,7 @@ inline bool nq_bk128_mid_enabled() {
     if (const char* v = std::getenv("PEARL_NQ_BK128_MID")) {
       return std::atoi(v) != 0;
     }
-    return true;
+    return false;
   }();
   return on;
 }

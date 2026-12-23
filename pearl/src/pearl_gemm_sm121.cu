@@ -1965,11 +1965,8 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
   const uint32_t sa_base0 = smem_u32(sA) + uint32_t(sw64(wm + la_r, la_k));
   const uint32_t sb_base0 = smem_u32(sB) + uint32_t(sw64(wn + lb_n + lb_r, lb_k));
 
-  __shared__ uint32_t sMineOn;
-  if (tid == 0) sMineOn = decode_mine_active(d_dec_stats) ? 1u : 0u;
   cp_async_wait<STAGES - 2>();
   __syncthreads();
-  const bool mine_on = (sMineOn != 0u);
 
   int st = 0;
   int nst = STAGES - 1;
@@ -2094,6 +2091,9 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2(
   // 1) Parallel 4-lane-per-quad 4x128 Pearl V4 lottery fold & jackpot hash (100% bit-exact with zk-pow)
   const int g = lane >> 2;
   const int q = lane & 3;
+  // Zero static SMEM & zero K-loop register cost: check mine_disabled once per warp hidden behind peel cp.async
+  const bool mine_on =
+      (__shfl_sync(0xFFFFFFFFu, (lane == 0) ? (decode_mine_active(d_dec_stats) ? 1u : 0u) : 0u, 0) != 0u);
   if (mine_on) {
     fold_lottery_2x2_parallel<WARP_M_TILES>(acc, sMsg, wm, warp_n, g, q);
     __syncthreads();
@@ -2257,7 +2257,6 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
   uint8_t* sA = smem;
   uint8_t* sB = smem + STAGES * SA_BYTES;
   uint64_t* bars = reinterpret_cast<uint64_t*>(smem + STAGES * (SA_BYTES + SB_BYTES));
-  uint32_t* sMineOn = reinterpret_cast<uint32_t*>(bars + STAGES);
 
   if (wid == 0 && tma::elect_one_sync()) {
 #pragma unroll
@@ -2265,10 +2264,8 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
       tma::mbarrier_init(&bars[s], 1u);
     }
     tma::fence_mbarrier_init_release();
-    *sMineOn = decode_mine_active(d_dec_stats) ? 1u : 0u;
   }
   __syncthreads();
-  const bool mine_on = (*sMineOn != 0u);
 
   float acc[WARP_M_TILES][8][4];
 #pragma unroll
@@ -2420,6 +2417,9 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
   // 1) Parallel 4-lane-per-quad 4x128 Pearl V4 lottery fold & jackpot hash (100% bit-exact with zk-pow)
   const int g = lane >> 2;
   const int q = lane & 3;
+  // Zero static SMEM & zero K-loop register cost: check mine_disabled once per warp hidden behind peel cp.async
+  const bool mine_on =
+      (__shfl_sync(0xFFFFFFFFu, (lane == 0) ? (decode_mine_active(d_dec_stats) ? 1u : 0u) : 0u, 0) != 0u);
   if (mine_on) {
     fold_lottery_2x2_parallel<WARP_M_TILES>(acc, sMsg, wm, warp_n, g, q);
     __syncthreads();
@@ -2662,9 +2662,6 @@ __global__ __launch_bounds__(128, 2) void k_pearl_decode_16x128x64(
   // Wait for k_decode_prep_a_impl to finish writing A, A_peel, inv_alpha_a, d_a_keys
   gemm_pdl_wait();
 
-  __shared__ uint32_t sMineOn;
-  if (tid == 0) sMineOn = decode_mine_active(d_dec_stats) ? 1u : 0u;
-
   // Load initial A stages (3 KB total, 100% L2-hot from k_decode_prep_a_impl!) directly into SMEM
   // WITHOUT adding a cp.async group so B[1..STAGES-2] keep streaming asynchronously in flight!
   if (tid < 64) {
@@ -2683,7 +2680,6 @@ __global__ __launch_bounds__(128, 2) void k_pearl_decode_16x128x64(
   // Wait ONLY for stage-0 B (oldest of STAGES-1 pending groups), leaving B[1..STAGES-2] in flight!
   cp_async_wait<STAGES - 2>();
   __syncthreads();
-  const bool mine_on = (sMineOn != 0u);
 
   for (int kt = 0; kt < n_k64; ++kt) {
     const int st = kt % STAGES;
@@ -2764,6 +2760,9 @@ __global__ __launch_bounds__(128, 2) void k_pearl_decode_16x128x64(
   // 1) Exact 4x128 Pearl V4 lottery fold — ZERO quad_transpose, skips rh=1 when m<=8!
   const int quad_base = lane & ~3;
   const bool hi_rows = (m > 8);
+  // Zero static SMEM & zero K-loop register cost: check mine_disabled once per warp hidden behind peel cp.async
+  const bool mine_on =
+      (__shfl_sync(0xFFFFFFFFu, (lane == 0) ? (decode_mine_active(d_dec_stats) ? 1u : 0u) : 0u, 0) != 0u);
   if (mine_on) {
     auto fold_32 = [&](int c0_idx, int c1_idx) -> uint32_t {
       uint32_t folded = 0u;
