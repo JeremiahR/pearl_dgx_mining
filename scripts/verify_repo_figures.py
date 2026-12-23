@@ -1596,31 +1596,35 @@ def audit_v051_release(doc_text: str, figs: Dict[str, Any], auditor: _Auditor) -
         auditor.check_regex_float(f"docs/releases/v0.5.1.md:{ln}", "v051.caveat.16k_pf_pct", line, r"(-?\d+\.\d+)%\s*to\s*(-?\d+\.\d+)%\s*cold", sd["prefill"]["16k"]["delta_rate_pct"], auditor.pct_tol, ".1f", group=2)
 
 
-def compute_v070_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
-    """Strictly load and verify all v0.7.0 single-binary JSON traces (zero fallbacks)."""
+def compute_single_binary_release_figures(
+    repo_root: Path,
+    prefix: str,
+    allow_zero_4k_pf: bool = False,
+) -> Dict[str, Any]:
+    """Strictly load and verify single-binary v0.7.0+ JSON traces (zero fallbacks)."""
     bdir = repo_root / "benchmarks"
-    sd_off = load_json_strict(bdir / "v070_sparkdash_mia_v17_off.json")
-    sd_on = load_json_strict(bdir / "v070_sparkdash_pearl_v070_on.json")
-    c1_off = load_json_strict(bdir / "v070_c1c8_mia_v17_off.json")
-    c1_on = load_json_strict(bdir / "v070_c1c8_pearl_v070_on.json")
+    sd_off = load_json_strict(bdir / f"{prefix}_sparkdash_mia_v17_off.json")
+    sd_on = load_json_strict(bdir / f"{prefix}_sparkdash_pearl_{prefix}_on.json")
+    c1_off = load_json_strict(bdir / f"{prefix}_c1c8_mia_v17_off.json")
+    c1_on = load_json_strict(bdir / f"{prefix}_c1c8_pearl_{prefix}_on.json")
 
-    sha_off = require_str(c1_off, "binary_sha256", "v070_c1c8_mia_v17_off.json")
-    sha_on = require_str(c1_on, "binary_sha256", "v070_c1c8_pearl_v070_on.json")
+    sha_off = require_str(c1_off, "binary_sha256", f"{prefix}_c1c8_mia_v17_off.json")
+    sha_on = require_str(c1_on, "binary_sha256", f"{prefix}_c1c8_pearl_{prefix}_on.json")
     if sha_off != sha_on:
-        raise ValueError(f"v0.7.0 single-binary violation: OFF sha {sha_off} != ON sha {sha_on}")
-    if require_int(c1_off, "idle_pct", "v070_c1c8_mia_v17_off.json") != 0 or require_int(c1_on, "idle_pct", "v070_c1c8_pearl_v070_on.json") != 0:
-        raise ValueError("v0.7.0 Mode A idle_pct must be 0")
+        raise ValueError(f"{prefix} single-binary violation: OFF sha {sha_off} != ON sha {sha_on}")
+    if require_int(c1_off, "idle_pct", f"{prefix}_c1c8_mia_v17_off.json") != 0 or require_int(c1_on, "idle_pct", f"{prefix}_c1c8_pearl_{prefix}_on.json") != 0:
+        raise ValueError(f"{prefix} Mode A idle_pct must be 0")
 
     prefill: Dict[str, Dict[str, float]] = {}
-    for a, b in zip(require_list(sd_off, "prefill", "v070_sd_off"), require_list(sd_on, "prefill", "v070_sd_on")):
-        ctx = require_str(a, "context_label", "v070_sd_off.prefill")
-        if require_int(a, "cached_tokens", f"v070_sd_off.{ctx}") != 0 or require_int(b, "cached_tokens", f"v070_sd_on.{ctx}") != 0:
-            raise ValueError(f"v0.7.0 sparkDash prefill {ctx} had non-zero cached_tokens")
-        off_tps = require_pos_float(a, "prefill_tok_s", f"v070_sd_off.{ctx}")
-        on_tps = require_pos_float(b, "prefill_tok_s", f"v070_sd_on.{ctx}")
-        off_ms = require_pos_float(a, "ttft_ms", f"v070_sd_off.{ctx}")
-        on_ms = require_pos_float(b, "ttft_ms", f"v070_sd_on.{ctx}")
-        tf_req = require_pos_float(b, "cluster_tf_per_req", f"v070_sd_on.{ctx}")
+    for a, b in zip(require_list(sd_off, "prefill", f"{prefix}_sd_off"), require_list(sd_on, "prefill", f"{prefix}_sd_on")):
+        ctx = require_str(a, "context_label", f"{prefix}_sd_off.prefill")
+        if require_int(a, "cached_tokens", f"{prefix}_sd_off.{ctx}") != 0 or require_int(b, "cached_tokens", f"{prefix}_sd_on.{ctx}") != 0:
+            raise ValueError(f"{prefix} sparkDash prefill {ctx} had non-zero cached_tokens")
+        off_tps = require_pos_float(a, "prefill_tok_s", f"{prefix}_sd_off.{ctx}")
+        on_tps = require_pos_float(b, "prefill_tok_s", f"{prefix}_sd_on.{ctx}")
+        off_ms = require_pos_float(a, "ttft_ms", f"{prefix}_sd_off.{ctx}")
+        on_ms = require_pos_float(b, "ttft_ms", f"{prefix}_sd_on.{ctx}")
+        tf_req = require_nonneg_float(b, "cluster_tf_per_req", f"{prefix}_sd_on.{ctx}") if allow_zero_4k_pf else require_pos_float(b, "cluster_tf_per_req", f"{prefix}_sd_on.{ctx}")
         prefill[ctx] = {
             "off_tps": off_tps,
             "on_tps": on_tps,
@@ -1632,11 +1636,11 @@ def compute_v070_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
         }
 
     decode: Dict[int, Dict[str, float]] = {}
-    for a, b in zip(require_list(sd_off, "decode", "v070_sd_off"), require_list(sd_on, "decode", "v070_sd_on")):
-        c = require_int(a, "concurrency", "v070_sd_off.decode")
-        off_agg = require_pos_float(a, "aggregate_tok_s", f"v070_sd_off.dec.x{c}")
-        on_agg = require_pos_float(b, "aggregate_tok_s", f"v070_sd_on.dec.x{c}")
-        tf = require_pos_float(b, "cluster_tf", f"v070_sd_on.dec.x{c}")
+    for a, b in zip(require_list(sd_off, "decode", f"{prefix}_sd_off"), require_list(sd_on, "decode", f"{prefix}_sd_on")):
+        c = require_int(a, "concurrency", f"{prefix}_sd_off.decode")
+        off_agg = require_pos_float(a, "aggregate_tok_s", f"{prefix}_sd_off.dec.x{c}")
+        on_agg = require_pos_float(b, "aggregate_tok_s", f"{prefix}_sd_on.dec.x{c}")
+        tf = require_pos_float(b, "cluster_tf", f"{prefix}_sd_on.dec.x{c}")
         decode[c] = {
             "off_agg": off_agg,
             "on_agg": on_agg,
@@ -1644,37 +1648,39 @@ def compute_v070_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
             "tf": tf,
         }
 
-    g0 = require_dict(require_dict(c1_off, "c1", "v070_c1_off"), "64k_code_frozen", "v070_c1_off.c1")
-    g1 = require_dict(require_dict(c1_on, "c1", "v070_c1_on"), "64k_code_frozen", "v070_c1_on.c1")
+    g0 = require_dict(require_dict(c1_off, "c1", f"{prefix}_c1_off"), "64k_code_frozen", f"{prefix}_c1_off.c1")
+    g1 = require_dict(require_dict(c1_on, "c1", f"{prefix}_c1_on"), "64k_code_frozen", f"{prefix}_c1_on.c1")
     for lbl, g in (("OFF", g0), ("ON", g1)):
-        for tr in require_list(g, "trials", f"v070_c1_{lbl}.92k"):
+        for tr in require_list(g, "trials", f"{prefix}_c1_{lbl}.92k"):
             if tr.get("reused_tokens", 0) != 0:
-                raise ValueError(f"v0.7.0 92K {lbl} had non-zero reused_tokens")
-    off_ms_step = require_median(g0, "ms_per_step", "v070_c1_off.92k", allow_zero=False)
-    on_ms_step = require_median(g1, "ms_per_step", "v070_c1_on.92k", allow_zero=False)
-    off_tps_step = require_median(g0, "tok_per_step", "v070_c1_off.92k", allow_zero=False)
-    off_ttft = require_median(g0, "ttft_ms", "v070_c1_off.92k", allow_zero=False)
-    on_ttft = require_median(g1, "ttft_ms", "v070_c1_on.92k", allow_zero=False)
-    tf_92k = require_median(g1, "cluster_tf_total", "v070_c1_on.92k", allow_zero=False)
-    dec_calls_92k = require_median(g1, "rank0_fp8_calls_decode", "v070_c1_on.92k", allow_zero=False)
-    pf_calls_92k = require_median(g1, "rank0_fp8_calls_prefill", "v070_c1_on.92k", allow_zero=False)
+                raise ValueError(f"{prefix} 92K {lbl} had non-zero reused_tokens")
+    off_ms_step = require_median(g0, "ms_per_step", f"{prefix}_c1_off.92k", allow_zero=False)
+    on_ms_step = require_median(g1, "ms_per_step", f"{prefix}_c1_on.92k", allow_zero=False)
+    off_tps_step = require_median(g0, "tok_per_step", f"{prefix}_c1_off.92k", allow_zero=False)
+    off_ttft = require_median(g0, "ttft_ms", f"{prefix}_c1_off.92k", allow_zero=False)
+    on_ttft = require_median(g1, "ttft_ms", f"{prefix}_c1_on.92k", allow_zero=False)
+    off_ttlt = require_median(g0, "ttlt_ms", f"{prefix}_c1_off.92k", allow_zero=False)
+    on_ttlt = require_median(g1, "ttlt_ms", f"{prefix}_c1_on.92k", allow_zero=False)
+    tf_92k = require_median(g1, "cluster_tf_total", f"{prefix}_c1_on.92k", allow_zero=False)
+    dec_calls_92k = require_median(g1, "rank0_fp8_calls_decode", f"{prefix}_c1_on.92k", allow_zero=False)
+    pf_calls_92k = require_median(g1, "rank0_fp8_calls_prefill", f"{prefix}_c1_on.92k", allow_zero=False)
     if pf_calls_92k <= 0 or dec_calls_92k <= 0:
-        raise ValueError("v0.7.0 92K ON must have positive prefill and decode FP8 calls")
+        raise ValueError(f"{prefix} 92K ON must have positive prefill and decode FP8 calls")
 
     conc: Dict[str, Dict[str, float]] = {}
-    c0_all = require_dict(c1_off, "concurrent", "v070_c1_off")
-    c1_all = require_dict(c1_on, "concurrent", "v070_c1_on")
+    c0_all = require_dict(c1_off, "concurrent", f"{prefix}_c1_off")
+    c1_all = require_dict(c1_on, "concurrent", f"{prefix}_c1_on")
     for wk in ("c1_mixed_32k_512", "c8_prefill_64k_1", "c8_mixed_16k_512", "c8_distinct_code"):
-        w0 = require_dict(c0_all, wk, "v070_c1_off.concurrent")
-        w1 = require_dict(c1_all, wk, "v070_c1_on.concurrent")
-        off_w = require_median(w0, "wall_s", f"v070_off.{wk}", allow_zero=False)
-        on_w = require_median(w1, "wall_s", f"v070_on.{wk}", allow_zero=False)
+        w0 = require_dict(c0_all, wk, f"{prefix}_c1_off.concurrent")
+        w1 = require_dict(c1_all, wk, f"{prefix}_c1_on.concurrent")
+        off_w = require_median(w0, "wall_s", f"{prefix}_off.{wk}", allow_zero=False)
+        on_w = require_median(w1, "wall_s", f"{prefix}_on.{wk}", allow_zero=False)
         conc[wk] = {
             "off_wall_s": off_w,
             "on_wall_s": on_w,
             "delta_wall_pct": (on_w / off_w - 1.0) * 100.0,
-            "tf_total": require_median(w1, "cluster_tf_total", f"v070_on.{wk}", allow_zero=True),
-            "tfs": require_median(w1, "useful_fp8_tfs_4x", f"v070_on.{wk}", allow_zero=True),
+            "tf_total": require_median(w1, "cluster_tf_total", f"{prefix}_on.{wk}", allow_zero=True),
+            "tfs": require_median(w1, "useful_fp8_tfs_4x", f"{prefix}_on.{wk}", allow_zero=True),
         }
 
     return {
@@ -1685,6 +1691,9 @@ def compute_v070_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
             "off_ttft_ms": off_ttft,
             "on_ttft_ms": on_ttft,
             "delta_ttft_pct": (on_ttft / off_ttft - 1.0) * 100.0,
+            "off_ttlt_ms": off_ttlt,
+            "on_ttlt_ms": on_ttlt,
+            "delta_ttlt_pct": (on_ttlt / off_ttlt - 1.0) * 100.0,
             "off_ms_step": off_ms_step,
             "on_ms_step": on_ms_step,
             "delta_ms_step_pct": (on_ms_step / off_ms_step - 1.0) * 100.0,
@@ -1695,6 +1704,88 @@ def compute_v070_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
         },
         "concurrent": conc,
     }
+
+
+def compute_v070_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
+    return compute_single_binary_release_figures(repo_root, "v070", allow_zero_4k_pf=False)
+
+
+def compute_v080_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
+    return compute_single_binary_release_figures(repo_root, "v080", allow_zero_4k_pf=True)
+
+
+def audit_v080_release(doc_text: str, readme_text: str, v080: Dict[str, Any], auditor: _Auditor) -> None:
+    lines = doc_text.splitlines()
+    sha = v080["binary_sha256"]
+    auditor.checked += 1
+    if sha not in doc_text:
+        auditor.discrepancies.append(Discrepancy("docs/releases/v0.8.0.md", "v080.binary_sha256", sha, "<MISSING>", "Exact single-binary SHA missing"))
+
+    # Table 1: 92K & C=8
+    c_rows = _parse_table_rows(lines, "`v0.8.0` Pure-`[PEARL]` (`med [min..max]`)")
+    for ln, cols in c_rows:
+        lbl = _clean_md(cols[0])
+        if "92K Cold Prefill TTFT" in lbl:
+            g = v080["c1_92k"]
+            auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", "v080.92k.off_ttft", cols[1], r"([\d,]+\.\d+)\s*ms", g["off_ttft_ms"], 0.5, ".1f")
+            auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", "v080.92k.on_ttft", cols[2], r"([\d,]+\.\d+)\s*ms", g["on_ttft_ms"], 0.5, ".1f")
+            auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", "v080.92k.delta_ttft", cols[3], r"\+(\d+\.\d+)%", g["delta_ttft_pct"], auditor.pct_tol, ".1f")
+            auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", "v080.92k.tf", cols[4], r"(\d+\.\d+)\s*TF", g["tf_total"], 0.2, ".1f")
+        elif "92K C=1 TTLT" in lbl:
+            g = v080["c1_92k"]
+            auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", "v080.92k.off_ttlt", cols[1], r"([\d,]+\.\d+)\s*ms", g["off_ttlt_ms"], 0.5, ".1f")
+            auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", "v080.92k.on_ttlt", cols[2], r"([\d,]+\.\d+)\s*ms", g["on_ttlt_ms"], 0.5, ".1f")
+            auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", "v080.92k.delta_ttlt", cols[3], r"\+(\d+\.\d+)%", g["delta_ttlt_pct"], auditor.pct_tol, ".1f")
+        elif "92K C=1 Decode ms/step" in lbl:
+            g = v080["c1_92k"]
+            auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", "v080.92k.off_ms", cols[1], r"(\d+\.\d+)\s*ms", g["off_ms_step"], 0.005, ".3f")
+            auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", "v080.92k.on_ms", cols[2], r"(\d+\.\d+)\s*ms", g["on_ms_step"], 0.005, ".3f")
+            auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", "v080.92k.delta_ms", cols[3], r"\+(\d+\.\d+)%", g["delta_ms_step_pct"], 0.05, ".2f")
+        else:
+            for wk in ("c1_mixed_32k_512", "c8_prefill_64k_1", "c8_mixed_16k_512", "c8_distinct_code"):
+                if wk in lbl:
+                    w = v080["concurrent"][wk]
+                    auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.{wk}.off_wall", cols[1], r"(\d+\.\d+)\s*s", w["off_wall_s"], 0.05, ".2f")
+                    auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.{wk}.on_wall", cols[2], r"(\d+\.\d+)\s*s", w["on_wall_s"], 0.05, ".2f")
+                    auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.{wk}.delta_wall", cols[3], r"([+-]\d+\.\d+)%", w["delta_wall_pct"], auditor.pct_tol, ".1f")
+
+    # Table 2: sparkDash decode (x1..x16)
+    dec_rows = _parse_table_rows(lines, "Statistical Note")
+    for ln, cols in dec_rows:
+        m = re.search(r"×(\d+)", _clean_md(cols[0]))
+        if not m:
+            continue
+        c = int(m.group(1))
+        if c not in v080["decode"]:
+            continue
+        exp = v080["decode"][c]
+        auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.dec.x{c}.off", cols[1], r"(\d+\.\d+)", exp["off_agg"], 0.2, ".1f")
+        auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.dec.x{c}.on", cols[2], r"(\d+\.\d+)", exp["on_agg"], 0.2, ".1f")
+        auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.dec.x{c}.delta", cols[3], r"([+-]\d+\.\d+)%", exp["delta_pct"], auditor.pct_tol, ".1f")
+        auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.dec.x{c}.tf", cols[4], r"(\d+\.\d+)\s*TF", exp["tf"], 0.01, ".3f")
+
+    # Table 3: sparkDash prefill (4k..256k)
+    pf_rows = _parse_table_rows(lines, "Warmed Sample 2 TTFT")
+    for ln, cols in pf_rows:
+        ctx = _clean_md(cols[0]).lower()
+        if ctx not in v080["prefill"]:
+            continue
+        exp = v080["prefill"][ctx]
+        auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.pf.{ctx}.off_tps", cols[1], r"([\d,]+\.\d+)", exp["off_tps"], 0.2, ".1f")
+        auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.pf.{ctx}.on_tps", cols[2], r"([\d,]+\.\d+)", exp["on_tps"], 0.2, ".1f")
+        auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.pf.{ctx}.delta_pct", cols[3], r"(-?\d+\.\d+)%", exp["delta_rate_pct"], auditor.pct_tol, ".1f")
+        auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.pf.{ctx}.delta_ms", cols[3], r"\+([\d,]+\.\d+)\s*ms", exp["delta_ms"], 0.5, ".1f")
+        auditor.check_regex_float(f"docs/releases/v0.8.0.md:{ln}", f"v080.pf.{ctx}.tf", cols[5], r"([\d,]+\.\d+)\s*TF", exp["tf_req"], 0.2, ".1f")
+
+    # README.md Latest Release — v0.8.0 callout check
+    rlines = readme_text.splitlines()
+    ln, line = _find_line(rlines, "Latest Release — [`v0.8.0`]")
+    if line:
+        g = v080["c1_92k"]
+        auditor.check_regex_float(f"README.md:{ln}", "readme.v080.92k_ttft_pct", line, r"down to \+(\d+\.\d+)%", g["delta_ttft_pct"], auditor.pct_tol, ".1f")
+        auditor.check_regex_float(f"README.md:{ln}", "readme.v080.92k_ttlt_pct", line, r"92K TTLT to \+(\d+\.\d+)%", g["delta_ttlt_pct"], auditor.pct_tol, ".1f")
+        auditor.check_regex_float(f"README.md:{ln}", "readme.v080.c8_pf_pct", line, r"c8_prefill_64k_1 to an all-time best \+(\d+\.\d+)%", v080["concurrent"]["c8_prefill_64k_1"]["delta_wall_pct"], auditor.pct_tol, ".1f")
+        auditor.check_regex_float(f"README.md:{ln}", "readme.v080.c8_mix_pct", line, r"c8_mixed_16k_512 to \+(\d+\.\d+)%", v080["concurrent"]["c8_mixed_16k_512"]["delta_wall_pct"], auditor.pct_tol, ".1f")
 
 
 def audit_v070_release(doc_text: str, readme_text: str, v070: Dict[str, Any], auditor: _Auditor) -> None:
@@ -1792,6 +1883,7 @@ def audit_repo(
     readme_path = repo_root / "README.md"
     v051_path = repo_root / "docs" / "releases" / "v0.5.1.md"
     v070_path = repo_root / "docs" / "releases" / "v0.7.0.md"
+    v080_path = repo_root / "docs" / "releases" / "v0.8.0.md"
     if not readme_path.exists():
         raise FileNotFoundError(f"Missing {readme_path}")
     if not v051_path.exists():
@@ -1804,6 +1896,10 @@ def audit_repo(
         v070 = compute_v070_figures(repo_root=repo_root)
         figs["v070"] = v070
         audit_v070_release(v070_path.read_text(encoding="utf-8"), readme_text, v070, auditor)
+    if v080_path.exists():
+        v080 = compute_v080_figures(repo_root=repo_root)
+        figs["v080"] = v080
+        audit_v080_release(v080_path.read_text(encoding="utf-8"), readme_text, v080, auditor)
     audit_changelog_and_v060(repo_root, auditor)
 
     return AuditReport(checked=auditor.checked, discrepancies=auditor.discrepancies), figs

@@ -45,18 +45,102 @@ __device__ __host__ __forceinline__ constexpr uint32_t rotr32(uint32_t x, uint32
 #endif
 }
 
-// Quarter-round G: compiles on Blackwell sm_121a to the hardware minimum of 12 SASS insns:
-//   2x IADD3 + 2x IADD + 4x LOP3.LUT + 4x SHF.L.W.U32.HI (or 2x PRMT + 2x SHF).
+#if defined(__CUDACC__)
+
+// Blackwell sm_121a PTX/SASS-optimized BLAKE3 primitives (ported from Pearl _blake3_lanes.py):
+//   - PRMT for 16-bit and 8-bit rotates (runs on PRMT without preventing LEA.HI fusion on adds)
+//   - Opaque rot12 = min(%ntid.z, 1) + 11 prevents ptxas from CSE'ing rotr12(u) between
+//     a = ax + rotr12(u) (which lowers to a single LEA.HI) and b = shf.r.wrap(u, rot12).
+__device__ __forceinline__ uint32_t b3_prmt_rotr16(uint32_t x) {
+  uint32_t r;
+  asm("prmt.b32 %0, %1, %1, 0x1032;" : "=r"(r) : "r"(x));
+  return r;
+}
+
+__device__ __forceinline__ uint32_t b3_prmt_rotr8(uint32_t x) {
+  uint32_t r;
+  asm("prmt.b32 %0, %1, %1, 0x0321;" : "=r"(r) : "r"(x));
+  return r;
+}
+
+__device__ __forceinline__ uint32_t b3_opaque_rot12() {
+  uint32_t r;
+  asm("mov.u32 %0, %%ntid.z;\n\t"
+      "min.u32 %0, %0, 1;\n\t"
+      "add.u32 %0, %0, 11;"
+      : "=r"(r));
+  return r;
+}
+
+__device__ __forceinline__ uint32_t b3_reg_rotr32(uint32_t x, uint32_t amount) {
+  uint32_t r;
+  asm("shf.r.wrap.b32 %0, %1, %1, %2;" : "=r"(r) : "r"(x), "r"(amount));
+  return r;
+}
+
+// Core Blackwell quarter-round G returning pre-rotr8 `t = d ^ a` so callers can apply
+// `d = b3_prmt_rotr8(t)` directly (or after warp shuffle in quad-lane BLAKE3).
+// Cuts critical-path serial dependency chain from 12 -> 9 instructions via LEA.HI fusion.
+__device__ __forceinline__ uint32_t b3_g_core_dev(
+    uint32_t& a, uint32_t& b, uint32_t& c, uint32_t d,
+    uint32_t mx, uint32_t my, uint32_t rot12) {
+  a = a + (b + mx);
+  uint32_t ax = a + my;
+  uint32_t t = d ^ a;
+  c = c + __funnelshift_r(t, t, 16u);
+  d = b3_prmt_rotr16(t);
+  uint32_t u = b ^ c;
+  a = ax + __funnelshift_r(u, u, 12u);
+  b = b3_reg_rotr32(u, rot12);
+  t = d ^ a;
+  c = c + __funnelshift_r(t, t, 8u);
+  uint32_t bc = b ^ c;
+  b = __funnelshift_r(bc, bc, 7u);
+  return t;
+}
+
+template <int I0, int I1, int I2, int I3, int I4, int I5, int I6, int I7,
+          int I8, int I9, int I10, int I11, int I12, int I13, int I14, int I15>
+__device__ __forceinline__ void b3_round_sched_dev(
+    uint32_t v[16], const uint32_t m[16], uint32_t rot12) {
+  v[12] = b3_prmt_rotr8(b3_g_core_dev(v[0], v[4], v[8],  v[12], m[I0],  m[I1],  rot12));
+  v[13] = b3_prmt_rotr8(b3_g_core_dev(v[1], v[5], v[9],  v[13], m[I2],  m[I3],  rot12));
+  v[14] = b3_prmt_rotr8(b3_g_core_dev(v[2], v[6], v[10], v[14], m[I4],  m[I5],  rot12));
+  v[15] = b3_prmt_rotr8(b3_g_core_dev(v[3], v[7], v[11], v[15], m[I6],  m[I7],  rot12));
+  v[15] = b3_prmt_rotr8(b3_g_core_dev(v[0], v[5], v[10], v[15], m[I8],  m[I9],  rot12));
+  v[12] = b3_prmt_rotr8(b3_g_core_dev(v[1], v[6], v[11], v[12], m[I10], m[I11], rot12));
+  v[13] = b3_prmt_rotr8(b3_g_core_dev(v[2], v[7], v[8],  v[13], m[I12], m[I13], rot12));
+  v[14] = b3_prmt_rotr8(b3_g_core_dev(v[3], v[4], v[9],  v[14], m[I14], m[I15], rot12));
+}
+
+#endif  // defined(__CUDACC__)
+
+// Quarter-round G: Blackwell sm_121a uses LEA.HI + PRMT + opaque-rot12 SHF; host/constexpr uses scalar rotr.
 __device__ __host__ __forceinline__ constexpr void b3_g(
     uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d, uint32_t mx, uint32_t my) {
-  a = a + b + mx;
-  d = rotr32_const<16u>(d ^ a);
-  c = c + d;
-  b = rotr32_const<12u>(b ^ c);
-  a = a + b + my;
-  d = rotr32_const<8u>(d ^ a);
-  c = c + d;
-  b = rotr32_const<7u>(b ^ c);
+  if (std::is_constant_evaluated()) {
+    a = a + b + mx;
+    d = rotr32_const<16u>(d ^ a);
+    c = c + d;
+    b = rotr32_const<12u>(b ^ c);
+    a = a + b + my;
+    d = rotr32_const<8u>(d ^ a);
+    c = c + d;
+    b = rotr32_const<7u>(b ^ c);
+  } else {
+#ifdef __CUDA_ARCH__
+    d = b3_prmt_rotr8(b3_g_core_dev(a, b, c, d, mx, my, b3_opaque_rot12()));
+#else
+    a = a + b + mx;
+    d = rotr32_const<16u>(d ^ a);
+    c = c + d;
+    b = rotr32_const<12u>(b ^ c);
+    a = a + b + my;
+    d = rotr32_const<8u>(d ^ a);
+    c = c + d;
+    b = rotr32_const<7u>(b ^ c);
+#endif
+  }
 }
 
 // Compile-time message-schedule round template: indexes block_words[16] directly without
@@ -76,7 +160,7 @@ __device__ __host__ __forceinline__ constexpr void b3_round_sched(
 }
 
 // Full 7-round BLAKE3 compression (alias-safe for cv == out and block_words == out).
-// Constexpr-capable on host + device; zero message-schedule copies.
+// Constexpr-capable on host + device; zero message-schedule copies; hoists opaque rot12 once on device.
 __device__ __host__ __forceinline__ constexpr void blake3_compress(
     const uint32_t cv[8], const uint32_t block_words[16],
     uint64_t counter, uint32_t block_len, uint32_t flags, uint32_t out[8]) {
@@ -86,18 +170,158 @@ __device__ __host__ __forceinline__ constexpr void blake3_compress(
       static_cast<uint32_t>(counter & 0xFFFFFFFFull), static_cast<uint32_t>(counter >> 32),
       block_len, flags};
 
-  // Static 7-round BLAKE3 MSG_SCHEDULE (equivalent to 6x b3_permute([2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8]))
-  b3_round_sched< 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15>(v, block_words);
-  b3_round_sched< 2,  6,  3, 10,  7,  0,  4, 13,  1, 11, 12,  5,  9, 14, 15,  8>(v, block_words);
-  b3_round_sched< 3,  4, 10, 12, 13,  2,  7, 14,  6,  5,  9,  0, 11, 15,  8,  1>(v, block_words);
-  b3_round_sched<10,  7, 12,  9, 14,  3, 13, 15,  4,  0, 11,  2,  5,  8,  1,  6>(v, block_words);
-  b3_round_sched<12, 13,  9, 11, 15, 10, 14,  8,  7,  2,  5,  3,  0,  1,  6,  4>(v, block_words);
-  b3_round_sched< 9, 14, 11,  5,  8, 12, 15,  1, 13,  3,  0, 10,  2,  6,  4,  7>(v, block_words);
-  b3_round_sched<11, 15,  5,  0,  1,  9,  8,  6, 14, 10,  2, 12,  3,  4,  7, 13>(v, block_words);
+  if (std::is_constant_evaluated()) {
+    // Static 7-round BLAKE3 MSG_SCHEDULE (equivalent to 6x b3_permute([2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8]))
+    b3_round_sched< 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15>(v, block_words);
+    b3_round_sched< 2,  6,  3, 10,  7,  0,  4, 13,  1, 11, 12,  5,  9, 14, 15,  8>(v, block_words);
+    b3_round_sched< 3,  4, 10, 12, 13,  2,  7, 14,  6,  5,  9,  0, 11, 15,  8,  1>(v, block_words);
+    b3_round_sched<10,  7, 12,  9, 14,  3, 13, 15,  4,  0, 11,  2,  5,  8,  1,  6>(v, block_words);
+    b3_round_sched<12, 13,  9, 11, 15, 10, 14,  8,  7,  2,  5,  3,  0,  1,  6,  4>(v, block_words);
+    b3_round_sched< 9, 14, 11,  5,  8, 12, 15,  1, 13,  3,  0, 10,  2,  6,  4,  7>(v, block_words);
+    b3_round_sched<11, 15,  5,  0,  1,  9,  8,  6, 14, 10,  2, 12,  3,  4,  7, 13>(v, block_words);
+  } else {
+#ifdef __CUDA_ARCH__
+    const uint32_t rot12 = b3_opaque_rot12();
+    b3_round_sched_dev< 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15>(v, block_words, rot12);
+    b3_round_sched_dev< 2,  6,  3, 10,  7,  0,  4, 13,  1, 11, 12,  5,  9, 14, 15,  8>(v, block_words, rot12);
+    b3_round_sched_dev< 3,  4, 10, 12, 13,  2,  7, 14,  6,  5,  9,  0, 11, 15,  8,  1>(v, block_words, rot12);
+    b3_round_sched_dev<10,  7, 12,  9, 14,  3, 13, 15,  4,  0, 11,  2,  5,  8,  1,  6>(v, block_words, rot12);
+    b3_round_sched_dev<12, 13,  9, 11, 15, 10, 14,  8,  7,  2,  5,  3,  0,  1,  6,  4>(v, block_words, rot12);
+    b3_round_sched_dev< 9, 14, 11,  5,  8, 12, 15,  1, 13,  3,  0, 10,  2,  6,  4,  7>(v, block_words, rot12);
+    b3_round_sched_dev<11, 15,  5,  0,  1,  9,  8,  6, 14, 10,  2, 12,  3,  4,  7, 13>(v, block_words, rot12);
+#else
+    b3_round_sched< 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15>(v, block_words);
+    b3_round_sched< 2,  6,  3, 10,  7,  0,  4, 13,  1, 11, 12,  5,  9, 14, 15,  8>(v, block_words);
+    b3_round_sched< 3,  4, 10, 12, 13,  2,  7, 14,  6,  5,  9,  0, 11, 15,  8,  1>(v, block_words);
+    b3_round_sched<10,  7, 12,  9, 14,  3, 13, 15,  4,  0, 11,  2,  5,  8,  1,  6>(v, block_words);
+    b3_round_sched<12, 13,  9, 11, 15, 10, 14,  8,  7,  2,  5,  3,  0,  1,  6,  4>(v, block_words);
+    b3_round_sched< 9, 14, 11,  5,  8, 12, 15,  1, 13,  3,  0, 10,  2,  6,  4,  7>(v, block_words);
+    b3_round_sched<11, 15,  5,  0,  1,  9,  8,  6, 14, 10,  2, 12,  3,  4,  7, 13>(v, block_words);
+#endif
+  }
 
 #pragma unroll
   for (int i = 0; i < 8; ++i) out[i] = v[i] ^ v[i + 8];
 }
+
+// ============================================================================
+// Quad-Lane Cooperative BLAKE3 (4 converged warp lanes per compression)
+// Ported from Pearl `origin/simplify-miner` (`_blake3_lanes.py`) for sm_121a:
+//   - lane4 = threadIdx.x & 3 holds state words (v[lane4], v[lane4+4], v[lane4+8], v[lane4+12])
+//   - 4 state regs/lane (a, b, c, d), 2 G-calls/round instead of 8 (4x fewer G calls/lane!)
+//   - 3-input XOR mux `b3_quad_pick` lowers to 3x LOP3.LUT with zero branches/predicates
+//   - `b` stays in place across column <-> diagonal shuffles (`width = 4`, `0xFFFFFFFFu` mask)
+// ============================================================================
+__device__ __host__ __forceinline__ constexpr uint32_t b3_quad_pick(
+    uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3, uint32_t m0, uint32_t m1) {
+  uint32_t lo = x0 ^ ((x0 ^ x1) & m0);
+  uint32_t hi = x2 ^ ((x2 ^ x3) & m0);
+  return lo ^ ((lo ^ hi) & m1);
+}
+
+#if defined(__CUDACC__)
+
+template <int I0, int I1, int I2, int I3, int I4, int I5, int I6, int I7,
+          int I8, int I9, int I10, int I11, int I12, int I13, int I14, int I15>
+__device__ __forceinline__ void b3_quad_round(
+    uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d,
+    const uint32_t w[16],
+    uint32_t m0, uint32_t m1, uint32_t src_m1, uint32_t src_p1, uint32_t rot12) {
+  // Column step: lanes 0..3 hold (v0..3, v4..7, v8..11, v12..15)
+  uint32_t cx = b3_quad_pick(w[I0], w[I2], w[I4], w[I6], m0, m1);
+  uint32_t cy = b3_quad_pick(w[I1], w[I3], w[I5], w[I7], m0, m1);
+  uint32_t t = b3_g_core_dev(a, b, c, d, cx, cy, rot12);
+
+  // Rotate to diagonals (b stays in place):
+  //   lane 0 -> Diag 3 (v3, v4, v9,  v14), lane 1 -> Diag 0 (v0, v5, v10, v15)
+  //   lane 2 -> Diag 1 (v1, v6, v11, v12), lane 3 -> Diag 2 (v2, v7, v8,  v13)
+  a = __shfl_sync(0xFFFFFFFFu, a, src_m1, 4);
+  c = __shfl_sync(0xFFFFFFFFu, c, src_p1, 4);
+  d = b3_prmt_rotr8(__shfl_xor_sync(0xFFFFFFFFu, t, 2, 4));
+
+  // Diagonal step
+  uint32_t dx = b3_quad_pick(w[I14], w[I8], w[I10], w[I12], m0, m1);
+  uint32_t dy = b3_quad_pick(w[I15], w[I9], w[I11], w[I13], m0, m1);
+  t = b3_g_core_dev(a, b, c, d, dx, dy, rot12);
+
+  // Rotate back to columns (b stays in place)
+  a = __shfl_sync(0xFFFFFFFFu, a, src_p1, 4);
+  c = __shfl_sync(0xFFFFFFFFu, c, src_m1, 4);
+  d = b3_prmt_rotr8(__shfl_xor_sync(0xFFFFFFFFu, t, 2, 4));
+}
+
+// Quad-lane cooperative 7-round BLAKE3 compression with caller-hoisted opaque `rot12`.
+// Caller MUST ensure all 32 lanes of the warp enter converged (0xFFFFFFFFu mask).
+// Inputs:  cv_lo = cv[lane4], cv_hi = cv[lane4 + 4]; w[0..15] identical across the 4 lanes of the quad.
+// Outputs: out_lo = out[lane4], out_hi = out[lane4 + 4] (alias-safe with cv_lo/cv_hi).
+__device__ __forceinline__ void blake3_compress_quad_r12(
+    uint32_t cv_lo, uint32_t cv_hi, const uint32_t w[16],
+    uint64_t counter, uint32_t block_len, uint32_t flags, uint32_t rot12,
+    uint32_t& out_lo, uint32_t& out_hi) {
+  const uint32_t lane4 = threadIdx.x & 3u;
+  const uint32_t m0 = 0u - (lane4 & 1u);
+  const uint32_t m1 = 0u - (lane4 >> 1);
+  const uint32_t src_m1 = (lane4 + 3u) & 3u;
+  const uint32_t src_p1 = (lane4 + 1u) & 3u;
+
+  uint32_t a = cv_lo;
+  uint32_t b = cv_hi;
+  uint32_t c = b3_quad_pick(kBlake3IV[0], kBlake3IV[1], kBlake3IV[2], kBlake3IV[3], m0, m1);
+  uint32_t d = b3_quad_pick(static_cast<uint32_t>(counter & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(counter >> 32),
+                            block_len, flags, m0, m1);
+
+  b3_quad_round< 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15>(a, b, c, d, w, m0, m1, src_m1, src_p1, rot12);
+  b3_quad_round< 2,  6,  3, 10,  7,  0,  4, 13,  1, 11, 12,  5,  9, 14, 15,  8>(a, b, c, d, w, m0, m1, src_m1, src_p1, rot12);
+  b3_quad_round< 3,  4, 10, 12, 13,  2,  7, 14,  6,  5,  9,  0, 11, 15,  8,  1>(a, b, c, d, w, m0, m1, src_m1, src_p1, rot12);
+  b3_quad_round<10,  7, 12,  9, 14,  3, 13, 15,  4,  0, 11,  2,  5,  8,  1,  6>(a, b, c, d, w, m0, m1, src_m1, src_p1, rot12);
+  b3_quad_round<12, 13,  9, 11, 15, 10, 14,  8,  7,  2,  5,  3,  0,  1,  6,  4>(a, b, c, d, w, m0, m1, src_m1, src_p1, rot12);
+  b3_quad_round< 9, 14, 11,  5,  8, 12, 15,  1, 13,  3,  0, 10,  2,  6,  4,  7>(a, b, c, d, w, m0, m1, src_m1, src_p1, rot12);
+  b3_quad_round<11, 15,  5,  0,  1,  9,  8,  6, 14, 10,  2, 12,  3,  4,  7, 13>(a, b, c, d, w, m0, m1, src_m1, src_p1, rot12);
+
+  out_lo = a ^ c;
+  out_hi = b ^ d;
+}
+
+__device__ __forceinline__ void blake3_compress_quad(
+    uint32_t cv_lo, uint32_t cv_hi, const uint32_t w[16],
+    uint64_t counter, uint32_t block_len, uint32_t flags,
+    uint32_t& out_lo, uint32_t& out_hi) {
+  blake3_compress_quad_r12(cv_lo, cv_hi, w, counter, block_len, flags, b3_opaque_rot12(), out_lo, out_hi);
+}
+
+// Hash a 1024-byte (16 x 64B) keyed BLAKE3 leaf on a quad of 4 converged warp lanes.
+// Reads 16B-aligned words directly from SMEM or global `const uint32_t*` (256 u32s).
+// Returns distributed chaining value: out_lo = cv[lane4], out_hi = cv[lane4 + 4].
+__device__ __forceinline__ void blake3_hash_1024_leaf_quad(
+    uint32_t key_lo, uint32_t key_hi, const uint32_t* __restrict__ leaf_words,
+    uint64_t leaf_idx, bool single_leaf,
+    uint32_t& out_lo, uint32_t& out_hi) {
+  uint32_t cv_lo = key_lo;
+  uint32_t cv_hi = key_hi;
+  const uint32_t rot12 = b3_opaque_rot12();
+  const uint4* p4 = reinterpret_cast<const uint4*>(leaf_words);
+#pragma unroll 1
+  for (int blk = 0; blk < 16; ++blk) {
+    uint4 v0 = p4[blk * 4 + 0];
+    uint4 v1 = p4[blk * 4 + 1];
+    uint4 v2 = p4[blk * 4 + 2];
+    uint4 v3 = p4[blk * 4 + 3];
+    uint32_t w[16] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
+                      v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w};
+    uint32_t flags = B3F_KEYED_HASH;
+    if (blk == 0) flags |= B3F_CHUNK_START;
+    if (blk == 15) {
+      flags |= B3F_CHUNK_END;
+      if (single_leaf) flags |= B3F_ROOT;
+    }
+    blake3_compress_quad_r12(cv_lo, cv_hi, w, leaf_idx, 64u, flags, rot12, cv_lo, cv_hi);
+  }
+  out_lo = cv_lo;
+  out_hi = cv_hi;
+}
+
+#endif  // defined(__CUDACC__)
 
 // Hash a short message (<= 64 bytes) with BLAKE3 (unkeyed if key == nullptr, else keyed).
 __device__ __host__ __forceinline__ constexpr void blake3_hash_short(

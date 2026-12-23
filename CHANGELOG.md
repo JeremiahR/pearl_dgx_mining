@@ -7,6 +7,22 @@ For standalone shareable release pages with embedded charts and interpretation g
 
 ---
 
+## [0.8.0] — 2026-12-23
+
+### Added & Improved — Upstream Pearl `simplify-miner` SM121 Silicon Port ([`docs/releases/v0.8.0.md`](docs/releases/v0.8.0.md))
+- **`[PEARL]` Quad-Lane Cooperative BLAKE3 & `prmt.b32` / `LEA.HI` / `LOP3` PTX (`pearl/include/pearl_blake3.cuh`, `pearl/src/pearl_ops.cu`):**
+  - Ported upstream `pearl-research-labs/pearl` (`origin/simplify-miner` `_blake3_lanes.py`) 4-lane warp-shuffle BLAKE3 (`4` state regs/lane, `prmt.b32` ROTR16/ROTR8, opaque `rot12` `shf.r.wrap.b32` enabling `LEA.HI`, 3-input `LOP3.LUT` XOR mux; verified 2,000/2,000 random vectors bit-exact) across decode prep (`PEARL_DEC_QUAD_B3=1`), Merkle reduce/finalize (`PEARL_MERKLE_QUAD_B3=1`), and prefill leaf kernels (`PEARL_PF_QUAD_B3=1`) with `0 B` spills.
+  - Cut quiet-GPU decode prep **`-19% to -26%`** across all decode shapes (`wq_b M=4/8/12`: `23.7/24.9/28.6 → 20.6/21.6/25.2 µs`, total `96.4/97.5/101.7 µs`; `wo_b M=4/8/12`: `24.3/26.0/31.1 → 21.1/22.8/27.6 µs`, total `72.8/74.8/81.0 µs`) and prefill Merkle `-19% to -28%`.
+- **`[PEARL]` Packed `f32x2` NoisyQuant & `max.bf16x2` / `redux.sync.max.u32` Prequant (`pearl/src/pearl_ops.cu`):**
+  - Ported magic-bias `prmt.b32` `int8 → f32` dequant (`0x4B000000`), packed BF16 scale unpack (`0x1044`), and Blackwell `add/mul/fma.rn.f32x2` (`PEARL_NQ_F32X2=1`, `0 B` spills; opt-in `PEARL_NQ_F16_PEEL=0`), plus `max.bf16x2` + 1-instruction `redux.sync.max.u32` `amax` reductions + `__dp4a` sumsq across prequant kernels.
+  - Single-binary `:8899` A/B (`315e13062603591d`, `idle=0%`, `reused=0`): cut `92K` cold prefill TTFT wait **`-24.5%`** vs `v0.7.0` (`+10.2% / +781 ms` → **`+7.7% / +590 ms`**), `92K` TTLT `+8.9% → +6.0%`, `c8_prefill_64k_1` to all-time best **`+6.2%`** (`60.98 s`, `44.9 TF/s`), `c8_mixed_16k_512` to **`+3.5%`** (`82.63 s`, mining `689.8 TF`), `sparkDash` multi-stream decode to **`×4 -1.2%`, `×8 -1.9%`, `×16 -0.6%`**, and warmed sample-2 prefill to **`+6.5%`** (`64K`) / **`+6.4%`** (`128K`).
+- **`[PEARL]` Warp-Specialized Persistent `setmaxnreg` V3 & V4 Idle Kernels (`pearl/src/pearl_v3_sm121.cu`, `pearl/src/pearl_gemm_sm121.cu`):**
+  - `k_v3_mine_ws_tma` (`PEARL_V3_WS=1`, 384 threads, `128×256×64` persistent 2× A-reuse + 2 async BLAKE3 warps): **`98.68 T-MAC/s` (`197.36 TOP/s`) GEMM+Lottery (`+12.3%` vs `v0.7.0`)**, 10/10 + Plonky2 ZK-STARK PASS.
+  - `k_pearl_mine_ws_tma` (`PEARL_WS_MINE=1`, 384 threads, 4-stage TMA + async BLAKE3): **`197.6–198.5 TFLOP/s` GEMM+Lottery (`+8.5% to +9.7%` vs `v0.7.0`)**, `626.6–634.0 TFLOP/s` 4× E2E, `0 B` spills, `ALL TESTS PASSED!`. (`k_pearl_infer_ws_tma` kept opt-in via `PEARL_WS_GEMM=0`.)
+- **`[OPS]` Live `sparkDash` Polling Fix:** Raised `pollIntervalMs` `1000 → 3000` and pointed `spark-2` to native LAN `sshd` (`192.168.1.64`), dropping `spark-4` CPU load from `20.09` (`1,030%` `tailscaled`) → `1.54` (`2.6%`).
+
+---
+
 ## [0.7.0] — 2026-12-23
 
 ### Added & Improved — Single-Binary `sm_121a` Prefill/Decode Alpha, Live `sparkDash` Toggle & Cluster Memory Rescue ([`docs/releases/v0.7.0.md`](docs/releases/v0.7.0.md))

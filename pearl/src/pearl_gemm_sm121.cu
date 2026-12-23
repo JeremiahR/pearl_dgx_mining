@@ -182,6 +182,84 @@ inline bool tail_bm64_enabled() {
   return on;
 }
 
+// Runtime toggle for Warp-Specialized Persistent TMA + Async BLAKE3 SM121 GEMM kernels:
+// - `PEARL_WS_MINE` (default ON = 1 in v0.8.0): enables `k_pearl_mine_ws_tma` for V4 idle mining
+//   (+8.5% to +9.7% faster GEMM+Lottery, up to 198.5 TF/s / 634 TF/s 4x E2E).
+// - `PEARL_WS_GEMM` (default OFF = 0 in v0.8.0): opt-in `k_pearl_infer_ws_tma` for V4 inference
+//   (2-CTA/SM `k_pearl_infer_2x2_tma` remains faster on Q=2056/3072 prefill shapes).
+inline bool ws_gemm_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_WS_GEMM")) {
+      return std::atoi(v) != 0;
+    }
+    return false;
+  }();
+  return on;
+}
+
+inline bool ws_mine_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_WS_MINE")) {
+      return std::atoi(v) != 0;
+    }
+    if (const char* v = std::getenv("PEARL_WS_GEMM")) {
+      return std::atoi(v) != 0;
+    }
+    return true;
+  }();
+  return on;
+}
+
+inline int gemm_sm_count() {
+  static const int sms = []() -> int {
+    int dev = 0;
+    int count = 48;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+      int attr = 0;
+      if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && attr > 0) {
+        count = attr;
+      }
+    }
+    return count;
+  }();
+  return sms;
+}
+
+// Blackwell sm_121a / Hopper sm_90a warp-specialization PTX primitives.
+// CRITICAL HARDWARE INVARIANT: Total CTA registers after setmaxnreg reallocation MUST be
+// <= 64512 (never 65536, or setmaxnreg.inc spin-waits forever!).
+template <uint32_t REGS>
+__device__ __forceinline__ void warpgroup_reg_alloc() {
+  static_assert((REGS >= 24u) && (REGS <= 256u) && ((REGS & 7u) == 0u),
+                "setmaxnreg.inc requires multiple of 8 in [24, 256]");
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(REGS));
+#endif
+}
+
+template <uint32_t REGS>
+__device__ __forceinline__ void warpgroup_reg_dealloc() {
+  static_assert((REGS >= 24u) && (REGS <= 256u) && ((REGS & 7u) == 0u),
+                "setmaxnreg.dec requires multiple of 8 in [24, 256]");
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(REGS));
+#endif
+}
+
+__device__ __forceinline__ void ws_mbarrier_arrive(uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint32_t addr = smem_u32(bar);
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];\n" ::"r"(addr) : "memory");
+#else
+  (void)bar;
+#endif
+}
+
+// Named hardware barrier (ID=1) synchronizing ONLY the 256-thread (8-warp) MMA consumer group.
+__device__ __forceinline__ void bar_sync_mma_256() {
+  asm volatile("bar.sync 1, 256;\n" ::: "memory");
+}
+
 template <typename... KArgs, typename... Args>
 inline void launch_pdl_gemm(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t st,
                             Args... args) {
@@ -526,6 +604,170 @@ __device__ __forceinline__ void store_bf162_epilogue(
 #pragma unroll 4
       for (int it = 0; it < BM / 2; ++it) {
         const int r_l = r2_tid + it * 2;
+        const int r_g = row_cta + r_l;
+        if (r_g < m) {
+          uint32_t yu = sOut_u32[r_l * ROW_STRIDE_U32 + c2];
+          if constexpr (DO_SUM4) {
+            const __nv_bfloat16* sp = sum3_part + (size_t)r_g * (size_t)n + (size_t)(col_cta + col_in_cta);
+            const uint32_t p0 = ld_global_cs_u32(sp);
+            const uint32_t p1 = ld_global_cs_u32(sp + sum3_slot);
+            const uint32_t p2 = ld_global_cs_u32(sp + 2 * sum3_slot);
+            yu = sum4_bf162_u32(p0, p1, p2, yu);
+          }
+          *reinterpret_cast<uint32_t*>(dst_ptr + (size_t)r_g * (size_t)ld_out + (size_t)(col_dst + col_in_cta)) = yu;
+        }
+      }
+    }
+  }
+}
+
+// 256-thread (8-warp, 4x2 layout) SMEM-staged STG.E.128(.CS) + DO_SUM4 + split2/split4 epilogue
+// for warp-specialized `k_pearl_infer_ws_tma`. Uses named `bar.sync 1, 256` (never `__syncthreads()`!)
+// so TMA producer (warp 8) & async BLAKE3 (warp 9) run concurrently without blocking!
+template <int WARP_M_TILES, bool DO_SUM4, bool USE_CS_STORE = false, int SPLIT_MODE = 0>
+__device__ __forceinline__ void store_bf162_epilogue_256(
+    const float acc[WARP_M_TILES][8][4],
+    uint8_t* smem_out,
+    const float* sInvA, const float* sInvB,
+    InferOut4 d_out4, int split_param, int out_ld_per_slice,
+    const __nv_bfloat16* __restrict__ sum3_part, size_t sum3_slot,
+    int m, int n, int row_cta, int col_cta, int wm, int wn, int g, int t, int tid) {
+  constexpr int BM = WARP_M_TILES * 64;  // 64 (WARP_M_TILES=1) or 128 (WARP_M_TILES=2)
+  constexpr int ROW_STRIDE_U32 = 68;     // 136 bf16 = 272 B (0 SMEM bank conflicts on STS.32 & LDS.128)
+  constexpr int ROW_STRIDE_U4 = 17;      // 272 / 16
+  constexpr int FLUSH_ITERS = BM / 16;   // 4 (BM=64) or 8 (BM=128) across 256 MMA threads
+  static_assert(BM == 64 || BM == 128, "store_bf162_epilogue_256 requires BM=64 or BM=128");
+  static_assert(FLUSH_ITERS % 2 == 0, "FLUSH_ITERS must be even for 2-row DO_SUM4 pipelining");
+  static_assert(SPLIT_MODE >= 0 && SPLIT_MODE <= 2, "SPLIT_MODE must be 0, 1, or 2");
+
+  // Ensure all 8 MMA warps finished peel ldmatrix from sPa/sPb before reusing sPeel as sOut.
+  bar_sync_mma_256();
+
+  // Phase 1: Unscale + round to BF162 + stage into bank-conflict-free SMEM sOut.
+  uint32_t* sOut_u32 = reinterpret_cast<uint32_t*>(smem_out);
+  const int col_u32_base = (wn >> 1) + t;
+  const int cl_base = wn + 2 * t;
+#pragma unroll
+  for (int mi = 0; mi < WARP_M_TILES; ++mi) {
+    const int r0_l = wm + mi * 16 + g;
+    const int r1_l = r0_l + 8;
+    const float ia0 = sInvA[r0_l];
+    const float ia1 = sInvA[r1_l];
+    uint32_t* dst0 = sOut_u32 + r0_l * ROW_STRIDE_U32 + col_u32_base;
+    uint32_t* dst1 = dst0 + 8 * ROW_STRIDE_U32;
+#pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+      const int cl = cl_base + nb * 8;
+      const float2 ib = *reinterpret_cast<const float2*>(sInvB + cl);
+      const __nv_bfloat162 b0 = __floats2bfloat162_rn(acc[mi][nb][0] * ia0 * ib.x, acc[mi][nb][1] * ia0 * ib.y);
+      const __nv_bfloat162 b1 = __floats2bfloat162_rn(acc[mi][nb][2] * ia1 * ib.x, acc[mi][nb][3] * ia1 * ib.y);
+      dst0[nb * 4] = *reinterpret_cast<const uint32_t*>(&b0);
+      dst1[nb * 4] = *reinterpret_cast<const uint32_t*>(&b1);
+    }
+  }
+  bar_sync_mma_256();
+
+  // CTA-uniform output routing (SPLIT_MODE 0=single, 1=split2, 2=split4; zero warp divergence!).
+  __nv_bfloat16* dst_ptr = d_out4.p[0];
+  int ld_out = n;
+  int slice_n = n;
+  int col_dst = col_cta;
+  if constexpr (SPLIT_MODE == 1) {
+    if (d_out4.p[1] != nullptr && split_param > 0 && split_param < n) {
+      if (col_cta < split_param) {
+        ld_out = split_param;
+        slice_n = split_param;
+      } else {
+        dst_ptr = d_out4.p[1];
+        ld_out = n - split_param;
+        slice_n = n - split_param;
+        col_dst = col_cta - split_param;
+      }
+    }
+  } else if constexpr (SPLIT_MODE == 2) {
+    const int slice = col_cta / split_param;
+    dst_ptr = d_out4.p[slice & 3];
+    col_dst = col_cta - slice * split_param;
+    slice_n = split_param;
+    ld_out = (out_ld_per_slice > 0) ? out_ld_per_slice : split_param;
+  }
+
+  // Phase 2: Coalesced 128-bit uint4 (STG.E.128 / STG.E.128.CS) global flush from sOut across 256 threads.
+  bool u4_ok = (col_dst + 128 <= slice_n) && (col_dst + 128 <= ld_out) && (col_cta + 128 <= n) &&
+               ((ld_out & 7) == 0) && ((col_dst & 7) == 0) &&
+               ((reinterpret_cast<unsigned long long>(dst_ptr) & 15ull) == 0ull);
+  if constexpr (DO_SUM4) {
+    u4_ok = u4_ok && ((n & 7) == 0) && ((sum3_slot & 7ull) == 0ull) &&
+            ((reinterpret_cast<unsigned long long>(sum3_part) & 15ull) == 0ull);
+  }
+
+  if (u4_ok) {
+    const int c16 = tid & 15;    // 0..15 -> 16 uint4s = 256 B = 2 full 128B cache lines per row
+    const int r_tid = tid >> 4;  // 0..15 -> 16 rows/iter across 256 threads
+    const uint4* src_base = reinterpret_cast<const uint4*>(smem_out) + r_tid * ROW_STRIDE_U4 + c16;
+    __nv_bfloat16* dst_base = dst_ptr + (size_t)(row_cta + r_tid) * (size_t)ld_out + (size_t)(col_dst + c16 * 8);
+    const size_t dst_step = (size_t)16 * (size_t)ld_out;
+
+    if (row_cta + BM <= m) {
+      if constexpr (DO_SUM4) {
+        const __nv_bfloat16* s3_base = sum3_part + (size_t)(row_cta + r_tid) * (size_t)n + (size_t)(col_cta + c16 * 8);
+        const size_t s3_step = (size_t)16 * (size_t)n;
+#pragma unroll
+        for (int it = 0; it < FLUSH_ITERS; it += 2) {
+          const __nv_bfloat16* sp0 = s3_base + (size_t)it * s3_step;
+          const __nv_bfloat16* sp1 = sp0 + s3_step;
+          const uint4 p00 = ld_global_cs_u4(sp0);
+          const uint4 p01 = ld_global_cs_u4(sp0 + sum3_slot);
+          const uint4 p02 = ld_global_cs_u4(sp0 + 2 * sum3_slot);
+          const uint4 p10 = ld_global_cs_u4(sp1);
+          const uint4 p11 = ld_global_cs_u4(sp1 + sum3_slot);
+          const uint4 p12 = ld_global_cs_u4(sp1 + 2 * sum3_slot);
+          const uint4 y0 = src_base[it * (16 * ROW_STRIDE_U4)];
+          const uint4 y1 = src_base[(it + 1) * (16 * ROW_STRIDE_U4)];
+          __nv_bfloat16* dp0 = dst_base + (size_t)it * dst_step;
+          *reinterpret_cast<uint4*>(dp0) = sum4_bf162_u4(p00, p01, p02, y0);
+          *reinterpret_cast<uint4*>(dp0 + dst_step) = sum4_bf162_u4(p10, p11, p12, y1);
+        }
+      } else {
+#pragma unroll
+        for (int it = 0; it < FLUSH_ITERS; ++it) {
+          const uint4 v = src_base[it * (16 * ROW_STRIDE_U4)];
+          if constexpr (USE_CS_STORE) {
+            st_global_cs_u4(dst_base + (size_t)it * dst_step, v);
+          } else {
+            *reinterpret_cast<uint4*>(dst_base + (size_t)it * dst_step) = v;
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int it = 0; it < FLUSH_ITERS; ++it) {
+        const int r_g = row_cta + r_tid + it * 16;
+        if (r_g < m) {
+          uint4 v = src_base[it * (16 * ROW_STRIDE_U4)];
+          if constexpr (DO_SUM4) {
+            const __nv_bfloat16* sp = sum3_part + (size_t)r_g * (size_t)n + (size_t)(col_cta + c16 * 8);
+            const uint4 p0 = ld_global_cs_u4(sp);
+            const uint4 p1 = ld_global_cs_u4(sp + sum3_slot);
+            const uint4 p2 = ld_global_cs_u4(sp + 2 * sum3_slot);
+            v = sum4_bf162_u4(p0, p1, p2, v);
+            *reinterpret_cast<uint4*>(dst_base + (size_t)it * dst_step) = v;
+          } else if constexpr (USE_CS_STORE) {
+            st_global_cs_u4(dst_base + (size_t)it * dst_step, v);
+          } else {
+            *reinterpret_cast<uint4*>(dst_base + (size_t)it * dst_step) = v;
+          }
+        }
+      }
+    }
+  } else {
+    const int c2 = tid & 63;      // 0..63 -> bf16 cols [2*c2, 2*c2+1]
+    const int r2_tid = tid >> 6;  // 0..3  -> 4 rows/iter across 256 threads
+    const int col_in_cta = c2 * 2;
+    if (col_dst + col_in_cta + 1 < slice_n && col_dst + col_in_cta + 1 < ld_out && col_cta + col_in_cta + 1 < n) {
+#pragma unroll 4
+      for (int it = 0; it < BM / 4; ++it) {
+        const int r_l = r2_tid + it * 4;
         const int r_g = row_cta + r_l;
         if (r_g < m) {
           uint32_t yu = sOut_u32[r_l * ROW_STRIDE_U32 + c2];
@@ -2533,6 +2775,791 @@ __global__ __launch_bounds__(128, 2) void k_pearl_infer_2x2_tma(
 }
 
 // ============================================================================
+// Warp-Specialized Persistent TMA + Async BLAKE3 SM121 FP8 Mining Kernel (Idle V4):
+//   128x128x64, STAGES=4 (64 KB A/B + 4 KB sExt[2] + 512 B sMeta = 68.5 KB, 1 persistent CTA/SM).
+//   10 warps (320 threads):
+//     - Warps 0..7 (256 threads, 4x2 layout = 32x64/warp): FP8 MMA consumers + parallel lottery fold
+//       (`setmaxnreg.inc 208` -> 53,248 regs, 0 B spills!).
+//     - Warp 8 (32 threads): Dedicated TMA 2D producer streaming continuous 4-stage K-ring across
+//       persistent tiles with ZERO inter-tile bubbles (`setmaxnreg.dec 80` -> 2,560 regs).
+//     - Warp 9 (32 threads): Dedicated Async BLAKE3 consumer hashing all 32 lottery tiles (100%
+//       full-warp 32/32 SIMD efficiency!) from ping-pong `sExt[2]` concurrently with tile t+1 MMA
+//       (`setmaxnreg.dec 80` -> 2,560 regs). Total CTA regs = 58,368 <= 64,512!
+// ============================================================================
+struct alignas(64) WsMineMeta {
+  uint64_t tma_full[4];
+  uint64_t tma_empty[4];
+  uint64_t fold_full[2];
+  uint64_t fold_empty[2];
+  uint32_t jp_key[8];
+  uint32_t bound[8];
+  int32_t tile_row_cta[2];
+  int32_t tile_col_idx[2];
+  uint32_t pad[4];
+};
+static_assert(sizeof(WsMineMeta) <= 512, "WsMineMeta must fit within 512B budget");
+
+template <int STAGES = 4, int GROUP_N = 16>
+__global__ __launch_bounds__(384, 1) void k_pearl_mine_ws_tma(
+    const __grid_constant__ CUtensorMap tmap_a,
+    const __grid_constant__ CUtensorMap tmap_b,
+    int m, int n, int k,
+    const DeviceAKeys* __restrict__ d_a_keys, const uint32_t* __restrict__ d_hash_b8,
+    const uint32_t* __restrict__ d_bound8,
+    uint32_t nonce_id, uint32_t layer_id,
+    HitRecord* __restrict__ d_hit,
+    int8_t* __restrict__ d_snap_a_codes, const int8_t* __restrict__ d_a_codes_src) {
+  static_assert(STAGES == 4, "k_pearl_mine_ws_tma requires STAGES=4");
+  constexpr int SA_BYTES = 128 * 64;           // 8192 B
+  constexpr int SB_BYTES = 128 * 64;           // 8192 B
+  constexpr int NUM_LT = 32;                   // 32 x (4x128) lottery tiles per 128x128 CTA tile
+  constexpr int EXT_SLOT_BYTES = NUM_LT * 64;  // 2048 B
+
+  const int grid_m = (m + 127) >> 7;
+  const int grid_n = (n + 127) >> 7;
+  const int total_tiles = grid_m * grid_n;
+  const int n_k64 = k >> 6;
+  if (blockIdx.x >= total_tiles || n_k64 <= 0) return;
+
+  const int tid = threadIdx.x;  // 0..319 (10 warps)
+  const int wid = tid >> 5;     // 0..9
+  const int lane = tid & 31;
+
+  // Dynamic SMEM starts at exact offset 0 (512B/1024B-aligned for SWIZZLE_64B). Zero static SMEM!
+  extern __shared__ __align__(128) uint8_t smem[];
+  uint8_t* sA = smem;                                                                   // [0 .. 32767]
+  uint8_t* sB = smem + STAGES * SA_BYTES;                                               // [32768 .. 65535]
+  uint32_t* sExt = reinterpret_cast<uint32_t*>(smem + STAGES * (SA_BYTES + SB_BYTES));  // [65536 .. 69631]
+  WsMineMeta* meta = reinterpret_cast<WsMineMeta*>(
+      smem + STAGES * (SA_BYTES + SB_BYTES) + 2 * EXT_SLOT_BYTES);                      // [69632 .. 70143]
+
+  if (wid == 0 && tma::elect_one_sync()) {
+#pragma unroll
+    for (int s = 0; s < STAGES; ++s) {
+      tma::mbarrier_init(&meta->tma_full[s], 1u);
+      tma::mbarrier_init(&meta->tma_empty[s], 8u);
+    }
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      tma::mbarrier_init(&meta->fold_full[e], 8u);
+      tma::mbarrier_init(&meta->fold_empty[e], 1u);
+    }
+    tma::fence_mbarrier_init_release();
+  }
+  if (tid < 8) {
+    meta->jp_key[tid] = d_a_keys->jackpot_key[tid];
+    meta->bound[tid] = d_bound8[tid];
+  }
+  __syncthreads();
+
+  auto decode_tile = [&](int linear_cta, int& tile_m, int& tile_n) {
+    const int ctas_per_strip = grid_m * GROUP_N;
+    const int strip_idx = linear_cta / ctas_per_strip;
+    const int strip_n0 = strip_idx * GROUP_N;
+    const int strip_w = min(GROUP_N, grid_n - strip_n0);
+    const int rem = linear_cta - strip_idx * ctas_per_strip;
+    const int tm_raw = rem / strip_w;
+    tile_m = (strip_idx & 1) ? (grid_m - 1 - tm_raw) : tm_raw;
+    tile_n = strip_n0 + (rem - tm_raw * strip_w);
+  };
+
+  if (wid >= 8) {
+    // Warpgroup 2 (warps 8..11 = 128 threads): uniform setmaxnreg.dec across all 4 warps!
+    warpgroup_reg_dealloc<80u>();
+    if (wid == 8) {
+      // === WARP 8: Dedicated TMA 2D Producer ===
+      if (lane == 0) {
+        int prod_st = 0;
+        uint32_t prod_empty_parity = 0u;
+        uint32_t prod_step = 0u;
+        for (int tile_idx = blockIdx.x; tile_idx < total_tiles; tile_idx += gridDim.x) {
+          int tile_m, tile_n;
+          decode_tile(tile_idx, tile_m, tile_n);
+          const int row_cta = tile_m << 7;
+          const int col_cta = tile_n << 7;
+          for (int kt = 0; kt < n_k64; ++kt) {
+            if (prod_step >= uint32_t(STAGES)) {
+              tma::mbarrier_wait_parity(&meta->tma_empty[prod_st], prod_empty_parity);
+            }
+            tma::mbarrier_arrive_expect_tx(&meta->tma_full[prod_st], uint32_t(SA_BYTES + SB_BYTES));
+            tma::load_2d(sA + prod_st * SA_BYTES, &tmap_a, kt << 6, row_cta, &meta->tma_full[prod_st]);
+            tma::load_2d(sB + prod_st * SB_BYTES, &tmap_b, kt << 6, col_cta, &meta->tma_full[prod_st]);
+            ++prod_step;
+            if (++prod_st == STAGES) {
+              prod_st = 0;
+              if (prod_step > uint32_t(STAGES)) prod_empty_parity ^= 1u;
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (wid == 9) {
+      // === WARP 9: Dedicated Async BLAKE3 Lottery Consumer (32/32 full-warp SIMD!) ===
+      for (int tile_idx = blockIdx.x, iter = 0; tile_idx < total_tiles; tile_idx += gridDim.x, ++iter) {
+        const int ext_slot = iter & 1;
+        const uint32_t full_phase = (iter >> 1) & 1u;
+        tma::mbarrier_wait_parity(&meta->fold_full[ext_slot], full_phase);
+
+        const int row_cta = meta->tile_row_cta[ext_slot];
+        const int tile_n = meta->tile_col_idx[ext_slot];
+        const uint32_t* sExt_slot = sExt + ext_slot * (NUM_LT * 16);
+        uint32_t msg[16];
+#pragma unroll
+        for (int w = 0; w < 16; ++w) msg[w] = sExt_slot[lane * 16 + w];
+
+        // Release ping-pong slot BEFORE BLAKE3 compression so MMA warps never wait on BLAKE3!
+        __syncwarp();
+        if (lane == 0) ws_mbarrier_arrive(&meta->fold_empty[ext_slot]);
+
+        const int lt_row_base = row_cta + lane * 4;
+        const bool in_bounds = (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
+        bool local_hit = false;
+        uint32_t digest[8] = {};
+        if (in_bounds) {
+          uint32_t jp_key[8], bound[8];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            jp_key[i] = meta->jp_key[i];
+            bound[i] = meta->bound[i];
+          }
+          blake3_compress(jp_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, digest);
+          local_hit = digest_le_bound(digest, bound);
+        }
+        uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, local_hit);
+        if (hit_mask != 0u && d_hit != nullptr) {
+          int leader = __ffs(hit_mask) - 1;
+          int claimed = 0;
+          if (lane == leader) claimed = (atomicCAS(&d_hit->lock, 0u, 1u) == 0u) ? 1 : 0;
+          claimed = __shfl_sync(0xFFFFFFFFu, claimed, leader);
+          if (claimed) {
+            if (d_snap_a_codes && d_a_codes_src) {
+              warp_copy_bytes(d_snap_a_codes, d_a_codes_src, (size_t)m * (size_t)k, lane);
+            }
+            __threadfence_system();
+            __syncwarp();
+            if (lane == leader) {
+              d_hit->m = (uint32_t)m;
+              d_hit->n = (uint32_t)n;
+              d_hit->k = (uint32_t)k;
+              d_hit->tile_row = (uint32_t)(lt_row_base / 4);
+              d_hit->tile_col = (uint32_t)tile_n;
+              d_hit->ltile_rows = 4u;
+              d_hit->ltile_cols = 128u;
+              d_hit->nonce_id = nonce_id;
+              d_hit->layer_id = layer_id;
+#pragma unroll
+              for (int i = 0; i < 8; ++i) {
+                d_hit->jackpot[i] = digest[i];
+                d_hit->hash_a[i] = d_a_keys->ha[i];
+                d_hit->hash_b[i] = d_hash_b8[i];
+              }
+              __threadfence_system();
+              d_hit->found = 1u;
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  // === WARPS 0..7: 8 FP8 MMA Consumer Warps (4x2 layout = 32x64/warp, 64 acc regs/thread) ===
+  warpgroup_reg_alloc<208u>();
+  const int warp_m = wid >> 1;  // 0..3
+  const int warp_n = wid & 1;   // 0..1
+  const int wm = warp_m * 32;
+  const int wn = warp_n * 64;
+  const int g = lane >> 2;
+  const int q = lane & 3;
+
+  const int la_r = lane & 15;
+  const int la_k = (lane >> 4) & 1;
+  const int lb_r = lane & 7;
+  const int lb_sub = lane >> 3;
+  const int lb_n = (lb_sub >> 1) * 8;
+  const int lb_k = lb_sub & 1;
+
+  const uint32_t sa_base0 = smem_u32(sA) + uint32_t(tma::sw64_tma(wm + la_r, la_k));
+  const uint32_t sb_base0 = smem_u32(sB) + uint32_t(tma::sw64_tma(wn + lb_n + lb_r, lb_k));
+
+  int cons_st = 0;
+  uint32_t cons_parity = 0u;
+  uint32_t sa_cur0 = sa_base0;
+  uint32_t sb_cur0 = sb_base0;
+
+  for (int tile_idx = blockIdx.x, iter = 0; tile_idx < total_tiles; tile_idx += gridDim.x, ++iter) {
+    int tile_m, tile_n;
+    decode_tile(tile_idx, tile_m, tile_n);
+    const int row_cta = tile_m << 7;
+
+    float acc[2][8][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni)
+        acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+
+    for (int kt = 0; kt < n_k64; ++kt) {
+      tma::mbarrier_wait_parity(&meta->tma_full[cons_st], cons_parity);
+
+      uint32_t b[4][4];
+      uint32_t a0[2][4], a1[2][4];
+#pragma unroll
+      for (int np = 0; np < 4; ++np) {
+        ldmatrix_x4(b[np][0], b[np][1], b[np][2], b[np][3], sb_cur0 + np * 1024u);
+      }
+      ldmatrix_x4(a0[0][0], a0[0][1], a0[0][2], a0[0][3], sa_cur0);
+      ldmatrix_x4(a0[1][0], a0[1][1], a0[1][2], a0[1][3], sa_cur0 + 1024u);
+
+      const uint32_t sa_cur1 = sa_cur0 ^ 32u;
+      const uint32_t sb_cur1 = sb_cur0 ^ 32u;
+
+      // k_sub = 0, mi = 0
+#pragma unroll
+      for (int np = 0; np < 4; ++np) {
+        mma_m16n8k32_mxf8_unit(acc[0][np * 2 + 0][0], acc[0][np * 2 + 0][1],
+                               acc[0][np * 2 + 0][2], acc[0][np * 2 + 0][3],
+                               a0[0][0], a0[0][1], a0[0][2], a0[0][3], b[np][0], b[np][1],
+                               acc[0][np * 2 + 0][0], acc[0][np * 2 + 0][1],
+                               acc[0][np * 2 + 0][2], acc[0][np * 2 + 0][3]);
+        mma_m16n8k32_mxf8_unit(acc[0][np * 2 + 1][0], acc[0][np * 2 + 1][1],
+                               acc[0][np * 2 + 1][2], acc[0][np * 2 + 1][3],
+                               a0[0][0], a0[0][1], a0[0][2], a0[0][3], b[np][2], b[np][3],
+                               acc[0][np * 2 + 1][0], acc[0][np * 2 + 1][1],
+                               acc[0][np * 2 + 1][2], acc[0][np * 2 + 1][3]);
+      }
+      ldmatrix_x4(a1[0][0], a1[0][1], a1[0][2], a1[0][3], sa_cur1);
+
+      // k_sub = 0, mi = 1 + prefetch b1 into dead b[np] slots
+#pragma unroll
+      for (int np = 0; np < 4; ++np) {
+        mma_m16n8k32_mxf8_unit(acc[1][np * 2 + 0][0], acc[1][np * 2 + 0][1],
+                               acc[1][np * 2 + 0][2], acc[1][np * 2 + 0][3],
+                               a0[1][0], a0[1][1], a0[1][2], a0[1][3], b[np][0], b[np][1],
+                               acc[1][np * 2 + 0][0], acc[1][np * 2 + 0][1],
+                               acc[1][np * 2 + 0][2], acc[1][np * 2 + 0][3]);
+        mma_m16n8k32_mxf8_unit(acc[1][np * 2 + 1][0], acc[1][np * 2 + 1][1],
+                               acc[1][np * 2 + 1][2], acc[1][np * 2 + 1][3],
+                               a0[1][0], a0[1][1], a0[1][2], a0[1][3], b[np][2], b[np][3],
+                               acc[1][np * 2 + 1][0], acc[1][np * 2 + 1][1],
+                               acc[1][np * 2 + 1][2], acc[1][np * 2 + 1][3]);
+        ldmatrix_x4(b[np][0], b[np][1], b[np][2], b[np][3], sb_cur1 + np * 1024u);
+      }
+      ldmatrix_x4(a1[1][0], a1[1][1], a1[1][2], a1[1][3], sa_cur1 + 1024u);
+
+      // Non-blocking stage release (ZERO __syncthreads() in K-loop!)
+      __syncwarp();
+      if (lane == 0) ws_mbarrier_arrive(&meta->tma_empty[cons_st]);
+
+      // k_sub = 1: 100% register-resident QMMAs overlapping TMA producer!
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int np = 0; np < 4; ++np) {
+          mma_m16n8k32_mxf8_unit(acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                                 acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3],
+                                 a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3], b[np][0], b[np][1],
+                                 acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                                 acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3]);
+          mma_m16n8k32_mxf8_unit(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                                 acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
+                                 a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3], b[np][2], b[np][3],
+                                 acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                                 acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3]);
+        }
+      }
+
+      if (++cons_st == STAGES) {
+        cons_st = 0;
+        cons_parity ^= 1u;
+        sa_cur0 = sa_base0;
+        sb_cur0 = sb_base0;
+      } else {
+        sa_cur0 += SA_BYTES;
+        sb_cur0 += SB_BYTES;
+      }
+    }
+
+    // Fold 4x128 lottery messages into ping-pong sExt[ext_slot] and signal BLAKE3 warp!
+    const int ext_slot = iter & 1;
+    if (iter >= 2) {
+      tma::mbarrier_wait_parity(&meta->fold_empty[ext_slot], ((iter >> 1) - 1) & 1u);
+    }
+    fold_lottery_2x2_parallel<2>(acc, sExt + ext_slot * (NUM_LT * 16), wm, warp_n, g, q);
+    if (wid == 0 && lane == 0) {
+      meta->tile_row_cta[ext_slot] = row_cta;
+      meta->tile_col_idx[ext_slot] = tile_n;
+    }
+    __syncwarp();
+    if (lane == 0) ws_mbarrier_arrive(&meta->fold_full[ext_slot]);
+  }
+}
+
+// ============================================================================
+// Warp-Specialized Persistent TMA + Disjoint TMA Peel + Async BLAKE3 Inference NoisyGEMM:
+//   Supports BM=64 (63.5 KB SMEM) & BM=128 (87.5 KB SMEM), STAGES=3, 1 persistent CTA/SM!
+//   10 warps (320 threads):
+//     - Warps 0..7 (256 threads, 4x2 layout: 16x64/warp for BM=64, 32x64/warp for BM=128):
+//       FP8 MMA + parallel lottery fold + BF16 peel MMA + 256-thread STG.E.128(.CS) epilogue
+//       (`setmaxnreg.inc 208` -> 53,248 regs, 0 B spills!).
+//     - Warp 8 (32 threads): Dedicated TMA Producer streaming BOTH FP8 A/B K-ring (`sA`/`sB`)
+//       AND disjoint BF16 `A_peel`/`B_peel` TMA + `inv_alpha` into `sPeel` (`setmaxnreg.dec 80`).
+//       Overlaps tile t's peel TMA behind tile t's last K-tiles AND tile t+1's K-tiles behind
+//       tile t's peel MMA + epilogue!
+//     - Warp 9 (32 threads): Dedicated Async BLAKE3 consumer hashing tile t's lottery messages
+//       from disjoint ping-pong `sExt[2]` 100% concurrently with tile t's peel/epilogue & tile t+1!
+//       Total CTA regs = 58,368 <= 64,512! Zero static SMEM! 100% ZK-STARK consensus bit-exact!
+// ============================================================================
+struct alignas(64) WsInferMeta {
+  uint64_t tma_full[3];
+  uint64_t tma_empty[3];
+  uint64_t peel_full;
+  uint64_t peel_empty;
+  uint64_t fold_full[2];
+  uint64_t fold_empty[2];
+  uint32_t jp_key[8];
+  uint32_t bound[8];
+  int32_t tile_row_cta[2];
+  int32_t tile_col_idx[2];
+  uint32_t mine_on;
+  uint32_t pad[3];
+};
+static_assert(sizeof(WsInferMeta) <= 512, "WsInferMeta must fit within 512B budget");
+
+constexpr size_t ws_infer_smem_bytes(int bm) {
+  return (bm == 64) ? (3ull * (64ull * 64ull + 128ull * 64ull) + 25600ull + 2ull * 1024ull + 512ull)
+                    : (3ull * (128ull * 64ull + 128ull * 64ull) + 35840ull + 2ull * 2048ull + 512ull);
+}
+
+template <int BM = 128, int STAGES = 3, int GROUP = 8, bool DO_SUM4 = false, bool USE_CS_STORE = false, int SPLIT_MODE = 0>
+__global__ __launch_bounds__(384, 1) void k_pearl_infer_ws_tma(
+    const __grid_constant__ CUtensorMap tmap_a,
+    const __grid_constant__ CUtensorMap tmap_b,
+    const __grid_constant__ CUtensorMap tmap_ap,
+    const __grid_constant__ CUtensorMap tmap_bp,
+    const float* __restrict__ inv_alpha_a, const float* __restrict__ inv_alpha_b,
+    InferOut4 d_out4,
+    int m, int n, int k,
+    const DeviceAKeys* __restrict__ d_a_keys, const uint32_t* __restrict__ d_hash_b8,
+    const uint32_t* __restrict__ d_bound8,
+    uint32_t nonce_id, uint32_t layer_id,
+    HitRecord* __restrict__ d_hit,
+    int8_t* __restrict__ d_snap_a_codes, const int8_t* __restrict__ d_a_codes_src,
+    uint16_t* __restrict__ d_snap_a_scales, const uint16_t* __restrict__ d_a_scales_src,
+    const __nv_bfloat16* __restrict__ sum3_part = nullptr, size_t sum3_slot = 0,
+    DecodeStats* __restrict__ d_dec_stats = nullptr,
+    int split_param = 0, int out_ld_per_slice = 0) {
+  static_assert(BM == 64 || BM == 128, "k_pearl_infer_ws_tma requires BM=64 or BM=128");
+  static_assert(STAGES == 3, "k_pearl_infer_ws_tma requires STAGES=3");
+  constexpr int WARP_M_TILES = BM / 64;   // 1 (16 rows/warp) or 2 (32 rows/warp) for 4x2 warps
+  constexpr int WARP_M_ROWS = WARP_M_TILES * 16;
+  constexpr int SA_BYTES = BM * 64;       // 4096 or 8192
+  constexpr int SB_BYTES = 128 * 64;      // 8192
+  constexpr int NUM_LT = BM / 4;          // 16 or 32 lottery 4x128 tiles per CTA
+  constexpr int PEEL_OFF = STAGES * (SA_BYTES + SB_BYTES);           // 36864 or 49152 (4096B aligned!)
+  constexpr int PEEL_OUT_BYTES = (BM == 64) ? 24576 : 34816;         // max(BM*128 + 16384, BM*272)
+  constexpr int PEEL_TOTAL_BYTES = (BM == 64) ? 25600 : 35840;       // >= PEEL_OUT_BYTES + BM*4 + 512 (256B aligned)
+  constexpr int EXT_SLOT_BYTES = NUM_LT * 64;                        // 1024 or 2048
+  constexpr int EXT_OFF = PEEL_OFF + PEEL_TOTAL_BYTES;
+  constexpr int META_OFF = EXT_OFF + 2 * EXT_SLOT_BYTES;
+  static_assert(BM * 272 <= PEEL_OUT_BYTES, "sOut must stay strictly below sInvA/sInvB");
+  static_assert(PEEL_OUT_BYTES + BM * 4 + 512 <= PEEL_TOTAL_BYTES, "sInvA/sInvB must fit in PEEL_TOTAL_BYTES");
+  static_assert((PEEL_OFF & 511) == 0, "sPeel must be 512B aligned for TMA SWIZZLE_64B");
+  static_assert(size_t(META_OFF + 512) == ws_infer_smem_bytes(BM), "SMEM layout size mismatch");
+
+  const int grid_m = (m + BM - 1) / BM;
+  const int grid_n = (n + 127) >> 7;
+  const int total_tiles = grid_m * grid_n;
+  const int n_k64 = k >> 6;
+  if (blockIdx.x >= total_tiles || n_k64 <= 0) return;
+
+  const int tid = threadIdx.x;  // 0..319 (10 warps)
+  const int wid = tid >> 5;     // 0..9
+  const int lane = tid & 31;
+
+  // Dynamic SMEM starts at exact offset 0 (512B/1024B-aligned for SWIZZLE_64B). Zero static SMEM!
+  extern __shared__ __align__(128) uint8_t smem[];
+  uint8_t* sA = smem;
+  uint8_t* sB = smem + STAGES * SA_BYTES;
+  uint8_t* sPeel = smem + PEEL_OFF;
+  uint8_t* sPa_lo = sPeel;
+  uint8_t* sPa_hi = sPeel + SA_BYTES;
+  uint8_t* sPb_lo = sPeel + BM * 128;
+  uint8_t* sPb_hi = sPeel + BM * 128 + 8192;
+  float* sInvA = reinterpret_cast<float*>(sPeel + PEEL_OUT_BYTES);
+  float* sInvB = reinterpret_cast<float*>(sPeel + PEEL_OUT_BYTES + BM * 4);
+  uint32_t* sExt = reinterpret_cast<uint32_t*>(smem + EXT_OFF);
+  WsInferMeta* meta = reinterpret_cast<WsInferMeta*>(smem + META_OFF);
+
+  if (wid == 0 && tma::elect_one_sync()) {
+#pragma unroll
+    for (int s = 0; s < STAGES; ++s) {
+      tma::mbarrier_init(&meta->tma_full[s], 1u);
+      tma::mbarrier_init(&meta->tma_empty[s], 8u);
+    }
+    tma::mbarrier_init(&meta->peel_full, 1u);
+    tma::mbarrier_init(&meta->peel_empty, 8u);
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      tma::mbarrier_init(&meta->fold_full[e], 8u);
+      tma::mbarrier_init(&meta->fold_empty[e], 1u);
+    }
+    tma::fence_mbarrier_init_release();
+  }
+
+  // Wait for upstream A-prep (k_noisy_quant) before reading A_prime, A_peel, inv_alpha_a, d_a_keys!
+  gemm_pdl_wait();
+
+  if (tid == 0) {
+    meta->mine_on = decode_mine_active(d_dec_stats) ? 1u : 0u;
+  }
+  if (tid < 8 && d_a_keys != nullptr && d_bound8 != nullptr) {
+    meta->jp_key[tid] = d_a_keys->jackpot_key[tid];
+    meta->bound[tid] = d_bound8[tid];
+  }
+  __syncthreads();
+  const bool mine_on = (meta->mine_on != 0u);
+
+  if (wid >= 8) {
+    // Warpgroup 2 (warps 8..11 = 128 threads): uniform setmaxnreg.dec across all 4 warps!
+    warpgroup_reg_dealloc<80u>();
+    if (wid == 8) {
+      // === WARP 8: Dedicated TMA 2D Producer (FP8 A/B ring + disjoint BF16 Peel + inv_alpha) ===
+      int prod_st = 0;
+      uint32_t prod_empty_parity = 0u;
+      uint32_t prod_step = 0u;
+
+      for (int tile_idx = blockIdx.x, iter = 0; tile_idx < total_tiles; tile_idx += gridDim.x, ++iter) {
+        int tile_m, tile_n;
+        swizzle_cta_l2<GROUP>(tile_idx, grid_m, grid_n, tile_m, tile_n);
+        const int row_cta = tile_m * BM;
+        const int col_cta = tile_n << 7;
+
+        // 1) Stream all n_k64 FP8 K-tiles via TMA 2D (lane 0 only!)
+        if (lane == 0) {
+          for (int kt = 0; kt < n_k64; ++kt) {
+            if (prod_step >= uint32_t(STAGES)) {
+              tma::mbarrier_wait_parity(&meta->tma_empty[prod_st], prod_empty_parity);
+            }
+            tma::mbarrier_arrive_expect_tx(&meta->tma_full[prod_st], uint32_t(SA_BYTES + SB_BYTES));
+            tma::load_2d(sA + prod_st * SA_BYTES, &tmap_a, kt << 6, row_cta, &meta->tma_full[prod_st]);
+            tma::load_2d(sB + prod_st * SB_BYTES, &tmap_b, kt << 6, col_cta, &meta->tma_full[prod_st]);
+            ++prod_step;
+            if (++prod_st == STAGES) {
+              prod_st = 0;
+              if (prod_step > uint32_t(STAGES)) prod_empty_parity ^= 1u;
+            }
+          }
+        }
+
+        // 2) Wait for previous tile's epilogue to release sPeel/sOut, then load inv_alpha + 4x TMA peel!
+        if (iter > 0) {
+          if (lane == 0) {
+            tma::mbarrier_wait_parity(&meta->peel_empty, uint32_t(iter - 1) & 1u);
+          }
+          __syncwarp();
+        }
+#pragma unroll
+        for (int i = 0; i < (BM / 32); ++i) {
+          const int idx = i * 32 + lane;
+          const int ga = row_cta + idx;
+          sInvA[idx] = (ga < m) ? __ldg(inv_alpha_a + ga) : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int idx = i * 32 + lane;
+          const int gb = col_cta + idx;
+          sInvB[idx] = (gb < n) ? __ldg(inv_alpha_b + gb) : 0.0f;
+        }
+        __syncwarp();
+        if (lane == 0) {
+          tma::mbarrier_arrive_expect_tx(&meta->peel_full, uint32_t(BM * 128 + 16384));
+          tma::load_2d(sPa_lo, &tmap_ap, 0, row_cta, &meta->peel_full);
+          tma::load_2d(sPa_hi, &tmap_ap, 64, row_cta, &meta->peel_full);
+          tma::load_2d(sPb_lo, &tmap_bp, 0, col_cta, &meta->peel_full);
+          tma::load_2d(sPb_hi, &tmap_bp, 64, col_cta, &meta->peel_full);
+        }
+        __syncwarp();
+      }
+      if (mine_on && blockIdx.x == 0 && lane == 0 && d_dec_stats != nullptr) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->calls), 1ull);
+        atomicAdd(reinterpret_cast<unsigned long long*>(&d_dec_stats->total_flops),
+                  2ull * (uint64_t)m * (uint64_t)n * (uint64_t)k);
+      }
+      return;
+    }
+
+    if (wid == 9) {
+      // === WARP 9: Dedicated Async BLAKE3 Lottery Consumer ===
+      if (!mine_on) return;
+
+    for (int tile_idx = blockIdx.x, iter = 0; tile_idx < total_tiles; tile_idx += gridDim.x, ++iter) {
+      const int ext_slot = iter & 1;
+      const uint32_t full_phase = (iter >> 1) & 1u;
+      tma::mbarrier_wait_parity(&meta->fold_full[ext_slot], full_phase);
+
+      const int row_cta = meta->tile_row_cta[ext_slot];
+      const int tile_n = meta->tile_col_idx[ext_slot];
+      const uint32_t* sExt_slot = sExt + ext_slot * (NUM_LT * 16);
+      uint32_t msg[16];
+      if (lane < NUM_LT) {
+#pragma unroll
+        for (int w = 0; w < 16; ++w) msg[w] = sExt_slot[lane * 16 + w];
+      }
+
+      // Immediately free ping-pong slot BEFORE running BLAKE3 so MMA warps never stall!
+      __syncwarp();
+      if (lane == 0) ws_mbarrier_arrive(&meta->fold_empty[ext_slot]);
+
+      const int lt_row_base = row_cta + lane * 4;
+      const bool in_bounds = (lane < NUM_LT) && (lt_row_base + 4 <= m) && ((tile_n * 128 + 128) <= n);
+      bool local_hit = false;
+      uint32_t digest[8] = {};
+      if (in_bounds) {
+        uint32_t jp_key[8], bound[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          jp_key[i] = meta->jp_key[i];
+          bound[i] = meta->bound[i];
+        }
+        blake3_compress(jp_key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, digest);
+        local_hit = digest_le_bound(digest, bound);
+      }
+      uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, local_hit);
+      if (hit_mask != 0u && d_hit != nullptr) {
+        int leader = __ffs(hit_mask) - 1;
+        int claimed = 0;
+        if (lane == leader) claimed = (atomicCAS(&d_hit->lock, 0u, 1u) == 0u) ? 1 : 0;
+        claimed = __shfl_sync(0xFFFFFFFFu, claimed, leader);
+        if (claimed) {
+          if (d_snap_a_codes && d_a_codes_src) {
+            warp_copy_bytes(d_snap_a_codes, d_a_codes_src, (size_t)m * (size_t)k, lane);
+          }
+          if (d_snap_a_scales && d_a_scales_src) {
+            warp_copy_bytes(d_snap_a_scales, d_a_scales_src, (size_t)m * (size_t)(k >> 3) * 2ull, lane);
+          }
+          __threadfence_system();
+          __syncwarp();
+          if (lane == leader) {
+            d_hit->m = (uint32_t)m;
+            d_hit->n = (uint32_t)n;
+            d_hit->k = (uint32_t)k;
+            d_hit->tile_row = (uint32_t)(lt_row_base / 4);
+            d_hit->tile_col = (uint32_t)tile_n;
+            d_hit->ltile_rows = 4u;
+            d_hit->ltile_cols = 128u;
+            d_hit->nonce_id = nonce_id;
+            d_hit->layer_id = layer_id;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              d_hit->jackpot[i] = digest[i];
+              d_hit->hash_a[i] = d_a_keys->ha[i];
+              d_hit->hash_b[i] = d_hash_b8[i];
+            }
+            __threadfence_system();
+            d_hit->found = 1u;
+          }
+        }
+      }
+    }
+    }
+    return;
+  }
+
+  // === WARPS 0..7: 8 MMA Consumer Warps (4x2 layout: 16x64/warp for BM=64, 32x64/warp for BM=128) ===
+  warpgroup_reg_alloc<208u>();
+  const int warp_m = wid >> 1;  // 0..3
+  const int warp_n = wid & 1;   // 0..1
+  const int wm = warp_m * WARP_M_ROWS;
+  const int wn = warp_n * 64;
+  const int g = lane >> 2;
+  const int q = lane & 3;
+
+  const int la_r = lane & 15;
+  const int la_k = (lane >> 4) & 1;
+  const int lb_r = lane & 7;
+  const int lb_sub = lane >> 3;
+  const int lb_n = (lb_sub >> 1) * 8;
+  const int lb_k = lb_sub & 1;
+
+  const uint32_t sa_base0 = smem_u32(sA) + uint32_t(tma::sw64_tma(wm + la_r, la_k));
+  const uint32_t sb_base0 = smem_u32(sB) + uint32_t(tma::sw64_tma(wn + lb_n + lb_r, lb_k));
+  const uint32_t pa_base0 = smem_u32(sPa_lo) + uint32_t(tma::sw64_tma(wm + la_r, la_k));
+  const uint32_t pb_base0 = smem_u32(sPb_lo) + uint32_t(tma::sw64_tma(wn + lb_n + lb_r, lb_k));
+
+  int cons_st = 0;
+  uint32_t cons_parity = 0u;
+  uint32_t sa_cur0 = sa_base0;
+  uint32_t sb_cur0 = sb_base0;
+
+  for (int tile_idx = blockIdx.x, iter = 0; tile_idx < total_tiles; tile_idx += gridDim.x, ++iter) {
+    int tile_m, tile_n;
+    swizzle_cta_l2<GROUP>(tile_idx, grid_m, grid_n, tile_m, tile_n);
+    const int row_cta = tile_m * BM;
+    const int col_cta = tile_n << 7;
+
+    float acc[WARP_M_TILES][8][4];
+#pragma unroll
+    for (int mi = 0; mi < WARP_M_TILES; ++mi)
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni)
+        acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+
+    // 1) FP8 mainloop (ZERO __syncthreads(), continuous TMA ring across persistent tiles!)
+    for (int kt = 0; kt < n_k64; ++kt) {
+      tma::mbarrier_wait_parity(&meta->tma_full[cons_st], cons_parity);
+
+      uint32_t b[4][4];
+      uint32_t a0[WARP_M_TILES][4], a1[WARP_M_TILES][4];
+#pragma unroll
+      for (int np = 0; np < 4; ++np) {
+        ldmatrix_x4(b[np][0], b[np][1], b[np][2], b[np][3], sb_cur0 + np * 1024u);
+      }
+#pragma unroll
+      for (int mi = 0; mi < WARP_M_TILES; ++mi) {
+        ldmatrix_x4(a0[mi][0], a0[mi][1], a0[mi][2], a0[mi][3], sa_cur0 + mi * 1024u);
+      }
+
+      const uint32_t sa_cur1 = sa_cur0 ^ 32u;
+      const uint32_t sb_cur1 = sb_cur0 ^ 32u;
+
+#pragma unroll
+      for (int mi = 0; mi < WARP_M_TILES; ++mi) {
+        if (mi < WARP_M_TILES - 1) {
+#pragma unroll
+          for (int np = 0; np < 4; ++np) {
+            mma_m16n8k32_mxf8_unit(acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                                   acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3],
+                                   a0[mi][0], a0[mi][1], a0[mi][2], a0[mi][3], b[np][0], b[np][1],
+                                   acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                                   acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3]);
+            mma_m16n8k32_mxf8_unit(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                                   acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
+                                   a0[mi][0], a0[mi][1], a0[mi][2], a0[mi][3], b[np][2], b[np][3],
+                                   acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                                   acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3]);
+          }
+          ldmatrix_x4(a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3], sa_cur1 + mi * 1024u);
+        } else {
+#pragma unroll
+          for (int np = 0; np < 4; ++np) {
+            mma_m16n8k32_mxf8_unit(acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                                   acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3],
+                                   a0[mi][0], a0[mi][1], a0[mi][2], a0[mi][3], b[np][0], b[np][1],
+                                   acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                                   acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3]);
+            mma_m16n8k32_mxf8_unit(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                                   acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
+                                   a0[mi][0], a0[mi][1], a0[mi][2], a0[mi][3], b[np][2], b[np][3],
+                                   acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                                   acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3]);
+            ldmatrix_x4(b[np][0], b[np][1], b[np][2], b[np][3], sb_cur1 + np * 1024u);
+          }
+          ldmatrix_x4(a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3], sa_cur1 + mi * 1024u);
+        }
+      }
+
+      // Release stage `cons_st` immediately so Producer warp can refill it overlapping k_sub=1 MMAs!
+      __syncwarp();
+      if (lane == 0) ws_mbarrier_arrive(&meta->tma_empty[cons_st]);
+
+#pragma unroll
+      for (int mi = 0; mi < WARP_M_TILES; ++mi) {
+#pragma unroll
+        for (int np = 0; np < 4; ++np) {
+          mma_m16n8k32_mxf8_unit(acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                                 acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3],
+                                 a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3], b[np][0], b[np][1],
+                                 acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                                 acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3]);
+          mma_m16n8k32_mxf8_unit(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                                 acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
+                                 a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3], b[np][2], b[np][3],
+                                 acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                                 acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3]);
+        }
+      }
+
+      if (++cons_st == STAGES) {
+        cons_st = 0;
+        cons_parity ^= 1u;
+        sa_cur0 = sa_base0;
+        sb_cur0 = sb_base0;
+      } else {
+        sa_cur0 += SA_BYTES;
+        sb_cur0 += SB_BYTES;
+      }
+    }
+
+    // 2) Parallel lottery fold -> hand off to Async BLAKE3 warp 9 and IMMEDIATELY proceed to peel!
+    if (mine_on) {
+      const int ext_slot = iter & 1;
+      if (iter >= 2) {
+        tma::mbarrier_wait_parity(&meta->fold_empty[ext_slot], ((iter >> 1) - 1) & 1u);
+      }
+      fold_lottery_2x2_parallel<WARP_M_TILES>(acc, sExt + ext_slot * (NUM_LT * 16), wm, warp_n, g, q);
+      if (wid == 0 && lane == 0) {
+        meta->tile_row_cta[ext_slot] = row_cta;
+        meta->tile_col_idx[ext_slot] = tile_n;
+      }
+      __syncwarp();
+      if (lane == 0) ws_mbarrier_arrive(&meta->fold_full[ext_slot]);
+    }
+
+    // 3) Wait for Producer's disjoint TMA peel (typically already completed during last K-tiles + fold!)
+    tma::mbarrier_wait_parity(&meta->peel_full, uint32_t(iter) & 1u);
+
+    // 4) Fused BF16 rank-64 peel MMA using SWIZZLE_64B TMA buffers (sPa_lo/hi, sPb_lo/hi)
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const uint32_t pa_kbase = (ks < 2) ? pa_base0 : (pa_base0 + uint32_t(SA_BYTES));
+      const uint32_t pb_kbase = (ks < 2) ? pb_base0 : (pb_base0 + 8192u);
+      const uint32_t pa_k = (ks & 1) ? (pa_kbase ^ 32u) : pa_kbase;
+      const uint32_t pb_k = (ks & 1) ? (pb_kbase ^ 32u) : pb_kbase;
+      uint32_t pa[WARP_M_TILES][4];
+#pragma unroll
+      for (int mi = 0; mi < WARP_M_TILES; ++mi) {
+        ldmatrix_x4(pa[mi][0], pa[mi][1], pa[mi][2], pa[mi][3], pa_k + mi * 1024u);
+      }
+#pragma unroll
+      for (int np = 0; np < 4; ++np) {
+        uint32_t pb0, pb1, pb2, pb3;
+        ldmatrix_x4(pb0, pb1, pb2, pb3, pb_k + np * 1024u);
+#pragma unroll
+        for (int mi = 0; mi < WARP_M_TILES; ++mi) {
+          mma_m16n8k16_bf16(acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                            acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3],
+                            pa[mi][0], pa[mi][1], pa[mi][2], pa[mi][3], pb0, pb1,
+                            acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                            acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3]);
+          mma_m16n8k16_bf16(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                            acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
+                            pa[mi][0], pa[mi][1], pa[mi][2], pa[mi][3], pb2, pb3,
+                            acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                            acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3]);
+        }
+      }
+    }
+
+    // On this CTA's final tile, release dependent kernel right after peel MMA before epilogue drain!
+    if (tile_idx + gridDim.x >= total_tiles) {
+      gemm_pdl_launch_dependents();
+    }
+
+    // 5) 256-thread SMEM-staged STG.E.128(.CS) + DO_SUM4 + split2/split4 epilogue (reuses sPeel!)
+    store_bf162_epilogue_256<WARP_M_TILES, DO_SUM4, USE_CS_STORE, SPLIT_MODE>(
+        acc, sPeel, sInvA, sInvB, d_out4, split_param, out_ld_per_slice, sum3_part, sum3_slot,
+        m, n, row_cta, col_cta, wm, wn, g, q, tid);
+
+    // Signal Producer warp that sPeel/sOut/sInvA/sInvB are free for next tile's peel!
+    __syncwarp();
+    if (lane == 0) ws_mbarrier_arrive(&meta->peel_empty);
+  }
+}
+
+// ============================================================================
 // Track T3: Optimized Small-M Decode Mining GEMM (BM=16, BN=128, BK=64, 1x4 warps, STAGES=4)
 //   - Blackwell PDL: streams first 3 stages of B (24 KB/CTA!) + inv_alpha_b + B_peel L2 prefetch
 //     on 47 SMs CONCURRENTLY while k_decode_prep_a_impl finishes on 1 SM!
@@ -2898,9 +3925,10 @@ __global__ __launch_bounds__(128, 2) void k_pearl_decode_16x128x64(
 // so CUDA graph capture never calls cudaFuncSetAttribute.
 static bool g_attr_mine_v4 = false;
 static bool g_attr_mine_v4_tma = false;
+static bool g_attr_mine_v4_ws = false;
 static bool g_attr_decode = false;
 
-template <int BM, bool DO_SUM4, bool USE_CS_STORE, int SPLIT_MODE, bool IS_TMA>
+template <int BM, bool DO_SUM4, bool USE_CS_STORE, int SPLIT_MODE, int KIND>
 inline bool& infer_attr_ready() {
   static bool ready = false;
   return ready;
@@ -2912,12 +3940,16 @@ inline void warm_infer_gemm_attr() {
   constexpr int kGroup = 8;
   constexpr size_t kSmem = kStages * (BM * 64 + 128 * 64);
   constexpr size_t kSmemTma = kSmem + 64;
+  constexpr size_t kSmemWs = ws_infer_smem_bytes(BM);
   cudaFuncSetAttribute(k_pearl_infer_2x2<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem);
-  infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, false>() = true;
+  infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, 0>() = true;
   cudaFuncSetAttribute(k_pearl_infer_2x2_tma<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemTma);
-  infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, true>() = true;
+  infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, 1>() = true;
+  cudaFuncSetAttribute(k_pearl_infer_ws_tma<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemWs);
+  infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, 2>() = true;
 }
 
 template <int BM, bool DO_SUM4, bool USE_CS_STORE, int SPLIT_MODE>
@@ -2936,12 +3968,35 @@ inline void dispatch_infer_gemm_t(
   constexpr int kStages = 3;
   constexpr int kGroup = 8;
   const int grid = ((m + BM - 1) / BM) * ((n + 127) / 128);
+  if (grid <= 0) return;
   if (tma::enabled()) {
     CUtensorMap tmap_a, tmap_b;
     if (tma::get_tmap_2d_u8_sw64(d_a_prime, m, k, 64u, uint32_t(BM), tmap_a) &&
         tma::get_tmap_2d_u8_sw64(d_b_prime, n, k, 64u, 128u, tmap_b)) {
+      if (ws_gemm_enabled()) {
+        CUtensorMap tmap_ap, tmap_bp;
+        if (tma::get_tmap_2d_u8_sw64(d_a_peel, m, 128, 64u, uint32_t(BM), tmap_ap) &&
+            tma::get_tmap_2d_u8_sw64(d_b_peel, n, 128, 64u, 128u, tmap_bp)) {
+          constexpr size_t kSmemWs = ws_infer_smem_bytes(BM);
+          bool& attr_ws = infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, 2>();
+          if (!attr_ws) {
+            cudaFuncSetAttribute(k_pearl_infer_ws_tma<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemWs);
+            attr_ws = true;
+          }
+          const int sm_cnt = gemm_sm_count();
+          const int ws_grid = (grid < sm_cnt) ? grid : sm_cnt;
+          launch_pdl_gemm(k_pearl_infer_ws_tma<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
+                          dim3(ws_grid), dim3(384), kSmemWs, st,
+                          tmap_a, tmap_b, tmap_ap, tmap_bp, d_inv_alpha_a, d_inv_alpha_b, d_out4,
+                          m, n, k, d_a_keys, d_hash_b8, d_bound8, nonce_id, layer_id, d_hit,
+                          d_snapshot_a_codes, d_a_codes_src, d_snapshot_a_scales, d_a_scales_src,
+                          d_sum3_part, sum3_slot, d_dec_stats, split_param, out_ld_per_slice);
+          return;
+        }
+      }
       constexpr size_t kSmemTma = kStages * (BM * 64 + 128 * 64) + 64;
-      bool& attr = infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, true>();
+      bool& attr = infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, 1>();
       if (!attr) {
         cudaFuncSetAttribute(k_pearl_infer_2x2_tma<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemTma);
@@ -2957,7 +4012,7 @@ inline void dispatch_infer_gemm_t(
     }
   }
   constexpr size_t kSmem = kStages * (BM * 64 + 128 * 64);
-  bool& attr = infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, false>();
+  bool& attr = infer_attr_ready<BM, DO_SUM4, USE_CS_STORE, SPLIT_MODE, 0>();
   if (!attr) {
     cudaFuncSetAttribute(k_pearl_infer_2x2<BM, kStages, kGroup, DO_SUM4, USE_CS_STORE, SPLIT_MODE>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem);
@@ -3007,6 +4062,21 @@ void launch_mine_gemm_sm121_variant(int variant, const uint8_t* d_a_prime, const
       CUtensorMap tmap_a, tmap_b;
       if (tma::get_tmap_2d_u8_sw64(d_a_prime, m, k, 64u, 128u, tmap_a) &&
           tma::get_tmap_2d_u8_sw64(d_b_prime, n, k, 64u, 128u, tmap_b)) {
+        if (ws_mine_enabled() && grid > 0) {
+          constexpr int kWsStages = 4;
+          constexpr size_t kSmemWs = kWsStages * (128 * 64 + 128 * 64) + 2 * 2048 + 512;  // 70,144 B (68.5 KB)
+          if (!g_attr_mine_v4_ws) {
+            cudaFuncSetAttribute(k_pearl_mine_ws_tma<kWsStages, 16>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemWs);
+            g_attr_mine_v4_ws = true;
+          }
+          const int sm_cnt = gemm_sm_count();
+          const int ws_grid = (grid < sm_cnt) ? grid : sm_cnt;
+          k_pearl_mine_ws_tma<kWsStages, 16><<<ws_grid, 384, kSmemWs, st>>>(
+              tmap_a, tmap_b, m, n, k, d_a_keys, d_hash_b8, d_bound8,
+              nonce_id, layer_id, d_hit, d_snapshot_a_codes, d_a_codes_src);
+          return;
+        }
         constexpr size_t kSmemTma = kStages * (128 * 64 + 128 * 64) + 64;  // 49,216 B (2 CTAs/SM!)
         if (!g_attr_mine_v4_tma) {
           cudaFuncSetAttribute(k_pearl_mine_128x128x64_2x2_tma<kStages, 16>,
@@ -3285,21 +4355,29 @@ void launch_decode_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime
 
 void warm_gemm_smem_attributes() {
   constexpr int kStages = 3;
+  constexpr int kWsMineStages = 4;
   constexpr int kDecStages = 4;
   constexpr size_t kSmem128 = kStages * (128 * 64 + 128 * 64);
   constexpr size_t kSmem128Tma = kSmem128 + 64;
+  constexpr size_t kSmemMineWs = kWsMineStages * (128 * 64 + 128 * 64) + 2 * 2048 + 512;
   constexpr size_t kSmemDec = kDecStages * (16 * 64 + 128 * 64);
   (void)tma::enabled();
   (void)gemm_pdl_enabled();
   (void)epilogue_cs_enabled();
   (void)epilogue_cs_threshold_bytes();
   (void)tail_bm64_enabled();
+  (void)ws_gemm_enabled();
+  (void)ws_mine_enabled();
+  (void)gemm_sm_count();
   cudaFuncSetAttribute(k_pearl_mine_128x128x64_2x2<kStages, 16>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128);
   g_attr_mine_v4 = true;
   cudaFuncSetAttribute(k_pearl_mine_128x128x64_2x2_tma<kStages, 16>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem128Tma);
   g_attr_mine_v4_tma = true;
+  cudaFuncSetAttribute(k_pearl_mine_ws_tma<kWsMineStages, 16>,
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmemMineWs);
+  g_attr_mine_v4_ws = true;
   // Warm all (BM in {64,128}) x (SPLIT_MODE in {0,1,2}) x (DO_SUM4 / USE_CS_STORE) variants
   warm_infer_gemm_attr<64, false, false, 0>();
   warm_infer_gemm_attr<64, false, true, 0>();

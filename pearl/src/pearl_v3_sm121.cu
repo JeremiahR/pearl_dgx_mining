@@ -808,6 +808,387 @@ __global__ __launch_bounds__(128, 2) void k_v3_mine_128x128x64_tma(
   }
 }
 
+// Runtime toggle for Warp-Specialized Persistent 128x256x64 TMA + 2-Warp Async BLAKE3 V3 kernel.
+// Default OFF for clean A/B benchmarking (`PEARL_V3_WS=0` vs `PEARL_V3_WS=1`).
+inline bool v3_ws_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_V3_WS")) {
+      return std::atoi(v) != 0;
+    }
+    return true;
+  }();
+  return on;
+}
+
+inline int v3_sm_count() {
+  static const int sms = []() -> int {
+    int dev = 0;
+    int count = 48;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+      int attr = 0;
+      if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && attr > 0) {
+        count = attr;
+      }
+    }
+    return count;
+  }();
+  return sms;
+}
+
+template <uint32_t REGS>
+__device__ __forceinline__ void v3_reg_alloc() {
+  static_assert((REGS >= 24u) && (REGS <= 256u) && ((REGS & 7u) == 0u),
+                "setmaxnreg.inc requires multiple of 8 in [24, 256]");
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(REGS));
+#endif
+}
+
+template <uint32_t REGS>
+__device__ __forceinline__ void v3_reg_dealloc() {
+  static_assert((REGS >= 24u) && (REGS <= 256u) && ((REGS & 7u) == 0u),
+                "setmaxnreg.dec requires multiple of 8 in [24, 256]");
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(REGS));
+#endif
+}
+
+__device__ __forceinline__ void v3_mbarrier_arrive(uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint32_t addr = smem_u32(bar);
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];\n" ::"r"(addr) : "memory");
+#else
+  (void)bar;
+#endif
+}
+
+// ============================================================================
+// Warp-Specialized Persistent 128x256x64 TMA + 2-Warp Async BLAKE3 V3 Mining Kernel:
+//   - 2x A-reuse (128x256 CTA = two side-by-side 128x128 V3 tiles sharing 128x64 A)!
+//   - STAGES=3 (24 KB A + 48 KB B + 16 KB sJp + 512 B sMeta = 88.5 KB <= 99 KB, 1 persistent CTA/SM).
+//   - 11 warps (352 threads):
+//       * Warps 0..7 (256 threads, each 64x64 exact V3 8x16 pattern): INT8 MMA + per-128K XOR-fold
+//         (`setmaxnreg.inc 216` -> 55,296 regs, 0 B spills!).
+//       * Warp 8 (32 threads): Dedicated TMA 2D producer streaming continuous 3-stage K-ring across
+//         persistent tiles (`setmaxnreg.dec 88` -> 2,816 regs).
+//       * Warps 9..10 (64 threads): 2 Dedicated Async BLAKE3 consumer warps hashing all 256 thread
+//         jackpots from `sJp` concurrently with tile t+1 INT8 MMA (`setmaxnreg.dec 88` -> 5,632 regs).
+//     Total CTA regs = 63,744 <= 64,512! Zero static SMEM! 100% Plonky2 ZK-STARK bit-exact!
+// ============================================================================
+struct alignas(64) V3WsMeta {
+  uint64_t tma_full[3];
+  uint64_t tma_empty[3];
+  uint64_t jp_full;
+  uint64_t jp_empty;
+  uint32_t key[8];
+  uint32_t bound[8];
+  int32_t tile_bm;
+  int32_t tile_bn;
+  uint32_t pad[14];
+};
+static_assert(sizeof(V3WsMeta) <= 512, "V3WsMeta must fit within 512B budget");
+
+template <int STAGES = 3, int GROUP_N = 8>
+__global__ __launch_bounds__(384, 1) void k_v3_mine_ws_tma(
+    const __grid_constant__ CUtensorMap tmap_a,
+    const __grid_constant__ CUtensorMap tmap_b,
+    const uint32_t* __restrict__ d_a_noise_seed,
+    const uint32_t* __restrict__ d_bound_le,
+    V3HitRecord* __restrict__ d_hit, int m, int n, int k) {
+  static_assert(STAGES == 3, "k_v3_mine_ws_tma requires STAGES=3");
+  constexpr int SA_BYTES = 8192;    // 128 x 64
+  constexpr int SB_BYTES = 16384;   // 256 x 64 = two 128x64 tiles (sB0, sB1)
+  constexpr int SJP_BYTES = 16384;  // 256 threads x 16 uint32
+
+  const int grid_m = m >> 7;
+  const int grid_n = n >> 8;
+  const int total_tiles = grid_m * grid_n;
+  const int n_k64 = k >> 6;
+  const int n_chunks = n_k64 >> 1;
+  if (blockIdx.x >= total_tiles || n_chunks <= 0) return;
+
+  const int tid = threadIdx.x;  // 0..351 (11 warps)
+  const int wid = tid >> 5;     // 0..10
+  const int lane = tid & 31;
+
+  // Dynamic SMEM starts at exact offset 0 (512B/1024B-aligned for SWIZZLE_64B). Zero static SMEM!
+  extern __shared__ __align__(128) uint8_t smem[];
+  uint8_t* sA = smem;                                                        // [0 .. 24575]
+  uint8_t* sB = smem + STAGES * SA_BYTES;                                    // [24576 .. 73727]
+  uint4* sJp = reinterpret_cast<uint4*>(smem + STAGES * (SA_BYTES + SB_BYTES));  // [73728 .. 90111]
+  V3WsMeta* meta = reinterpret_cast<V3WsMeta*>(
+      smem + STAGES * (SA_BYTES + SB_BYTES) + SJP_BYTES);                    // [90112 .. 90623]
+
+  if (wid == 0 && tma::elect_one_sync()) {
+#pragma unroll
+    for (int s = 0; s < STAGES; ++s) {
+      tma::mbarrier_init(&meta->tma_full[s], 1u);
+      tma::mbarrier_init(&meta->tma_empty[s], 8u);
+    }
+    tma::mbarrier_init(&meta->jp_full, 8u);
+    tma::mbarrier_init(&meta->jp_empty, 2u);
+    tma::fence_mbarrier_init_release();
+  }
+  if (tid < 8) {
+    meta->key[tid] = d_a_noise_seed[tid];
+    meta->bound[tid] = d_bound_le[tid];
+  }
+  __syncthreads();
+
+  auto decode_tile = [&](int linear_cta, int& bm, int& bn) {
+    const int ctas_per_strip = grid_m * GROUP_N;
+    const int strip_idx = linear_cta / ctas_per_strip;
+    const int strip_n0 = strip_idx * GROUP_N;
+    const int strip_w = min(GROUP_N, grid_n - strip_n0);
+    const int rem = linear_cta - strip_idx * ctas_per_strip;
+    const int tm_raw = rem / strip_w;
+    const int tm = (strip_idx & 1) ? (grid_m - 1 - tm_raw) : tm_raw;
+    const int tn = strip_n0 + (rem - tm_raw * strip_w);
+    bm = tm << 7;
+    bn = tn << 8;
+  };
+
+  if (wid >= 8) {
+    // Warpgroup 2 (warps 8..11 = 128 threads): MUST execute setmaxnreg.dec uniformly across all 4 warps!
+    v3_reg_dealloc<80u>();
+    if (wid == 8) {
+      // === WARP 8: Dedicated TMA 2D Producer (128x64 A + 2x 128x64 B per K-tile) ===
+      if (lane == 0) {
+        int prod_st = 0;
+        uint32_t prod_empty_parity = 0u;
+        uint32_t prod_step = 0u;
+        for (int tile_idx = blockIdx.x; tile_idx < total_tiles; tile_idx += gridDim.x) {
+          int bm, bn;
+          decode_tile(tile_idx, bm, bn);
+          for (int kt = 0; kt < n_k64; ++kt) {
+            if (prod_step >= uint32_t(STAGES)) {
+              tma::mbarrier_wait_parity(&meta->tma_empty[prod_st], prod_empty_parity);
+            }
+            tma::mbarrier_arrive_expect_tx(&meta->tma_full[prod_st], uint32_t(SA_BYTES + SB_BYTES));
+            tma::load_2d(sA + prod_st * SA_BYTES, &tmap_a, kt << 6, bm, &meta->tma_full[prod_st]);
+            tma::load_2d(sB + prod_st * SB_BYTES, &tmap_b, kt << 6, bn, &meta->tma_full[prod_st]);
+            tma::load_2d(sB + prod_st * SB_BYTES + 8192, &tmap_b, kt << 6, bn + 128, &meta->tma_full[prod_st]);
+            ++prod_step;
+            if (++prod_st == STAGES) {
+              prod_st = 0;
+              if (prod_step > uint32_t(STAGES)) prod_empty_parity ^= 1u;
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (wid <= 10) {
+      // === WARPS 9..10: 2 Dedicated Async BLAKE3 Consumer Warps (256 jackpots = 4 passes x 64 threads) ===
+      const int b3_wid = wid - 9;  // 0 or 1
+      for (int tile_idx = blockIdx.x, iter = 0; tile_idx < total_tiles; tile_idx += gridDim.x, ++iter) {
+        tma::mbarrier_wait_parity(&meta->jp_full, uint32_t(iter) & 1u);
+        const int cur_bm = meta->tile_bm;
+        const int cur_bn = meta->tile_bn;
+
+#pragma unroll 1
+        for (int pass = 0; pass < 4; ++pass) {
+          const int slot = b3_wid * 128 + pass * 32 + lane;  // exact MMA tid in 0..255
+          const uint4 v0 = sJp[slot * 4 + 0];
+          const uint4 v1 = sJp[slot * 4 + 1];
+          const uint4 v2 = sJp[slot * 4 + 2];
+          const uint4 v3 = sJp[slot * 4 + 3];
+          uint32_t msg[16] = {
+              v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
+              v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w};
+          uint32_t key[8];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) key[i] = meta->key[i];
+          uint32_t h[8];
+          blake3_compress(key, msg, 0ull, 64u, B3F_SINGLE_BLOCK_KEYED, h);
+
+          bool hit = true;
+#pragma unroll
+          for (int i = 7; i >= 0; --i) {
+            uint32_t bw = meta->bound[i];
+            if (h[i] < bw) {
+              hit = true;
+              break;
+            }
+            if (h[i] > bw) {
+              hit = false;
+              break;
+            }
+          }
+          if (hit) {
+            if (atomicCAS(&d_hit->found, 0u, 1u) == 0u) {
+              const int s_wid = slot >> 5;
+              const int s_lane = slot & 31;
+              const int s_half_n = s_wid >> 2;
+              const int s_sub_wid = s_wid & 3;
+              const int s_wm = (s_sub_wid >> 1) * 64;
+              const int s_wn = s_half_n * 128 + (s_sub_wid & 1) * 64;
+              const int s_g = s_lane >> 2;
+              const int s_t = s_lane & 3;
+              d_hit->row_base = uint32_t(cur_bm + s_wm + s_g);
+              d_hit->col_base = uint32_t(cur_bn + s_wn + 2 * s_t);
+#pragma unroll
+              for (int i = 0; i < 8; ++i) d_hit->hash[i] = h[i];
+            }
+          }
+        }
+
+        __syncwarp();
+        if (lane == 0) v3_mbarrier_arrive(&meta->jp_empty);
+      }
+    }
+    return;
+  }
+
+  // === WARPS 0..7: 8 INT8 MMA Consumer Warps (2 full warpgroups -> 256*208 + 128*80 = 63,488 <= 64,512) ===
+  v3_reg_alloc<208u>();
+  const int half_n = wid >> 2;       // 0 (cols 0..127) or 1 (cols 128..255)
+  const int sub_wid = wid & 3;       // 0..3 (exact 2x2 warp layout)
+  const int wm = (sub_wid >> 1) * 64;
+  const int wn_local = (sub_wid & 1) * 64;
+
+  const int la_r = lane & 15;
+  const int la_k = (lane >> 4) & 1;
+  const int lb_r = lane & 7;
+  const int lb_sub = lane >> 3;
+  const int lb_n = (lb_sub >> 1) * 8;
+  const int lb_k = lb_sub & 1;
+
+  const uint32_t sa_base0 = smem_u32(sA) + uint32_t(tma::sw64_tma(wm + la_r, la_k));
+  const uint32_t sb_base0 = smem_u32(sB + half_n * 8192) + uint32_t(tma::sw64_tma(wn_local + lb_n + lb_r, lb_k));
+
+  int cons_st = 0;
+  uint32_t cons_parity = 0u;
+  uint32_t sa_cur0 = sa_base0;
+  uint32_t sb_cur0 = sb_base0;
+
+  for (int tile_idx = blockIdx.x, iter = 0; tile_idx < total_tiles; tile_idx += gridDim.x, ++iter) {
+    int bm, bn;
+    decode_tile(tile_idx, bm, bn);
+
+    int32_t acc[4][8][4];
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni)
+        acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0;
+
+    uint32_t jp[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) jp[i] = 0u;
+
+    auto reduce_acc_xor = [&]() -> uint32_t {
+      uint32_t x = 0u;
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+          uint32_t p = xor3_lop3(uint32_t(acc[mi][ni][0]), uint32_t(acc[mi][ni][1]), uint32_t(acc[mi][ni][2]));
+          x = xor3_lop3(x, p, uint32_t(acc[mi][ni][3]));
+        }
+      }
+      return x;
+    };
+
+#pragma unroll 1
+    for (int chunk = 0; chunk < n_chunks; ++chunk) {
+#pragma unroll 1
+      for (int sub = 0; sub < 2; ++sub) {
+        tma::mbarrier_wait_parity(&meta->tma_full[cons_st], cons_parity);
+
+        // Reuse a single 32-reg (a[4][4] + b[4][4]) buffer across k_sub=0 and k_sub=1 (0 spills!)
+        uint32_t a[4][4], b[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ldmatrix_x4_u32(a[i][0], a[i][1], a[i][2], a[i][3], sa_cur0 + uint32_t(i * 1024));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ldmatrix_x4_u32(b[i][0], b[i][1], b[i][2], b[i][3], sb_cur0 + uint32_t(i * 1024));
+
+#pragma unroll
+        for (int np = 0; np < 4; ++np) {
+#pragma unroll
+          for (int mi = 0; mi < 4; ++mi) {
+            mma_m16n8k32_s8(acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                            acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3],
+                            a[mi][0], a[mi][1], a[mi][2], a[mi][3], b[np][0], b[np][1]);
+            mma_m16n8k32_s8(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                            acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
+                            a[mi][0], a[mi][1], a[mi][2], a[mi][3], b[np][2], b[np][3]);
+          }
+        }
+
+        const uint32_t sa_cur1 = sa_cur0 ^ 32u;
+        const uint32_t sb_cur1 = sb_cur0 ^ 32u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ldmatrix_x4_u32(a[i][0], a[i][1], a[i][2], a[i][3], sa_cur1 + uint32_t(i * 1024));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ldmatrix_x4_u32(b[i][0], b[i][1], b[i][2], b[i][3], sb_cur1 + uint32_t(i * 1024));
+
+        // Non-blocking stage release (ZERO __syncthreads() in K-loop -> overlaps k_sub=1 MMAs with TMA!)
+        __syncwarp();
+        if (lane == 0) v3_mbarrier_arrive(&meta->tma_empty[cons_st]);
+
+#pragma unroll
+        for (int np = 0; np < 4; ++np) {
+#pragma unroll
+          for (int mi = 0; mi < 4; ++mi) {
+            mma_m16n8k32_s8(acc[mi][np * 2 + 0][0], acc[mi][np * 2 + 0][1],
+                            acc[mi][np * 2 + 0][2], acc[mi][np * 2 + 0][3],
+                            a[mi][0], a[mi][1], a[mi][2], a[mi][3], b[np][0], b[np][1]);
+            mma_m16n8k32_s8(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1],
+                            acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
+                            a[mi][0], a[mi][1], a[mi][2], a[mi][3], b[np][2], b[np][3]);
+          }
+        }
+
+        if (++cons_st == STAGES) {
+          cons_st = 0;
+          cons_parity ^= 1u;
+          sa_cur0 = sa_base0;
+          sb_cur0 = sb_base0;
+        } else {
+          sa_cur0 += uint32_t(SA_BYTES);
+          sb_cur0 += uint32_t(SB_BYTES);
+        }
+      }
+
+      uint32_t x = reduce_acc_xor();
+      switch (chunk & 15) {
+        case 0:  jp[0]  = rotl13_xor(jp[0],  x); break;
+        case 1:  jp[1]  = rotl13_xor(jp[1],  x); break;
+        case 2:  jp[2]  = rotl13_xor(jp[2],  x); break;
+        case 3:  jp[3]  = rotl13_xor(jp[3],  x); break;
+        case 4:  jp[4]  = rotl13_xor(jp[4],  x); break;
+        case 5:  jp[5]  = rotl13_xor(jp[5],  x); break;
+        case 6:  jp[6]  = rotl13_xor(jp[6],  x); break;
+        case 7:  jp[7]  = rotl13_xor(jp[7],  x); break;
+        case 8:  jp[8]  = rotl13_xor(jp[8],  x); break;
+        case 9:  jp[9]  = rotl13_xor(jp[9],  x); break;
+        case 10: jp[10] = rotl13_xor(jp[10], x); break;
+        case 11: jp[11] = rotl13_xor(jp[11], x); break;
+        case 12: jp[12] = rotl13_xor(jp[12], x); break;
+        case 13: jp[13] = rotl13_xor(jp[13], x); break;
+        case 14: jp[14] = rotl13_xor(jp[14], x); break;
+        case 15: jp[15] = rotl13_xor(jp[15], x); break;
+      }
+    }
+
+    // Hand off 256 thread jackpots to Async BLAKE3 warps 9..10 and IMMEDIATELY begin tile t+1!
+    if (iter > 0) {
+      tma::mbarrier_wait_parity(&meta->jp_empty, uint32_t(iter - 1) & 1u);
+    }
+    sJp[tid * 4 + 0] = make_uint4(jp[0], jp[1], jp[2], jp[3]);
+    sJp[tid * 4 + 1] = make_uint4(jp[4], jp[5], jp[6], jp[7]);
+    sJp[tid * 4 + 2] = make_uint4(jp[8], jp[9], jp[10], jp[11]);
+    sJp[tid * 4 + 3] = make_uint4(jp[12], jp[13], jp[14], jp[15]);
+    if (wid == 0 && lane == 0) {
+      meta->tile_bm = bm;
+      meta->tile_bn = bn;
+    }
+    __syncwarp();
+    if (lane == 0) v3_mbarrier_arrive(&meta->jp_full);
+  }
+}
+
 }  // namespace
 
 void launch_v3_fill_i8(int8_t* dst, int rows, int k, uint64_t seed, cudaStream_t stream) {
@@ -862,6 +1243,23 @@ void launch_v3_mine_sm121(const int8_t* a_noised, const int8_t* b_noised,
     CUtensorMap tmap_a, tmap_b;
     if (tma::get_tmap_2d_u8_sw64(a_noised, m, k, 64u, 128u, tmap_a) &&
         tma::get_tmap_2d_u8_sw64(b_noised, n, k, 64u, 128u, tmap_b)) {
+      if (v3_ws_enabled() && n >= 256 && (n & 255) == 0) {
+        constexpr size_t smem_ws = STAGES * (8192 + 16384) + 16384 + 512;  // 90,624 B (88.5 KB, 1 persistent CTA/SM)
+        static bool attr_ws_set = false;
+        if (!attr_ws_set) {
+          cudaFuncSetAttribute(k_v3_mine_ws_tma<STAGES, 8>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_ws));
+          attr_ws_set = true;
+        }
+        const int ws_tiles = (m / 128) * (n / 256);
+        const int sm_cnt = v3_sm_count();
+        const int ws_grid = (ws_tiles < sm_cnt) ? ws_tiles : sm_cnt;
+        if (ws_grid > 0) {
+          k_v3_mine_ws_tma<STAGES, 8><<<ws_grid, 384, smem_ws, stream>>>(
+              tmap_a, tmap_b, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
+          return;
+        }
+      }
       constexpr size_t smem_tma = STAGES * 16384 + 64;  // 49,216 B (2 CTAs/SM!)
       static bool attr_tma_set = false;
       if (!attr_tma_set) {

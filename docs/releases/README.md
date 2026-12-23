@@ -15,10 +15,11 @@ Every release page includes a **Plain-English Guide**, committed benchmark JSONs
 
 ---
 
-## Release Progression (`v0.1.0` → `v0.7.0`)
+## Release Progression (`v0.1.0` → `v0.8.0`)
 
 | Release | Scope | Headline Milestone | Historical / Verified AI Metric | Useful FP8 (`testnet2`) | Live Idle (`mainnet`) / Power | Dedicated Page |
 |---|:---:|---|---:|---:|---:|---|
+| **[`v0.8.0`](v0.8.0.md)** | `[PEARL]` | **Upstream Pearl `simplify-miner` SM121 Silicon Port: Quad-Lane BLAKE3 (`-19% to -26%` Decode Prep), Packed `f32x2` NoisyQuant, `redux.sync` Prequant & Persistent WS V3/V4 Idle** | `92K TTFT: +7.7%` (`-24.5%` wait vs `v0.7.0`), `c8_pf: +6.2%`, `c8_mix: +3.5%`, `×4: -1.2%`, `×8: -1.9%` | **`1,052.3 TF`** @ 256K (`689.8 TF` `c8_mix`) | **`98.68 T-MAC/s`** V3 GEMM (`+12.3%`) · **`634 TF/s`** 4× V4 E2E | [Read `v0.8.0` →](v0.8.0.md) |
 | **[`v0.7.0`](v0.7.0.md)** | `[PEARL]+[OPS]` | **Single-Binary `sm_121a` Prefill/Decode Alpha (`TOA wq_b` `cat4`, `.cs` Epilogue, `DSGB10_L2PF` Redirect), Live `sparkDash` Toggle, 4-Rank Watchdog & `spark-1` RAM Rescue** | `92K ms/step: +0.71%`, `128K: -5.5%` (`-50%` wait vs `v0.6.0`), `256K: -4.3%`, `×8: -1.9%`, `×16: +0.0%` | **`991.2 TF`** @ 256K (`45.3 TF/s` `C=8` pf) | **`0 B` spills** (`73.5 T-MAC/s` V3 E2E, `10.0 GiB/rank` KV unlocked) | [Read `v0.7.0` →](v0.7.0.md) |
 | **[`v0.6.0`](v0.6.0.md)** | `[PEARL]+[AUDIT]` | **Blackwell `sm_121a` Pure-Pearl Silicon Pass (Fused `[wq_a;wkv]`, `STG.E.128`, PDL Split-K Decode, `0 B` Spills, Zero-Spike `B-prep`) + `526/526` Tested Figure Audit** | `64K: -10.2%` (`+0.61 s`, `-42%` wait), `256K: -5.3%` (`+1.36 s`), `92K ms/step: +2.24%` | **`991.2 TF`** @ 256K (`251.7 TF` @ 64K) | **`0 B` spills** (`89.7 T-MAC/s` V3 GEMM, `78%` margin verified) | [Read `v0.6.0` →](v0.6.0.md) |
 | **[`v0.5.1`](v0.5.1.md)** | `[OPS]+[ECON]` | **Native Rust `pearl-watchdog` (`0` Crates), 30d Avg `PRL` Price Pipeline (`sparkDash` + Scripts), Live Batched-TEE `15B/mo` Discount Model & Attribution Cleanup** | Same engine as `v0.5.0` | Same as `v0.5.0` (`$0.082/1M TF` @ `$1.61` 30d avg) | **`259.6 T-MAC/s`** (`-3.2% to -5.2%` batched TEE @ 70% busy) | [Read `v0.5.1` →](v0.5.1.md) |
