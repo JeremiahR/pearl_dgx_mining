@@ -158,18 +158,23 @@ void launch_prequant_row_fp8_merkle(const uint8_t* d_row_fp8, const uint8_t* d_u
                                     uint8_t hash_id_a = kHashId1024, uint32_t h = 4,
                                     DeviceAKeys* d_a_keys_out = nullptr);
 
-// 6d. Single-CTA fused decode A-prep: prequant_row_fp8 + dual Merkle + finalize_a_keys + noisy_quant_a.
+// 6d. Fused decode A-prep: prequant_row_fp8 + dual Merkle + finalize_a_keys + noisy_quant_a.
 //     Supports m <= 16 (m % 4 == 0) and (m * k) <= 32768 (covers all decode wq_b/wo_b M=4..16 and wq_a M=4).
 //     100% CUDA-graph-capturable (zero host syncs, zero host copies, fixed device pointers, Blackwell PDL).
+//     If f_b_tiled_t == true, d_f_b is in [k/64][32][64] tiled-transposed layout (zero-gather peel).
+//     If d_scratch_u32 != nullptr (>= 1024 uint32s / 4 KB), enables 2-kernel PDL multi-CTA split-K mode
+//     (controlled via PEARL_DEC_PREP_MODE=0|1; auto-enabled for large K/M when scratch is provided).
 void launch_decode_prep_a_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_row,
                               int8_t* d_codes, uint16_t* d_scales,
                               const uint32_t* d_key_a8, const uint32_t* d_seed_b8,
                               const uint8_t* d_f_a, const uint8_t* d_f_b,
                               DeviceAKeys* d_a_keys_out,
                               uint8_t* d_prime_out, float* d_inv_alpha_out, __nv_bfloat16* d_peel_out,
-                              int m, int k, cudaStream_t st);
+                              int m, int k, cudaStream_t st,
+                              bool f_b_tiled_t = false,
+                              uint32_t* d_scratch_u32 = nullptr);
 
-// 6e. Single-CTA fused RMSNorm + decode A-prep directly from BF16 input & norm weight (eliminates
+// 6e. Fused RMSNorm + decode A-prep directly from BF16 input & norm weight (eliminates
 //     separate dsk::rmsnorm launch and o/oq/os DRAM round-trip on wq_b decode projections).
 void launch_decode_prep_a_rmsnorm(const __nv_bfloat16* d_x_bf16, const __nv_bfloat16* d_norm_w, float eps,
                                   int8_t* d_codes, uint16_t* d_scales,
@@ -177,7 +182,9 @@ void launch_decode_prep_a_rmsnorm(const __nv_bfloat16* d_x_bf16, const __nv_bflo
                                   const uint8_t* d_f_a, const uint8_t* d_f_b,
                                   DeviceAKeys* d_a_keys_out,
                                   uint8_t* d_prime_out, float* d_inv_alpha_out, __nv_bfloat16* d_peel_out,
-                                  int m, int k, cudaStream_t st);
+                                  int m, int k, cudaStream_t st,
+                                  bool f_b_tiled_t = false,
+                                  uint32_t* d_scratch_u32 = nullptr);
 
 // 7. Derive HA, seed_A, noise_key_A, jackpot_key on GPU (1-thread kernel, zero host sync).
 void launch_finalize_a_keys(const uint32_t* d_root_codes8, const uint32_t* d_root_scales8,
