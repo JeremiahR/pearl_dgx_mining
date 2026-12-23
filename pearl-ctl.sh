@@ -20,16 +20,16 @@ case "${1:-}" in
   profile)
     prof="${2:-}"
     case "${prof}" in
-      off)  pct=0;  desc="Off — Inference PoUW only (idle mining disabled)" ;;
-      low)  pct=20; desc="Low (<=62°C) — Cool & whisper-quiet (watchdog auto-tunes power %)" ;;
-      med)  pct=45; desc="Med (<=70°C) — RECOMMENDED longevity sweet spot (watchdog auto-tunes power %)" ;;
-      high) pct=75; desc="High (<=78°C) — Max safe hashrate (watchdog auto-tunes up to 100%)" ;;
+      off)  pct=0;  desc="Off — Idle disabled (testnet2 inference PoUW still runs if PEARL_INFER_MINE=1)" ;;
+      low)  pct=20; desc="Low (<=62°C) — Quiet (watchdog auto-tunes power %)" ;;
+      med)  pct=45; desc="Med (<=70°C) — RECOMMENDED balanced target (watchdog auto-tunes power %)" ;;
+      high) pct=75; desc="High (<=78°C) — Max thermal-guarded hashrate (requires pearl-watchdog; unthrottled 75W hits ~82-83°C)" ;;
       *)
         echo "Usage: $0 profile <off|low|med|high>" >&2
-        echo "  off  : Idle off   — Inference PoUW only" >&2
-        echo "  low  : <= 62°C    — Cool & whisper-quiet (auto-tunes power %)" >&2
-        echo "  med  : <= 70°C    — RECOMMENDED sweet spot (auto-tunes power %)" >&2
-        echo "  high : <= 78°C    — Max safe hashrate (auto-tunes up to 100%)" >&2
+        echo "  off  : Idle off   — Idle disabled (testnet2 inference PoUW still runs if PEARL_INFER_MINE=1)" >&2
+        echo "  low  : <= 62°C    — Quiet (auto-tunes power % with watchdog)" >&2
+        echo "  med  : <= 70°C    — RECOMMENDED balanced target (auto-tunes power % with watchdog)" >&2
+        echo "  high : <= 78°C    — Max thermal-guarded hashrate (requires watchdog)" >&2
         exit 1
         ;;
     esac
@@ -37,6 +37,9 @@ case "${1:-}" in
     echo "${pct}" > "${PCT_FILE}"
     echo "${prof}" > "${PROFILE_FILE}"
     echo "Applied Pearl thermal profile '${prof}': ${desc}"
+    if [[ "${prof}" != "off" ]] && ! systemctl --user is-active --quiet pearl-watchdog.service 2>/dev/null; then
+      echo "WARNING: pearl-watchdog.service is not active — GPU will sit at static ${pct}% without closed-loop °C throttling." >&2
+    fi
     ;;
   pct)
     val="${2:-}"
@@ -60,7 +63,7 @@ case "${1:-}" in
     else
       echo "${val}" > "${PCT_FILE}"
     fi
-    echo "Updated live idle energy cap -> ${val}%/W (takes effect within 1s across all 4 Sparks)."
+    echo "Updated live idle energy cap -> ${val}% (equals W when PEARL_MAX_POWER_W=100; takes effect within 1s across all 4 Sparks)."
     ;;
   watchdog)
     if [[ -f "${WD_STATUS}" ]]; then

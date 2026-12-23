@@ -6,12 +6,13 @@ Optimizations for 4x GB10 switchless 200GbE ConnectX-7 RoCE ring (DSGB10_RING_DI
      Splits relayed Part A into K 64B-aligned sub-chunks in ONE batched post_chain call (zero extra
      sender doorbells!) with private proxy-only cut-through flags (kCutPrev0..2, kCutNext0..2).
      Neighbor proxies immediately forward each sub-chunk as it arrives, overlapping Hop 1 & Hop 2.
-     Real ConnectX-7 silicon A/B: 1.100x at 40 KB, 1.188x at 320 KB, 1.260x at 640 KB, 1.290x at 1.31 MB!
+     Isolated ConnectX-7 relay microbench (NOT E2E): 1.100x at 40 KB, 1.188x at 320 KB, 1.260x at 640 KB, 1.290x at 1.31 MB.
+     (NOTE: NOT enabled in prod start.sh — was part of Build 6 C=1 +0.93 ms/step bundle; needs per-flag E2E ablation.)
   2. Critical-Path-First post_direct Ordering (DSGB10_RING_A_FIRST=1):
      Posts BOTH 2-hop relay Part A chains (to_next[0] A, to_prev[0] A) BEFORE the 1-hop Part B chains
      (to_next[1] B, to_prev[1] B), launching to_prev's relay earlier on every collective >= 4 KB.
   3. Optional CQ Poll Guard (DSGB10_RING_POLL_GUARD=1, default 0):
-     Skips ibv_poll_cq on links with zero in-flight signaled WRs (25.7x faster idle spin loop).
+     Skips ibv_poll_cq on links with zero in-flight signaled WRs (25.7x faster idle spin loop, but +7.3% slower round-trip).
 
 100% bit-identical, zero GPU kernel changes, zero ring.h ABI changes.
 Strictly gated by opt-in env vars (default OFF -> identical to upstream):

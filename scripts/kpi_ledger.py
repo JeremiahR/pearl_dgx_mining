@@ -647,7 +647,7 @@ def seed_historical_baselines(
             },
             e2e_file="e2e_1024_v03_fp8_mining.json",
             extra_files=["v03_idle_profile_sweep.json"],
-            notes="v0.3.0: 2-stream ping-pong idle (296.4 T-MAC/s), late-layer trim, PEARL_DECODE_MAX_M=12.",
+            notes="v0.3.0: 2-stream ping-pong idle (296.4 T-MAC/s uncapped peak; ~260 sustained @ 75W), late-layer trim, PEARL_DECODE_MAX_M=12.",
             verdict="KEEP",
         ),
         _make_row(
@@ -666,7 +666,7 @@ def seed_historical_baselines(
             e2e_file="v032_iso_e2e_1024_lossless.json",
             conc_file="v032_iso_concurrent_lossless.json",
             extra_files=["v033_experiments_gb10_quiet.json"],
-            notes="v0.3.3: Isolated :8899 lossless @ uniform 2190 MHz (-24% W), 122.5 tok/s 64K record, 3-stage TMA 2D.",
+            notes="v0.3.3: Legacy 1-shot dynamic-prompt :8899 @ uniform 2190 MHz (-24% W); raw 122.5 tok/s inflated by drafts/step luck (see docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md).",
             verdict="KEEP",
         ),
     ]

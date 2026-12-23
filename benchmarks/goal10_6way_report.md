@@ -85,8 +85,10 @@ _Note on Mode C `64k_code_frozen` / `c1_mixed_32k_512` (`-8.7%` TTFT & `-8.4%` m
 - **Binary Overhead Proof (`4 vs 1` — Pearl binary OFF vs Stock Mia):** 64K TTFT `+1.0%` · 64K ms/step `-0.3%` · C=8 Prefill `-0.2%` · C=8 Code `-0.0%` (bit-for-bit identical 64K output SHA-256 across all 10/10 repeats!)
 - **Pure `[PEARL]` Opt Speedup (`3 vs 2` — Pearl TMA/BLAKE3 vs Unoptimized Pearl):** 64K TTFT `-1.2%` · 64K ms/step `-0.8%` · C=8 Prefill `+1.8%` · Standalone Idle V3 (`75 W`) `+12.6%` T-MAC/s (`+14.1%` TOP/s/W)
 - **Unconfounded Pearl Mining Overhead (`3 vs 4` / `3 vs 1` — Pearl-Only Opts vs Mining OFF):** 64K TTFT `+6.1%` / `+7.1%` · 64K ms/step `+3.7%` / `+3.3%` · C=8 Prefill `-4.9%` / `-5.1%` · C=8 Code `+0.2%` / `+0.2%`
-- **Pure General `[AI]` Speedup Mia Can Adopt (`6 vs 1` — Full Opts Mining OFF vs Stock Mia):** 64K TTFT `+0.2%` · 64K ms/step `+3.0%` · C=8 Mixed `+1.9%` · C=8 Prefill `+0.6%` · **C=8 Distinct Code `+21.8%`**
+- **Pure General `[AI]` Speedup Mia Can Adopt (`6 vs 1` — Full Opts Mining OFF vs Stock Mia):** 64K TTFT `+0.2%` · 64K ms/step `+3.0%` *(unreleased C=1 decode flags — disabled in prod `start.sh`)* · C=8 Mixed `+1.9%` · C=8 Prefill `+0.6%` · **C=8 Distinct Code `+21.8%`**
 - **Pearl Mining Overhead on Optimized AI (`5 vs 6` — Full Opts Mining ON vs OFF):** 64K TTFT `+7.5%` · 64K ms/step `+2.2%` · C=8 Prefill `-4.8%` · C=8 Code `+0.5%`
-- **Net End-to-End Result (`5 vs 1` — Full Stack Mining ON vs Stock Mia):** 64K TTFT `+7.7%` · 64K ms/step `+5.3%` · C=8 Prefill `-4.3%` · **C=8 Distinct Code `+22.5%`** (while mining `345.8 TF`/req on 64K & `44.6 TF/s` on C=8 prefill!)
+- **Net End-to-End Result (`5 vs 1` — Full Stack Mining ON vs Stock Mia):** 64K TTFT `+7.7%` · 64K ms/step `+5.3%` · C=8 Prefill `-4.3%` · **C=8 Distinct Code `+22.5%`** (while mining `345.8 TF`/req on 64K & `44.6 TF/s` on C=8 prefill on `testnet2`; Mode B/C Idle V3 mines `mainnet`!)
+
+*Plain-English guide & honest weaknesses summary: [`docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md`](../docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md).*
 
 **Audit Check:** prompt_sha256=MATCH · prompt_tokens=EXACT MATCH · cold_reused=0 (ALL COLD) · ⚠ drafts/step drift (>0.05) flagged on: `64k_code_frozen` (pearl_ctrl_tma0): Δdrafts/step=+0.18, `64k_code_frozen` (pearl_opt_only): Δdrafts/step=+0.16, `64k_code_frozen` (pearl_plus_ai_turbo): Δdrafts/step=+0.07 — use `ms/step` & `Norm tok/s` for fair hardware comparison.

@@ -118,9 +118,9 @@ export ENGINE_EXTRA_ARGS="${ENGINE_EXTRA_ARGS:-} ${PEARL_SETENV_ARGS[*]} ${EXTRA
 
 echo "Starting 4x DGX Spark cluster with Pearl V3/V4 mining:"
 echo "  Binary:      ${DSGB10_BIN}"
-echo "  Network:     ${PEARL_NETWORK} (${PEARL_POOL_NAME}, wallet=${PEARL_MINING_ADDRESS})"
+echo "  Idle net:    ${PEARL_NETWORK} (${PEARL_POOL_NAME}, wallet=${PEARL_MINING_ADDRESS})"
 echo "  Gateway:     rank0=${RANK0_GW}, workers=${WORKER_GW}"
 echo "  Idle cap:    ${PEARL_IDLE_POWER_PCT}% of ${PEARL_MAX_POWER_W}W/Spark (temp cap ${PEARL_MAX_TEMP_C}C)"
-echo "  Infer mine:  ${PEARL_INFER_MINE} (min_m=${PEARL_INFER_MIN_M}, stride=${PEARL_INFER_LAYER_STRIDE})"
+echo "  Infer mine:  ${PEARL_INFER_MINE} (net=${PEARL_INFER_NETWORK}, decode=${PEARL_DECODE_MINE}, min_m=${PEARL_INFER_MIN_M}, stride=${PEARL_INFER_LAYER_STRIDE})"
 
 exec "${MIA_REPO}/start.sh" "${1:-restart}"

@@ -2,15 +2,16 @@
 """Apply clean, idempotent PearlQuant Live GPU E8-3bit/2bit + RHT Sparse Indexer
 and GB10 48-SM Sparse-Attention Wave Optimization onto ds41f-engine.
 
-Runtime gating (default OFF -> 100% unmodified upstream bit-exact path):
+Runtime gating (default OFF -> 100% unmodified upstream bit-exact path; speeds below are kernel-only microbenchmarks):
   DSGB10_IDX_E8=0      (default) : Native MXFP4 indexer (68 B/key, upstream exact)
-  DSGB10_IDX_E8=1                : Live GPU E8-3bit + RHT Page-Packed indexer (50 B/key, INT8 MMA)
-                                   +11..18% higher Top-512 recall on outlier keys, 1.1-1.4x faster
-  DSGB10_IDX_E8=2                : Live GPU E8-2bit + RHT Page-Packed indexer (34 B/key, INT8 MMA)
-                                   max bandwidth reduction (1.2-1.6x faster)
+  DSGB10_IDX_E8=1                : Live GPU E8-3bit + RHT Page-Packed indexer (50 B/key, INT8 MMA; lossy)
+                                   +11..18% higher Top-512 recall on synthetic outlier keys, 1.1-1.4x kernel
+  DSGB10_IDX_E8=2                : Live GPU E8-2bit + RHT Page-Packed indexer (34 B/key, INT8 MMA; lossy)
+                                   max bandwidth reduction (1.2-1.6x kernel)
   DSGB10_ATTN_WAVE=0   (default) : Upstream fixed split-K (splits = 2 + kmax/64)
   DSGB10_ATTN_WAVE=1             : Adaptive 48-SM wave split-K in sparse_attn for R >= 8
-                                   (1.11-1.41x faster sparse_attn at C=8, lossless)
+                                   (1.11-1.41x kernel microbench at C=8, lossless; NOT enabled in prod —
+                                   was part of Build 6 C=1 +0.93 ms/step bundle, pending per-flag E2E ablation)
 
 Note on cold NVMe spill compatibility:
   PagePacked stores 256 blocks (2048 entries) contiguously at the front of each 128 KiB

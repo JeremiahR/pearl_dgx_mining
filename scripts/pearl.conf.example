@@ -1,8 +1,12 @@
 # Plug-and-play Pearl V3 (INT7) + V4 (FP8) mining configuration for 4x DGX Sparks (DeepSeek-V4.1-Flash-1214)
 # Copy to scripts/pearl.conf and edit for your cluster.
 
-# Network: "mainnet" (Peryn pool -> V3 INT7 today, auto-switches to V4 FP8 on activation!) or "testnet2"
+# Idle network: "mainnet" (Peryn pool -> live V3 INT7 today) or "testnet2"
+# Note: V4 FP8 inference PoUW is NOT yet live on mainnet; start.sh routes inference PoUW to
+# PEARL_INFER_NETWORK=testnet2 separately while idle V3 earns live mainnet shares.
 PEARL_NETWORK=mainnet
+PEARL_INFER_NETWORK=testnet2
+PEARL_INFER_BRIDGE_PORT=8338
 
 # Master switch: 1 = enabled, 0 = pure inference only
 PEARL_ENABLE=1
@@ -22,10 +26,11 @@ PEARL_GATEWAY_BRIDGE_HOST=192.168.1.10
 PEARL_GATEWAY_BRIDGE_PORT=8337
 
 # Configurable "useless" idle mining power percentage (0%..100% of PEARL_MAX_POWER_W per Spark):
-#   off  (0%)  = inference PoUW only (~45-50W cluster, ~50C, zero idle fan noise)
-#   low  (20%) = whisper-quiet (~97W cluster, ~54C, zero thermal wear)
-#   med  (45%) = RECOMMENDED sweet spot (~230W cluster, ~62-66C, ~71% of max hashrate, offsets power bill)
-#   high (100%)= max hashrate (~340W cluster, watchdog-guarded against thermal soak)
+# Closed-loop thermal profiles (requires pearl-watchdog.py for automatic temperature throttling):
+#   off  (0%)         = idle disabled; inference PoUW only if PEARL_INFER_MINE=1 (~40-50W cluster)
+#   low  (<=62C,0-50%)= quiet (~99W cluster, ~40 T-MAC/s)
+#   med  (<=70C,0-85%)= RECOMMENDED balanced target (~211W cluster, ~145 T-MAC/s)
+#   high (<=78C,0-100%)= max thermal-guarded yield (unthrottled 75W hits ~278W / 82-83C & ~260 T-MAC/s)
 # Live-adjustable without restarting via `./pearl-ctl.sh profile <off|low|med|high>` or `pct <0-100>`!
 PEARL_IDLE_POWER_PCT=45
 PEARL_MAX_POWER_W=100
@@ -37,12 +42,15 @@ PEARL_IDLE_RESUME_MS=250
 # Auto-pause idle mining if no fresh gateway job arrives within this many seconds
 PEARL_STALE_JOB_TIMEOUT_S=180
 
-# Idle GEMM dimensions (M=4096 + 2-stream ping-pong overlap: peak V3 & V4 throughput, ~3.4ms preemption!)
+# Idle GEMM dimensions (M=4096 + 2-stream ping-pong overlap; ~4ms V3 / ~3.4ms V4 slice, ~1% / ~6ms live wake-up TTFT)
 PEARL_IDLE_M=4096
 PEARL_IDLE_N=16384
 PEARL_IDLE_K=4096
 
-# Mine DURING DeepSeek-V4.1-Flash inference when cert_version == 4 (FP8 PoUW)
+# Mine DURING DeepSeek-V4.1-Flash inference when cert_version == 4 (FP8 PoUW, currently testnet2 only).
+# Honest overhead (10-repeat audit, docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md):
+#   +6.1-7.1% cold 64K TTFT, +3.3% C=1 decode ms/step, -5.1% C=8 prefill, ~0.0% C=8 distinct code;
+#   breaks bit-for-bit greedy SHA-256 parity with Stock Mia. Set PEARL_INFER_MINE=0 for 0% inference overhead.
 PEARL_INFER_MINE=1
 PEARL_INFER_MIN_M=32
 PEARL_INFER_LAYER_STRIDE=1
@@ -50,9 +58,11 @@ PEARL_INFER_WKV=1
 PEARL_INFER_WQB=1
 PEARL_INFER_TOA_WQB=1
 PEARL_INFER_WOB=1
-# Skip L=20..39 CED-skipped layers by default (reclaims ~1.05 GiB RAM/Spark, eliminates swap, 100% prefill FLOPs kept)
+# Skip L=20..39 CED-skipped layers by default (reclaims ~1.05 GiB RAM/Spark, helps avoid swap, 100% prefill FLOPs kept)
 PEARL_REGISTER_LATE_LAYERS=0
-# CUDA-graph-safe FP8 PoUW mining during single-user & small-batch decode (R = 4, 8, 12; skips c=4+ R>=16 batches!)
+# CUDA-graph-safe FP8 PoUW during C=1/small-batch decode (R=4,8,12; skips c=4+ R>=16).
+# Trade-off: contributes <0.2% of useful TF (~0.64 vs 345.2 TF prefill) while driving the +3.3% C=1 ms/step cost;
+# set PEARL_DECODE_MINE=0 for peak C=1 decode speed while keeping 99.8% of useful PoUW.
 PEARL_DECODE_MINE=1
 PEARL_DECODE_LAYER_STRIDE=2
 PEARL_DECODE_MAX_M=12

@@ -16,8 +16,9 @@ bit-identical to upstream):
   2. DSGB10_WIDE_HEAD=1 (or =2):
      True Multi-Row Wide Coded BF16X Tensor-Core GEMM (dsk::gemm_bf16x_wide, BN=64, BK=64, 505 CTAs,
      zero register spills, per-stage FP32 partial accumulation, 4x less L2 activation traffic):
-       - DSGB10_WIDE_HEAD=1: active for uncertified wide steps R >= 48 (-0.30 ms at R=64 vs k_gemv16_rg)
+       - DSGB10_WIDE_HEAD=1: active for uncertified wide steps R >= 48 (-0.30 ms LM-head kernel only at R=64; <0.5% E2E; slower than LiveRG at R=20..48)
        - DSGB10_WIDE_HEAD=2: active for all uncertified wide steps R > 16
+     (NOTE: DSGB10_CERT=1 was part of Build 6's C=1 +0.93 ms/step bundle; needs per-flag E2E ablation before prod.)
 
 Targets:
   - engine/kernels/dsk.h

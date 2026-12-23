@@ -11,14 +11,15 @@ Installs:
 
 Strictly gated by DSGB10_PF_TMA (default 0 -> 0 overhead, 100% bit-identical to upstream):
   DSGB10_PF_TMA=0  (default) Disabled — original cp.async kernels untouched.
-  DSGB10_PF_TMA=1  Full lossless acceleration:
-                     - Large-M prefill (M > 128): 3-stage 48KB 2D(A)+4D-L1(B) TMA (+11%..+17%)
-                     - Wide-64 C=8 decode (M=33..64): BM=64 zero-OOB TMA (+49%..+156%, up to 2.56x)
-                     - Wide-64 C=8 decode (M=1..32): BM=32 zero-OOB TMA (+4%..+32% on wide/med N)
-                     - Shared expert SwiGLU (N=576): small-M 32x64/64x64 TMA (+153%..+183%) & 128x128 TMA
+  DSGB10_PF_TMA=1  Full lossless acceleration (isolated kernel microbench speedups below — NOT E2E;
+                   full-engine E2E prefill gain with overlap in Build 6 is +0.2%..+1.9% since attn/MoE/RoCE dominate):
+                     - Large-M prefill (M > 128): 3-stage 48KB 2D(A)+4D-L1(B) TMA (+11%..+17% kernel)
+                     - Wide-64 C=8 decode (M=33..64): BM=64 zero-OOB TMA (+49%..+156% kernel)
+                     - Wide-64 C=8 decode (M=1..32): BM=32 zero-OOB TMA (+4%..+32% kernel)
+                     - Shared expert SwiGLU (N=576): small-M 32x64/64x64 TMA (+153%..+183% kernel) & 128x128 TMA
                      - gemm_fp8_sum4_p (TOA wo_b): 128x128 3-stage TMA
-                     - gemm_woa_p: small-M 32x32 (+85%) & 64x32/64x64 SWIZZLE_128B+4D TMA (+6%..+29%)
-                     - gemm_bf16_p (router gate N=384, M<=64): 32x16 full-SM tile (+67%..+1089%, 11.5x)
+                     - gemm_woa_p: small-M 32x32 (+85% kernel) & 64x32/64x64 SWIZZLE_128B+4D TMA (+6%..+29% kernel)
+                     - gemm_bf16_p (router gate N=384, M<=64): 32x16 full-SM tile (+67%..+1089% kernel)
   DSGB10_PF_TMA=2  FP8 GEMM TMA paths only (gemm_fp8_p, gemm_fp8_swiglu_p, gemm_fp8_sum4_p).
 
 All paths are verified 0-ULP bit-exact (bit_mismatches=0, max_abs_diff=0) and 100% CUDA-Graph safe.

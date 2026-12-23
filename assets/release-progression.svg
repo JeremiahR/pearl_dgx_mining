@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-label="AI Speed and End-to-End Mining Overhead across releases">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520" role="img" aria-label="Verified 10-Repeat 6-Build AI Overhead and Attribution">
   <defs>
     <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0a0f1a"/>
@@ -20,65 +20,92 @@
       <stop offset="0%" stop-color="#d97706"/>
       <stop offset="100%" stop-color="#fbbf24"/>
     </linearGradient>
+    <linearGradient id="roseGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#be123c"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     </style>
   </defs>
-  <rect width="1200" height="500" rx="18" fill="url(#bgGrad)"/>
-  <rect x="1" y="1" width="1198" height="498" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
-  <text x="44" y="48" class="sans" font-size="24" font-weight="700" fill="#f8fafc">1. AI Speed &amp; End-to-End Mining Overhead</text>
-  <text x="44" y="73" class="sans" font-size="14" fill="#94a3b8">Does mining slow down DeepSeek-V4.1-Flash on 4× DGX Sparks? Almost zero total delay — and faster decode.</text>
-  <g transform="translate(44, 94)">
-    <rect x="0" y="0" width="356" height="82" rx="14" fill="#131c2e" stroke="#065f46"/>
-    <text x="20" y="26" class="sans" font-size="12" font-weight="700" fill="#34d399">SINGLE-USER SPEED (64K CODE)</text>
-    <text x="20" y="62" class="mono" font-size="28" font-weight="700" fill="#f8fafc">122.5 tok/s</text>
-    <text x="220" y="60" class="mono" font-size="14" font-weight="700" fill="#34d399">+3.8% vs Stock</text>
-    <rect x="378" y="0" width="356" height="82" rx="14" fill="#131c2e" stroke="#1e3a5f"/>
-    <text x="398" y="26" class="sans" font-size="12" font-weight="700" fill="#38bdf8">TOTAL END-TO-END OVERHEAD (C=1)</text>
-    <text x="398" y="62" class="mono" font-size="28" font-weight="700" fill="#38bdf8">+1.2%</text>
-    <text x="515" y="60" class="sans" font-size="13.5" fill="#cbd5e1">(15.88s vs 15.68s Stock)</text>
-    <rect x="756" y="0" width="356" height="82" rx="14" fill="#131c2e" stroke="#581c87"/>
-    <text x="776" y="26" class="sans" font-size="12" font-weight="700" fill="#c084fc">8-USER FLEET OVERHEAD (C=8)</text>
-    <text x="776" y="60" class="mono" font-size="21" font-weight="700" fill="#f3e8ff">-6.3% prefill · +5.4% chat</text>
-    <text x="776" y="75" class="sans" font-size="11.5" fill="#94a3b8">vs Mining OFF — while running 24% cooler</text>
+  <rect width="1200" height="520" rx="18" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1198" height="518" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <text x="44" y="46" class="sans" font-size="24" font-weight="700" fill="#f8fafc">1. Verified 10-Repeat AI Overhead &amp; [PEARL] vs [AI] Attribution</text>
+  <text x="44" y="70" class="sans" font-size="13.5" fill="#94a3b8">Frozen 92,732-tok prompt · zero cache (reused=0) · temp=0 · idle=0% · 10 repeats/build · normalized for speculative drafts/step</text>
+  <g transform="translate(44, 90)">
+    <rect x="0" y="0" width="356" height="84" rx="14" fill="#131c2e" stroke="#1e3a5f"/>
+    <text x="20" y="25" class="sans" font-size="11.5" font-weight="700" fill="#38bdf8">64K PREFILL OVERHEAD (PEARL ONLY)</text>
+    <text x="20" y="57" class="mono" font-size="26" font-weight="700" fill="#f8fafc">+6.1% / +7.1%</text>
+    <text x="20" y="75" class="sans" font-size="11.5" fill="#94a3b8">vs OFF / Stock (8.43s vs 7.86s) · 346 TF testnet2</text>
+    <rect x="378" y="0" width="356" height="84" rx="14" fill="#131c2e" stroke="#78350f"/>
+    <text x="398" y="25" class="sans" font-size="11.5" font-weight="700" fill="#fbbf24">C=1 DECODE HARDWARE COST (NORMALIZED)</text>
+    <text x="398" y="57" class="mono" font-size="26" font-weight="700" fill="#fef3c7">+3.3% ms/step</text>
+    <text x="398" y="75" class="sans" font-size="11.5" fill="#94a3b8">Norm tok/s -3.2% (101.2→97.9) · Binary OFF: -0.3% bit-exact</text>
+    <rect x="756" y="0" width="356" height="84" rx="14" fill="#131c2e" stroke="#065f46"/>
+    <text x="776" y="25" class="sans" font-size="11.5" font-weight="700" fill="#34d399">C=8 FLEET (PEARL ONLY / WITH [AI] WIDE-64)</text>
+    <text x="776" y="57" class="mono" font-size="22" font-weight="700" fill="#34d399">-5.1% pf · +0.2% code</text>
+    <text x="776" y="75" class="sans" font-size="11.5" fill="#94a3b8">44.1 TF/s prefill · [AI] Wide-64 lifts C=8 code +22.5%</text>
   </g>
-  <rect x="44" y="198" width="540" height="264" rx="14" fill="#111827" stroke="#1e293b"/>
-  <text x="68" y="230" class="sans" font-size="16" font-weight="700" fill="#f8fafc">64K Code Decode Speed Across Releases (tok/s ↑)</text>
-  <line x1="343.3" y1="246" x2="343.3" y2="438" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="4,4"/>
-  <text x="166" y="269" class="sans" font-size="13" font-weight="700" fill="#f8fafc" text-anchor="end">Stock Mia</text>
-  <rect x="178.0" y="254" width="165.3" height="22" rx="5" fill="#64748b"/>
-  <text x="353.3" y="270" class="mono" font-size="13.5" font-weight="700" fill="#cbd5e1">118.0</text>
-  <text x="166" y="307" class="sans" font-size="13" font-weight="700" fill="#f8fafc" text-anchor="end">Mining OFF</text>
-  <rect x="178.0" y="292" width="148.8" height="22" rx="5" fill="#94a3b8"/>
-  <text x="336.8" y="308" class="mono" font-size="13.5" font-weight="700" fill="#cbd5e1">117.2</text>
-  <text x="166" y="345" class="sans" font-size="13" font-weight="700" fill="#f8fafc" text-anchor="end">v0.2.0 ON</text>
-  <rect x="178.0" y="330" width="128.1" height="22" rx="5" fill="#a855f7"/>
-  <text x="316.1" y="346" class="mono" font-size="13.5" font-weight="700" fill="#d8b4fe">116.2</text>
-  <text x="166" y="383" class="sans" font-size="13" font-weight="700" fill="#f8fafc" text-anchor="end">v0.3.0 ON</text>
-  <rect x="178.0" y="368" width="229.4" height="22" rx="5" fill="#38bdf8"/>
-  <text x="417.4" y="384" class="mono" font-size="13.5" font-weight="700" fill="#7dd3fc">121.1</text>
-  <text x="166" y="421" class="sans" font-size="13" font-weight="700" fill="#f8fafc" text-anchor="end">v0.3.3 ON ★</text>
-  <rect x="178.0" y="406" width="258.3" height="22" rx="5" fill="url(#emGrad)"/>
-  <text x="446.3" y="422" class="mono" font-size="13.5" font-weight="700" fill="#34d399">122.5</text>
-  <rect x="616" y="198" width="540" height="264" rx="14" fill="#111827" stroke="#1e293b"/>
-  <text x="640" y="230" class="sans" font-size="16" font-weight="700" fill="#f8fafc">Where Time Goes: First Token (TTFT) + Decode = Total</text>
-  <rect x="640" y="246" width="14" height="12" rx="3" fill="url(#skyGrad)"/>
-  <text x="660" y="256" class="sans" font-size="12.5" fill="#cbd5e1">Time to First Token (Prefill)</text>
-  <rect x="850" y="246" width="14" height="12" rx="3" fill="url(#emGrad)"/>
-  <text x="870" y="256" class="sans" font-size="12.5" fill="#cbd5e1">Generating 1,024 Tokens</text>
-  <text x="640" y="282" class="sans" font-size="13.5" font-weight="700" fill="#cbd5e1">Stock Mia (0 TF mined)</text>
-  <rect x="640.0" y="290" width="168.2" height="32" rx="5" fill="#475569"/>
-  <text x="724.1" y="311" class="mono" font-size="12.5" font-weight="700" fill="#f8fafc" text-anchor="middle">7.01s TTFT</text>
-  <rect x="811.2" y="290" width="208.1" height="32" rx="5" fill="#64748b"/>
-  <text x="915.3" y="311" class="mono" font-size="12.5" font-weight="700" fill="#f8fafc" text-anchor="middle">8.67s decode</text>
-  <text x="1028.4" y="311" class="mono" font-size="14" font-weight="700" fill="#cbd5e1">15.68s</text>
-  <text x="640" y="352" class="sans" font-size="13.5" font-weight="700" fill="#34d399">v0.3.3 + Mining ON (307 TF mined)</text>
-  <rect x="640.0" y="360" width="180.6" height="32" rx="5" fill="url(#skyGrad)"/>
-  <text x="730.3" y="381" class="mono" font-size="12.5" font-weight="700" fill="#0a0f1a" text-anchor="middle">7.52s TTFT</text>
-  <rect x="823.6" y="360" width="200.5" height="32" rx="5" fill="url(#emGrad)"/>
-  <text x="923.8" y="381" class="mono" font-size="12.5" font-weight="700" fill="#0a0f1a" text-anchor="middle">8.35s decode</text>
-  <text x="1033.0" y="381" class="mono" font-size="14" font-weight="700" fill="#34d399">15.88s</text>
-  <text x="640" y="424" class="sans" font-size="12.5" fill="#cbd5e1">Mining adds +0.51s to first token — faster decode wins back -0.32s.</text>
-  <text x="640" y="443" class="sans" font-size="12.5" font-weight="700" fill="#34d399">Net end-to-end difference: +0.19 seconds (+1.2%).</text>
+  <rect x="44" y="192" width="540" height="286" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="68" y="222" class="sans" font-size="15.5" font-weight="700" fill="#f8fafc">64K C=1 Hardware Speed: Norm tok/s ↑ (Locked @ 1.82 dr/step)</text>
+  <line x1="353.9" y1="238" x2="353.9" y2="444" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="4,4"/>
+  <text x="174" y="260" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc" text-anchor="end">1. Stock Mia</text>
+  <rect x="186.0" y="246" width="167.9" height="20" rx="5" fill="#64748b"/>
+  <text x="361.9" y="260" class="mono" font-size="12" font-weight="700" fill="#cbd5e1">101.2 (27.87ms)</text>
+  <text x="174" y="293" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc" text-anchor="end">4. Binary OFF</text>
+  <rect x="186.0" y="279" width="172.5" height="20" rx="5" fill="#94a3b8"/>
+  <text x="366.5" y="293" class="mono" font-size="12" font-weight="700" fill="#e2e8f0">101.5 (27.78ms)</text>
+  <text x="174" y="326" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc" text-anchor="end">3. Pearl Opts</text>
+  <rect x="186.0" y="312" width="118.7" height="20" rx="5" fill="url(#skyGrad)"/>
+  <text x="312.7" y="326" class="mono" font-size="12" font-weight="700" fill="#38bdf8">97.9 (28.80ms)</text>
+  <text x="174" y="359" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc" text-anchor="end">2. Pearl TMA=0</text>
+  <rect x="186.0" y="345" width="107.2" height="20" rx="5" fill="#475569"/>
+  <text x="301.2" y="359" class="mono" font-size="12" font-weight="700" fill="#94a3b8">97.1 (29.03ms)</text>
+  <text x="174" y="392" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc" text-anchor="end">6. [AI] Only†</text>
+  <rect x="186.0" y="378" width="123.5" height="20" rx="5" fill="url(#amberGrad)"/>
+  <text x="317.5" y="392" class="mono" font-size="12" font-weight="700" fill="#fbbf24">98.2 (28.71ms)</text>
+  <text x="174" y="425" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc" text-anchor="end">5. [PEARL]+[AI]†</text>
+  <rect x="186.0" y="411" width="91.8" height="20" rx="5" fill="url(#purpGrad)"/>
+  <text x="285.8" y="425" class="mono" font-size="12" font-weight="700" fill="#c084fc">96.1 (29.34ms)</text>
+  <text x="68" y="466" class="sans" font-size="11.5" fill="#94a3b8">†Builds 5–6 include unreleased C=1 decode flags (-2.9% regression; disabled in prod).</text>
+  <rect x="616" y="192" width="540" height="286" rx="14" fill="#111827" stroke="#1e293b"/>
+  <text x="640" y="222" class="sans" font-size="15.5" font-weight="700" fill="#f8fafc">Throughput Impact Across Workloads (% Δ vs Stock Mia)</text>
+  <text x="640" y="242" class="sans" font-size="11.5" fill="#94a3b8">Positive = faster than Stock Mia · Negative = real Pearl mining cost</text>
+  <rect x="640" y="254" width="12" height="10" rx="2" fill="url(#skyGrad)"/>
+  <text x="657" y="263" class="sans" font-size="11.5" fill="#cbd5e1">64K Prefill Speed</text>
+  <rect x="780" y="254" width="12" height="10" rx="2" fill="url(#amberGrad)"/>
+  <text x="797" y="263" class="sans" font-size="11.5" fill="#cbd5e1">C=8 Prefill (ptok/s)</text>
+  <rect x="935" y="254" width="12" height="10" rx="2" fill="url(#emGrad)"/>
+  <text x="952" y="263" class="sans" font-size="11.5" fill="#cbd5e1">C=8 Coding (tok/s)</text>
+  <line x1="868.0" y1="274" x2="868.0" y2="452" stroke="#475569" stroke-width="1.5"/>
+  <text x="772" y="302" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">4. Binary OFF (0 TF)</text>
+  <rect x="860.8" y="282" width="7.2" height="8.5" rx="2" fill="url(#roseGrad)"/>
+  <text x="855.8" y="290" class="mono" font-size="10" font-weight="700" fill="#fda4af" text-anchor="end">-1.0%</text>
+  <rect x="865.0" y="293" width="3.0" height="8.5" rx="2" fill="#f97316"/>
+  <text x="860.0" y="301" class="mono" font-size="10" font-weight="700" fill="#fdba74" text-anchor="end">-0.2%</text>
+  <rect x="865.0" y="304" width="3.0" height="8.5" rx="2" fill="url(#roseGrad)"/>
+  <text x="860.0" y="312" class="mono" font-size="10" font-weight="700" fill="#fda4af" text-anchor="end">-0.0%</text>
+  <text x="772" y="346" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">3. Pearl Opts Only</text>
+  <rect x="815.2" y="326" width="52.8" height="8.5" rx="2" fill="url(#roseGrad)"/>
+  <text x="810.2" y="334" class="mono" font-size="10" font-weight="700" fill="#fda4af" text-anchor="end">-7.1%</text>
+  <rect x="830.3" y="337" width="37.7" height="8.5" rx="2" fill="#f97316"/>
+  <text x="825.3" y="345" class="mono" font-size="10" font-weight="700" fill="#fdba74" text-anchor="end">-5.1%</text>
+  <rect x="868.0" y="348" width="3.0" height="8.5" rx="2" fill="url(#emGrad)"/>
+  <text x="876.0" y="356" class="mono" font-size="10" font-weight="700" fill="#34d399" text-anchor="start">+0.2%</text>
+  <text x="772" y="390" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">6. [AI] Only (0 TF)†</text>
+  <rect x="865.0" y="370" width="3.0" height="8.5" rx="2" fill="url(#roseGrad)"/>
+  <text x="860.0" y="378" class="mono" font-size="10" font-weight="700" fill="#fda4af" text-anchor="end">-0.2%</text>
+  <rect x="868.0" y="381" width="4.2" height="8.5" rx="2" fill="url(#amberGrad)"/>
+  <text x="877.2" y="389" class="mono" font-size="10" font-weight="700" fill="#fbbf24" text-anchor="start">+0.6%</text>
+  <rect x="868.0" y="392" width="161.5" height="8.5" rx="2" fill="url(#emGrad)"/>
+  <text x="1034.5" y="400" class="mono" font-size="10" font-weight="700" fill="#34d399" text-anchor="start">+21.8%</text>
+  <text x="772" y="434" class="sans" font-size="12" font-weight="700" fill="#f8fafc" text-anchor="end">5. [PEARL]+[AI]†</text>
+  <rect x="811.0" y="414" width="57.0" height="8.5" rx="2" fill="url(#roseGrad)"/>
+  <text x="806.0" y="422" class="mono" font-size="10" font-weight="700" fill="#fda4af" text-anchor="end">-7.7%</text>
+  <rect x="836.4" y="425" width="31.6" height="8.5" rx="2" fill="#f97316"/>
+  <text x="831.4" y="433" class="mono" font-size="10" font-weight="700" fill="#fdba74" text-anchor="end">-4.3%</text>
+  <rect x="868.0" y="436" width="166.2" height="8.5" rx="2" fill="url(#emGrad)"/>
+  <text x="1039.2" y="444" class="mono" font-size="10" font-weight="700" fill="#34d399" text-anchor="start">+22.5%</text>
+  <text x="44" y="502" class="sans" font-size="11.5" fill="#64748b">Source: benchmarks/goal10_6way_report.md (300 audited cold requests) · Full explanation: docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md</text>
 </svg>

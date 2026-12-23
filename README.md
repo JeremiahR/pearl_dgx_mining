@@ -2,8 +2,9 @@
 
 **Blackwell GB10 (`sm_121a`) Pearl V3/V4 Proof-of-Useful-Work (PoUW) mining fused directly into [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) TP=4 inference on 4× NVIDIA DGX Sparks — covering 100% of dense FP8 attention during prefill plus CUDA-graph-native decode-time PoUW.**
 
-[![Version](https://img.shields.io/badge/Release-v0.3.3-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.3.3)
-[![Release Pages](https://img.shields.io/badge/Release%20Pages-v0.1.0%20%E2%86%92%20v0.3.3-34d399?style=flat-square)](docs/releases/README.md)
+[![Version](https://img.shields.io/badge/Release-v0.4.1-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.4.1)
+[![Release Pages](https://img.shields.io/badge/Release%20Pages-v0.1.0%20%E2%86%92%20v0.4.1-34d399?style=flat-square)](docs/releases/README.md)
+[![Honest Audit](https://img.shields.io/badge/Audit-Honest%20Overhead%20Guide-f59e0b?style=flat-square)](docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md)
 [![Changelog](https://img.shields.io/badge/Changelog-CHANGELOG.md-38bdf8?style=flat-square)](CHANGELOG.md)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash--1214-ffd21e?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 [![Hardware](https://img.shields.io/badge/GPU-4x%20NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76b900?style=flat-square&logo=nvidia&logoColor=white)](#benchmarks)
@@ -11,43 +12,59 @@
 [![Rust](https://img.shields.io/badge/Rust-zk--pow%20ARMv9%20LTO-f59e0b?style=flat-square&logo=rust&logoColor=white)](#architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8?style=flat-square)](LICENSE)
 
-> **v0.3.3 TL;DR:** **New `64k_code` lossless decode record (`122.5 tok/s`, `15.88 s` TTLT — faster than Stock Mia's `118.0` and `OEA=4,12,9`'s `116.4`)**, **`-24%` lower 4-Spark cluster power (`-38 to -57 W`) across every workload** via uniform `2190 MHz` clocks, **fused zero-DRAM `v0.3.2` idle kernels (`+5.65%` V3 E2E, `242.7 T-MAC/s` live @ `74 W`)**, plus **3 validated GB10 `sm_121a` experimental tracks** featuring **bit-exact 3-stage TMA 2D FP8 GEMM (`208.6 TF/s` / `~834 TF/s` 4×, `+11.5%`)**, **PearlQuant $E_8$ KV (`190.6 GB/s`, `48.4 µs` 1M-ctx indexer)**, and **Cross-Session SAM (`0.12 µs` draft-16, `0 ms` GPU cost)**.
+> **Honest Overhead Summary — Read [`Gemini's Honest Look at Pearl Overhead`](docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md) & [`10-Repeat 6-Build Report`](benchmarks/goal10_6way_report.md):**
+> Pearl inference mining overhead is **real — not zero — and also modest for daily use**. Across **10 cold repeats per build (`300` audited requests, `reused = 0`, frozen `92,732`-token codebase prompt)** against Stock Mia:
+> - **Unconfounded `[PEARL]` overhead (`Build 3` vs `Build 4` / `Stock Mia`, zero `[AI]` opts):** **`+6.1%` / `+7.1%`** 64K TTFT (`7.86 → 8.43 s`, mining `345.8 TF`), **`+3.3%`** `C=1` decode `ms/step` (`-3.2%` draft-normalized `tok/s`: `101.2 → 97.9`), **`-5.1%`** `C=8` prefill (`44.1 TF/s`), and **`~0.0%`** on `C=8` distinct coding (`237.9` vs `238.3 tok/s`).
+> - **Binary OFF (`Build 4` vs `Stock Mia`):** **`0.0%` overhead** — **bit-for-bit identical output SHA-256 across 10/10 repeats** (`-0.3%` `ms/step`, `-0.0%` `C=8`).
+> - **Standalone Idle V3 (`75 W` cap, 10 steady-state repeats, `mainnet`):** `PEARL_TMA=1` + fused Merkle + 4-warp BLAKE3 lifts live V3 hashrate **`+12.6%`** (`230.6 → 259.6 T-MAC/s` = `519.2 TOP/s`) and efficiency **`+14.1%`** (`1.595 → 1.821 TOP/s/W`).
+> - **Network status:** Idle V3 INT7 mining earns **live Pearl `mainnet`** shares via Peryn; V4 FP8 inference PoUW currently submits to **Pearl `testnet2`** until V4 activates on mainnet.
 >
-> **Dedicated Shareable Release Pages:** [Release Hub (`v0.1.0 → v0.3.3`)](docs/releases/README.md) · [`v0.3.3`](docs/releases/v0.3.3.md) · [`v0.3.2`](docs/releases/v0.3.2.md) · [`v0.3.1`](docs/releases/v0.3.1.md) · [`v0.3.0`](docs/releases/v0.3.0.md) · [`v0.2.1`](docs/releases/v0.2.1.md) · [`v0.2.0`](docs/releases/v0.2.0.md) · [`v0.1.0`](docs/releases/v0.1.0.md)
+> **Dedicated Shareable Release Pages:** [Release Hub (`v0.1.0 → v0.4.1`)](docs/releases/README.md) · [`v0.4.1`](docs/releases/v0.4.1.md) · [`v0.4.0`](docs/releases/v0.4.0.md) · [`v0.3.5`](docs/releases/v0.3.5.md) · [`v0.3.4`](docs/releases/v0.3.4.md) · [`v0.3.3`](docs/releases/v0.3.3.md) · [`v0.3.2`](docs/releases/v0.3.2.md) · [`v0.3.1`](docs/releases/v0.3.1.md) · [`v0.3.0`](docs/releases/v0.3.0.md) · [`v0.2.1`](docs/releases/v0.2.1.md) · [`v0.2.0`](docs/releases/v0.2.0.md) · [`v0.1.0`](docs/releases/v0.1.0.md)
 
-![v0.3.3 GB10 sm_121a Experimental Tracks & Uniform 2190 MHz -24% Power](assets/v033-gb10-experiments-and-2190mhz.svg)
+### Verified 10-Repeat 6-Build Audit (`Stock Mia` vs `[PEARL]` vs `[AI]`)
 
-### Multi-Release Progression (`Stock Mia` vs `Mining OFF` vs `v0.1.0 → v0.3.3`)
+![Verified 10-Repeat 6-Build AI Overhead and Attribution](assets/release-progression.svg)
+![Verified 10-Repeat Mining Output and Power Efficiency](assets/efficiency-progression.svg)
 
-![AI Speed and End-to-End Mining Overhead](assets/release-progression.svg)
-![Mining Output, Power Savings and Hashrate per Watt](assets/efficiency-progression.svg)
+*Charts generated directly from the 10-repeat frozen-prompt traces in [`benchmarks/goal10_6way_report.md`](benchmarks/goal10_6way_report.md). See [`docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md`](docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md) for a plain-English explanation of speculative `drafts/step`, `ms/step`, and why earlier 1-shot raw `tok/s` runs understated mining overhead.*
 
 ---
 
 ## Plain-English Glossary: Operating Modes
 
-- **Pure Inference:** Serving the LLM (`DeepSeek-V4.1-Flash-1214`) only, with all mining turned off.
-- **Duplex Mining ("Inference Mining"):** Doing **two jobs at once** inside the exact same GPU matrix multiply — computing real LLM attention layers *and* running Pearl V4 FP8 PoUW lottery simultaneously while a prompt is being processed.
-- **Standalone Mining ("Idle / Useless Mining"):** Running dedicated dummy-matrix Pearl mining **in the gaps between inference requests** (preempting in `< 2 ms` when a request arrives).
-- **Both (Hybrid):** Duplex mining *during* inference requests + standalone idle mining *between* requests, governed by our thermal watchdog.
+- **Pure Inference:** Serving the LLM (`DeepSeek-V4.1-Flash-1214`) only, with all mining turned off (`PEARL_ENABLE=0` — bit-for-bit identical to Stock Mia).
+- **Duplex Mining ("Inference Mining" — currently `testnet2` V4 FP8):** Doing **two jobs at once** inside the exact same GPU matrix multiply — computing real LLM attention layers *and* running Pearl V4 FP8 PoUW simultaneously while a prompt is processed.
+- **Standalone Mining ("Idle / Useless Mining" — live `mainnet` V3 INT7):** Running dedicated dummy-matrix Pearl mining **in the gaps between inference requests** (preempting when requests arrive, ~`1%` wake-up TTFT in Mode C).
+- **Both (Hybrid):** Duplex V4 FP8 mining *during* inference requests (`testnet2`) + standalone idle V3 mining *between* requests (`mainnet`), governed by `pearl-watchdog.py`.
 
 ---
 
-## What's New in `v0.3.2` & `v0.3.3`
+## Honest Capabilities, Trade-Offs & Weaknesses
 
-- **Uniform `2190 MHz` Lock (`-24%` Cluster Power) & New `122.5 tok/s` `64k_code` Record ([`v0.3.3` Page](docs/releases/v0.3.3.md)):** Isolated zero-traffic A/B confirms `v0.3.2` Lossless (`OEA=off`) hits **`122.5 tok/s`** on `64k_code` (`15.88 s` TTLT) and **`107.0 tok/s`** on `12k_code` (`+5.2%` vs `v0.3.0` and `OEA=4,12,9`), while cutting cluster power **`-24%` (`-38 to -57 W`)** across every concurrency regime (`38.2 W` quiet idle, `118.1 W` `c=8` mixed, `179.1 W` `c=8` prefill).
-- **Fused Zero-DRAM Idle Kernels & Expanded Self-Healing ([`v0.3.2` Page](docs/releases/v0.3.2.md)):** Single-kernel 16 KB-SMEM `launch_v3_fill_i8_merkle` / `launch_fill_idle_a_merkle` cut `idle_prep_st` DRAM traffic by 50% (`+5.65%` V3 E2E, `242.7 T-MAC/s` live @ `74 W`), paired with a `2.0 GiB` unified-memory OOM guard, SSH ControlMaster pooling, testnet2/vision/dsfront health checks, and 4 s reconnect share buffering in `peryn-gateway.py`.
-- **3 Independent GB10 `sm_121a` Experimental Tracks ([`experiments/`](experiments/), [`v0.3.3` Page](docs/releases/v0.3.3.md)):**
-  - **Track 2 (`bench_tma_sm121`):** Bit-exact (`max_abs_diff = 0`) 3-stage TMA 2D `SWIZZLE_64B` FP8 GEMM hits **`208.6 TF/s` (`~834 TF/s` 4×, `+8.6% to +12.1%` vs `cp.async`)** and proves GB10's 101 KB SMEM occupancy cliff (`3-stage = 2 CTA/SM` vs `4-stage = 1 CTA/SM`).
-  - **Track 1 (`bench_kv_e8`):** PearlQuant $E_8$ `E8-3bit + RHT` cold session store is **`1.44×` smaller than MXFP4** (`cos = 0.98304`, `190.6 GB/s` decompress) and `E8-2bit` scans a **1M-context indexer in `48.4 µs` (`8.47×` faster, `368.1 GB/s`)**.
-  - **Track 3 (`bench_ibgda`, `bench_spec_tree`):** Rules out IBGDA (`bf.reg` blocked + `0.086 ms` proxy floor = `0.46%`) and naive wider speculative trees (`~2.85 ms/row` GB10 slope), while proving **Cross-Session SAM draft-16 lookups in `0.12 µs` (`0 ms` GPU cost, 100% lossless)**.
+For the full plain-English write-up, read **[`docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md`](docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md)**. In short:
+
+- **Overhead is real, and modest:** Cold 92K-token prefill adds `+6.1% / +7.1%` (`~0.56 s`), `C=1` decode adds `+3.3%` per GPU step (`101.2 → 97.9` normalized tok/s), `C=8` prefill costs `-5.1%` while mining `44.1 TF/s`, and `C=8` distinct coding costs `~0.0%`. If you want zero inference penalty, set `PEARL_INFER_MINE=0` (and optionally keep idle V3 gap mining ON).
+- **Greedy bit-determinism:** With `PEARL_ENABLE=0`, output SHA-256 matches Stock Mia 10/10 times. With `PEARL_INFER_MINE=1`, tiny FP8 tile-order tie-breakers occasionally alter greedy output phrasing (same quality, different SHA-256).
+- **Unreleased `[AI]` bundle trade-off (`Build 6`):** Unlocking Wide-64 on `C=8` coding gives a verified **`+21.8%` to `+22.5%`** speedup (`237.9 → 291.4 tok/s`), and TMA prefill + overlap beats Stock Mia on `c8_prefill` (`12,594` vs `12,523 ptok/s`), **but** bundling the unreleased `C=1` decode swarm flags (`GEMV_ROOFLINE=2` / `RING_TURBO=1` / `ATTN_WAVE=1` / `CERT=1`) regressed `C=1` `ms/step` by **`+3.0%` (`-2.9%` Norm tok/s)**. Those flags are **not** enabled in production `start.sh` and require individual ablation before release.
+- **Sustained idle thermals:** Unthrottled `75 W` idle V3 draws `~278–282 W` across 4 Sparks and reaches `82–83°C` under sustained load; run `pearl-watchdog.py` (`med` ≤`70°C` or `high` ≤`78°C`) to hold safe temperatures.
+- **Network split:** Idle V3 INT7 earns live **mainnet** PRL shares via Peryn; V4 FP8 inference PoUW runs on **`testnet2`** until V4 activates on mainnet.
+
+---
+
+## Recent Highlights (`v0.3.2` → `v0.4.1`)
+
+- **`v0.4.1` `[AI]` Live Cold Session Store (`E8-3bit + RHT`, [`v0.4.1` Page](docs/releases/v0.4.1.md)):** Compresses spilled SSD sessions **`2.13×`** (`53.6 → 25.1 MiB`, `328 ms` reload; lossy KV compression `cos ≈ 0.986`, opt-in `[AI]` feature kept OFF in cold `--disk-gib 0` benchmarks). The `E8` 512K/1M indexer benchmark is a standalone synthetic microbenchmark (not wired into live inference yet).
+- **`v0.4.0` `[AI]` Deterministic TP=4 Cross-Session SAM (`DSGB10_COPY_SAM=1`, [`v0.4.0` Page](docs/releases/v0.4.0.md)):** `57 MiB` fixed-arena suffix automaton with `0` hot-path allocs and rank-verified `Cmd::sam_hash` for repeated-turn / multi-session coding (kept OFF in cold identical-repeat benchmarks so repeat 2 cannot memorize repeat 1).
+- **`v0.3.4` `[PEARL]` Production 3-Stage TMA 2D (`PEARL_TMA=1`, [`v0.3.4` Page](docs/releases/v0.3.4.md)):** Verified **10-repeat** `75 W` idle V3 gain of **`+12.6%`** (`230.6 → 259.6 T-MAC/s`) and **`+14.1%` efficiency** (`1.595 → 1.821 TOP/s/W`), while trimming prefill mining overhead vs `PEARL_TMA=0` (`+8.4% → +7.1%` 64K TTFT, `-6.8% → -5.1%` `c8_prefill`).
+- **`v0.3.2`–`v0.3.3` `[PEARL]` Fused Zero-DRAM Idle Kernels & Uniform `2190 MHz` (`-24%` Power, [`v0.3.2`](docs/releases/v0.3.2.md) / [`v0.3.3`](docs/releases/v0.3.3.md)):** Cuts idle prep DRAM traffic 50% (`+5.65%` V3 E2E), adds unified-memory OOM guard & SSH ControlMaster watchdog, and saves `-24%` cluster power across uniform `2190 MHz` clocks. *(Audit note: the historical `v0.3.3` `122.5 tok/s` headline was a 1-shot dynamic-prompt raw-`tok/s` artifact of speculative `drafts/step` variance; see [`docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md`](docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md).)*
 
 <details>
-<summary>What shipped in v0.3.0 / v0.3.1 / v0.2.1 / v0.2.0 / v0.1.0 (see full <a href="docs/releases/README.md">Release Pages</a>)</summary>
+<summary>What shipped in v0.3.5 / v0.3.1 / v0.3.0 / v0.2.1 / v0.2.0 / v0.1.0 (see full <a href="docs/releases/README.md">Release Pages</a>)</summary>
 
+- **[`v0.3.5`](docs/releases/v0.3.5.md):** Opt-in shared FP8 expert PoUW (`PEARL_INFER_SHARED=1`, `+25.3%` useful `testnet2` FP8 at `+5.0%` 64K TTFT / `+4.2%` `c=8` prefill wall cost) + native `mxf4` bandwidth study.
 - **[`v0.3.1`](docs/releases/v0.3.1.md):** Closed-loop `°C` thermal-target profiles (`62 / 70 / 78°C`) & `sparkDash` live net projected earnings cards.
-- **[`v0.3.0`](docs/releases/v0.3.0.md):** +10.6% 2-stream ping-pong idle hashrate (`296.4 T-MAC/s`), `121.1 tok/s` 64K decode, `-10.1 s` `c=4` fix (`PEARL_DECODE_MAX_M=12`), per-rank thermal guard + `pearl-watchdog.service`.
-- **[`v0.2.1`](docs/releases/v0.2.1.md):** 36-trial 2×2 factorial economic crossover study (`0.447` vs `0.582 J/TF` at `c=1`).
+- **[`v0.3.0`](docs/releases/v0.3.0.md):** +10.6% 2-stream ping-pong idle hashrate (up to `296.4 T-MAC/s` uncapped peak), `-10.1 s` `c=4` fix (`PEARL_DECODE_MAX_M=12`), per-rank thermal guard + `pearl-watchdog.service`.
+- **[`v0.2.1`](docs/releases/v0.2.1.md):** 36-trial 2×2 factorial economic crossover study (`0.447` vs `0.582 J/TF` at `c=1` pre-TMA).
 - **[`v0.2.0`](docs/releases/v0.2.0.md):** 10.25× more useful FP8 PoUW (`312.04 TF` on 64K+ prompts, 100% dense attention), 55% VRAM-slim `InferLayer`, CUDA-graph decode PoUW (`50–74 µs`), NVML power A/B, and `sparkDash` patch.
 - **[`v0.1.0`](docs/releases/v0.1.0.md):** Initial Blackwell GB10 `sm_121a` Pearl V3/V4 PoUW engine (`30–97×` TC peel, `100` layers/Spark).
 
@@ -57,23 +74,45 @@
 
 ## Benchmarks
 
-### 1. End-to-End 1,024-Token Comparison: Stock Mia vs Optimized (OFF) vs `v0.3.0` (Mining ON)
+### 1. Reproducible 10-Repeat 6-Build Benchmark (`[PEARL]` vs `[AI]` Attribution)
 
-Measured end-to-end via isolated streaming OpenAI HTTP API (`/v1/chat/completions`, `temperature=0.0`, **`max_tokens=1024`**) on **4× NVIDIA DGX Spark (GB10, TP=4 switchless 200GbE RoCE ring)** serving [**`deepseek-ai/DeepSeek-V4.1-Flash-1214`**](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (native FP8/FP4, `DERISKED=0`), with 100% cold prefills (`reused=0` on all 12K/25K/64K tiers) and idle mining paused (`0%`):
+Measured on isolated `:8899` (`--session-gib 0 --disk-gib 0`, `temperature=0`, `idle=0%` in Mode A, **1 warmup + 10 timed repeats**, verified `reused=0` on all 300 audited requests) using the public frozen prompt pack [`benchmarks/frozen_prompts/mia_canonical_v1.json`](benchmarks/frozen_prompts/mia_canonical_v1.json) (`sha256=435493710f73abc8`, `92,732` prompt tokens). Full report with ranges, Mode B, and Mode C: **[`benchmarks/goal10_6way_report.md`](benchmarks/goal10_6way_report.md)** · Plain-English guide: **[`docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md`](docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md)**.
 
-- **Committed Raw Traces**:
+| Build (10-Repeat Medians) | `[PEARL]` Mining | `[AI]` Opts | 64K TTFT ms (ΔStock) | 64K `ms/step` (ΔStock) | Drafts/step | **Norm tok/s*** | `c8_prefill` ptok/s | `c8_distinct_code` tok/s | Useful FP8 (`testnet2`) |
+|---|:---:|:---:|---:|---:|---:|---:|---:|---:|---:|
+| **1. `stock_mia`** | OFF | OFF | `7864.6` | `27.87` | `1.82` | **`101.19`** | `12,523` | `237.9` | `0 TF` |
+| **2. `pearl_ctrl_tma0`** | ON (`TMA=0`) | OFF | `8526.0` (`+8.4%`) | `29.03` (`+4.2%`) | `2.00` ⚠ | **`97.15` (`-4.0%`)** | `11,675` (`-6.8%`) | `238.7` (`+0.3%`) | `345.8 TF` / `43.4 TF/s` |
+| **3. `pearl_opt_only`** | ON (`TMA=1`) | OFF | `8425.3` (`+7.1%`) | `28.80` (`+3.3%`) | `1.98` ⚠ | **`97.92` (`-3.2%`)** | `11,885` (`-5.1%`) | `238.3` (`+0.2%`) | `345.8 TF` / `44.1 TF/s` |
+| **4. `pearl_opt_off`** | OFF (`0 TF`) | OFF | `7940.8` (`+1.0%`) | `27.78` (`-0.3%`) | `1.82` | **`101.50` (`+0.3%`)** | `12,498` (`-0.2%`) | `237.9` (`-0.0%`) | `0 TF` (10/10 bit-exact SHA!) |
+| **5. `pearl_plus_ai_turbo`** | ON (`TMA=1`) | **ON**† | `8470.8` (`+7.7%`) | `29.34` (`+5.3%`) | `1.89` ⚠ | **`96.12` (`-5.0%`)** | `11,988` (`-4.3%`) | **`291.4` (`+22.5%`)** | `345.9 TF` / `44.6 TF/s` |
+| **6. `full_opt_mining_off`** | OFF (`0 TF`) | **ON**† | `7882.0` (`+0.2%`) | `28.71` (`+3.0%`) | `1.85` | **`98.24` (`-2.9%`)** | **`12,594` (`+0.6%`)** | **`289.9` (`+21.8%`)** | `0 TF` |
+
+*\*`Norm tok/s` locks `drafts/step` to Stock Mia's `1.82` (`2.82 tok/step ÷ ms/step`) so speculative draft luck (`⚠`) cannot disguise real GPU step latency. †Builds 5–6 test the unreleased `[AI]` swarm bundle (disabled in prod `start.sh`): Wide-64 gives `+21.8–22.5%` on `c8_distinct_code`, while bundled `C=1` decode flags caused `+0.93 ms/step` (`-2.9%`) on `C=1` — pending per-flag ablation.*
+
+- **Standalone Idle V3 (`75 W` Cap, 0 Inference Traffic, 10 Steady-State Repeats, `mainnet`):** `pearl_ctrl_tma0` **`230.6 T-MAC/s`** (`1.595 TOP/s/W`, `281.6 W`, `82.0°C`) → `pearl_opt_only` (`PEARL_TMA=1`) **`259.6 T-MAC/s` (`+12.6%`)**, **`1.821 TOP/s/W` (`+14.1%`, `277.7 W`, `83.0°C`)**.
+
+<details>
+<summary>Legacy 1-shot v0.1.0–v0.3.0 E2E table (historical archive — superseded by 10-repeat audit above due to dynamic prompt drift &amp; raw tok/s draft luck)</summary>
+
+> **Audit Warning:** The legacy table below was measured 1-shot (`N=1`) on live-repo prompts (where prompt length drifted `82.2K → 83.6K`) and reported raw `tok/s` without `ms/step` normalization. Its `121.1 tok/s` `64K+ Code` row was inflated by `drafts/step` jumping `2.58 → 2.93` (true hardware `ms/step` was slower, and TTFT slowed `+8.5%`). See [`docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md`](docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md).
+
+- **Committed Legacy Raw Traces**:
   - Stock Mia: [`benchmarks/e2e_1024_stock_mia.json`](benchmarks/e2e_1024_stock_mia.json)
   - Optimized Engine (Mining OFF): [`benchmarks/e2e_1024_opt_no_mining.json`](benchmarks/e2e_1024_opt_no_mining.json)
   - `v0.1.0` (`100` layers/Spark, prefill only): [`benchmarks/e2e_1024_opt_plus_fp8_mining.json`](benchmarks/e2e_1024_opt_plus_fp8_mining.json)
   - `v0.2.0` (`280` layers/Spark): [`benchmarks/e2e_1024_v02_fp8_mining.json`](benchmarks/e2e_1024_v02_fp8_mining.json)
-  - **`v0.3.0`** (`200` active `L=0..19` layers/Spark, `PEARL_DECODE_MAX_M=12`, 2-stream idle): [`benchmarks/e2e_1024_v03_fp8_mining.json`](benchmarks/e2e_1024_v03_fp8_mining.json)
+  - `v0.3.0` (`200` active `L=0..19` layers/Spark, `PEARL_DECODE_MAX_M=12`, 2-stream idle): [`benchmarks/e2e_1024_v03_fp8_mining.json`](benchmarks/e2e_1024_v03_fp8_mining.json)
 
-| Tier | Prompt → Output (`v0.3` / Stk) | Decode tok/s **Stock Mia** | Decode tok/s **Opt (OFF)** | Decode tok/s **`v0.3.0` (ON)** | Δ Decode vs Stock | Prefill tok/s (Stk / Opt / **`v0.3`**) | TTLT (Stk / Opt / **`v0.3`**) | Drafts/Step (Stk / **`v0.3`**) | Cluster FP8 Mined (`v0.1` → **`v0.3`**) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Minimal** | `74 → 1,024` | `157.8` | `126.8` | **`126.8`** | `0.0%` vs Opt | `371 / 470 / 428` | `6.61s / 8.23s / 8.24s` | `4.52 / 3.22` | `0.12 TF` → **`1.20 TF`** (`1.14` dec) |
-| **12K Code** | `18.1K / 17.7K → 1,024` | `114.6` | `114.5` | **`101.8`** | `-11.2%` | `9,383 / 9,437 / 9,006` (`-4.0%`) | `10.81s / 10.80s / 12.06s` | `2.32 / 1.97` | `6.74 TF` → **`67.98 TF`** (`0.56` dec) |
-| **25K Code** | `36.1K / 32.8K → 1,024` | `129.4` | `129.3` | **`125.8`** | **`-2.8%`** | `11,320 / 11,483 / 10,750` (`-5.0%`) | `10.81s / 10.77s / 11.49s` | `3.22 / 2.96` | `12.31 TF` → **`134.96 TF`** (`0.72` dec) |
-| **64K+ Code** | `83.6K / 82.2K → 1,024` | `118.0` | `117.2` | **`121.1`** | **`+2.6%` faster!** | `11,737 / 11,917 / 10,992` (`-6.3%`) | `15.68s / 15.63s /` **`16.05s`** (`+2.4%`) | `2.58 /` **`2.93`** | `30.44 TF` → **`311.88 TF`** (`0.62` dec) |
+| Tier | Prompt → Output (`v0.3` / Stk) | Raw tok/s **Stock Mia** | Raw tok/s **Opt (OFF)** | Raw tok/s **`v0.3.0` (ON)** | Prefill tok/s (Stk / Opt / **`v0.3`**) | TTLT (Stk / Opt / **`v0.3`**) | Drafts/Step (Stk / **`v0.3`**) | Cluster FP8 Mined (`v0.1` → **`v0.3`**) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Minimal** | `74 → 1,024` | `157.8` | `126.8` | `126.8` | `371 / 470 / 428` | `6.61s / 8.23s / 8.24s` | `4.52 / 3.22` | `0.12 TF` → `1.20 TF` (`1.14` dec) |
+| **12K Code** | `18.1K / 17.7K → 1,024` | `114.6` | `114.5` | `101.8` | `9,383 / 9,437 / 9,006` (`-4.0%`) | `10.81s / 10.80s / 12.06s` | `2.32 / 1.97` | `6.74 TF` → `67.98 TF` (`0.56` dec) |
+| **25K Code** | `36.1K / 32.8K → 1,024` | `129.4` | `129.3` | `125.8` | `11,320 / 11,483 / 10,750` (`-5.0%`) | `10.81s / 10.77s / 11.49s` | `3.22 / 2.96` | `12.31 TF` → `134.96 TF` (`0.72` dec) |
+| **64K+ Code** | `83.6K / 82.2K → 1,024` | `118.0` | `117.2` | `121.1`† | `11,737 / 11,917 / 10,992` (`-6.3%`) | `15.68s / 15.63s / 16.05s` (`+2.4%`) | `2.58 / 2.93` ⚠ | `30.44 TF` → `311.88 TF` (`0.62` dec) |
+
+*†Inflated by `drafts/step` `2.58 → 2.93`; implied `ms/step` was `+6.9%` slower and TTFT was `+8.5%` slower.*
+
+</details>
 
 > **Concurrent `c=4` Mixed Decode Fix (`benchmarks/v03_c4_mixed_check.json`):** By capping CUDA-graph decode PoUW at `PEARL_DECODE_MAX_M=12` (so single-user/small-batch `R = 4, 8, 12` stays mined while saturated `c=4+` `R >= 16` batches run pure stock GEMV), `v0.3.0` cut `c=4` (`4 × 20K → 512`) median TTLT from **`44.47 s → 34.40 s` (`-10.1 s`, `-22.6%`)** while still mining **`358.5 TF`**.
 
@@ -108,7 +147,9 @@ Why does `100%` dense FP8 attention mining saturate at **`~39–41 TF/s`** (`~6.
 | Sparse Attention + BF16 (`wo_a`, indexer, mHC) + `L=20..39` CED skip | `~2.51` | `15.5%` | 0% | `0%` (non-GEMM) | Attention/RoPE/RoCE collectives & non-FP8 ops |
 | **Total Prefill Compute** | **`~16.14`** | **`100.0%`** | `2.3%` | **`23.1%` (72.4% of all FP8)** | On a **dense FP8 LLM** (Llama-70B / Qwen-72B), `v0.2` kernels capture **`~35–55%`** of standalone FP8 capacity |
 
-#### C. Live Concurrent Saturation A/B & 4-Spark Incremental NVML Power
+#### C. Live Concurrent Saturation A/B & 4-Spark Incremental NVML Power (Historical `v0.2.0` 1-Shot Power Trace)
+
+> **Audit Note on Wall-Time Deltas Below:** The table below is the original 1-shot `v0.2.0` NVML power study (retained for its `ΔW` / power telemetry). Its negative wall-time deltas (`-1.2%` on `c=1` mixed and `-10.7%` on `c=8` prefill) were 1-shot noise; on `c=8` mixed, `-4.52 W` average power still consumed `+3.2%` more *total energy (`Wh`)* because wall time grew `+6.2%`. For verified 10-repeat wall-time overhead, see Section 1 above and [`benchmarks/goal10_6way_report.md`](benchmarks/goal10_6way_report.md): **`-5.1%` on `c8_prefill_64k_1` (`44.1 TF/s`), `-4.7%` to `-8.5%` on `c1_mixed_32k_512`, `-5.7%` on `c8_mixed_16k_512`, and `~0.0%` on `c8_distinct_code`**.
 
 Measured via [`scripts/bench_concurrent_saturation.py`](scripts/bench_concurrent_saturation.py) polling NVML GPU power at **1 Hz across all 4 Sparks** (`spark-1..4`), toggling only `PEARL_INFER_MINE` (`0` vs `1`) on the exact same `v0.2.0` binary (quiet idle floor = `49.9–52.7 W` cluster):
 
@@ -116,11 +157,11 @@ Measured via [`scripts/bench_concurrent_saturation.py`](scripts/bench_concurrent
   - Mining ON: [`benchmarks/e2e_concurrent_v02_mining_on.json`](benchmarks/e2e_concurrent_v02_mining_on.json)
   - Mining OFF: [`benchmarks/e2e_concurrent_v02_mining_off.json`](benchmarks/e2e_concurrent_v02_mining_off.json)
 
-| Regime (4× DGX Spark, TP=4) | Wall Time (OFF → ON) | Throughput (OFF → ON) | Cluster FP8 Mined | Sustained FP8 Rate | Cluster Avg Power (OFF → ON) | **Incremental Power (`ΔW`)** | **PoUW Energy Efficiency** |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **`c=1` Single-User Mixed** (`36K → 512`, 2 reqs) | `17.67 s → 17.46 s` (`-1.2%`) | `4,078 → 4,126` ptok/s | **`269.87 TF`** (`1.0` dec) | **`15.45 TF/s`** | `162.15 W → 164.81 W` (pk `237 W`) | **`+2.66 W` (`+1.6%`)** | **`5.81 TF/s per ΔW`** |
-| **`c=8` Concurrent Mixed** (`18K → 512`, 16 reqs) | `141.81 s → 150.65 s` (`+6.2%`) | `57.8 → 54.4` ctok/s | **`1,089.48 TF`** (**`11.89` dec**) | **`7.23 TF/s`** | `160.13 W → 155.61 W` (pk `237 W`) | **`-4.52 W` (`~0 W` net)** | **Zero net extra power** |
-| **`c=8` Saturated Prefill** (`36K → 16`, 16 reqs) | `62.05 s → 55.41 s` (**`-10.7%`**) | `9,291 → 10,403` ptok/s | **`2,151.52 TF`** (`0.4` dec) | **`38.83 TF/s`** | `218.08 W → 235.77 W` (pk `262 W`) | **`+17.69 W` (`+8.1%`)** | **`2.19 TF/s per ΔW`** (`~2×` standalone!) |
+| Regime (4× DGX Spark, TP=4, `v0.2.0` 1-shot) | Wall Time (OFF → ON) | Throughput (OFF → ON) | Cluster FP8 Mined | Sustained FP8 Rate | Cluster Avg Power (OFF → ON) | **Incremental Power (`ΔW`)** | **PoUW Energy Note** |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`c=1` Single-User Mixed** (`36K → 512`, 2 reqs) | `17.67 s → 17.46 s` *(1-shot)* | `4,078 → 4,126` ptok/s | `269.87 TF` (`1.0` dec) | `15.45 TF/s` | `162.15 W → 164.81 W` (pk `237 W`) | `+2.66 W` (`+1.6%`) | See `v0.2.1` `Wh` study (`0.447 J/TF`) |
+| **`c=8` Concurrent Mixed** (`18K → 512`, 16 reqs) | `141.81 s → 150.65 s` (`+6.2%`) | `57.8 → 54.4` ctok/s | `1,089.48 TF` (`11.89` dec) | `7.23 TF/s` | `160.13 W → 155.61 W` (pk `237 W`) | `-4.52 W` avg (`+3.2%` `Wh`) | Wall dilation increased total `Wh` |
+| **`c=8` Saturated Prefill** (`36K → 16`, 16 reqs) | `62.05 s → 55.41 s` *(1-shot)* | `9,291 → 10,403` ptok/s | `2,151.52 TF` (`0.4` dec) | `38.83 TF/s` | `218.08 W → 235.77 W` (pk `262 W`) | `+17.69 W` (`+8.1%`) | 10-rep `goal10`: `-5.1%` speed @ `44.1 TF/s` |
 
 > **Why is `c=8` mixed lower TF/s than `c=1`?** Under `c=8` mixed serving (`512` output tokens × `16` requests), the cluster spends >80% of wall-clock time in memory-bandwidth-bound batched decode (`156 W`), where decode PoUW adds `11.89 TF` (`26,840` CUDA-graph calls/rank) at zero net incremental power. Under prefill-heavy workloads (`c=8` continuous prefill), the cluster sustains **`38.83 TF/s`** (`2,151.5 TF` in `55.4 s`) for just **`+17.7 W`** — delivering **`2.19 TF/s` per incremental Watt**, roughly **2× more energy-efficient than standalone idle mining** (`~1.1–1.8 TF/s/W` on GB10).
 
@@ -181,14 +222,18 @@ Measured live on 4× DGX Sparks with `v0.3` 2-stream ping-pong idle pipelining (
 
 | Profile (`./pearl-ctl.sh profile`) | **Thermal Target** | Auto Power Range | Crit Cutoff | Typical Live Hashrate (V3) | Typical Power | Machine Impact & Recommendation |
 |---|---:|---:|---:|---:|---:|---|
-| **`off`** | **Idle Off** | `0%` | `82°C` | `0.0 T-MAC/s` | `~50 W` | Inference PoUW only; zero idle fan noise |
-| **`low`** | **`≤ 62°C`** | `0–50%` | `74°C` | **`~40 T-MAC/s`** (`~80 TOP/s`) | `~99 W` | Whisper-quiet desk clusters; zero thermal wear |
-| **`med` *(Recommended)*** | **`≤ 70°C`** | **`0–85%`** | **`80°C`** | **`~145 T-MAC/s`** (`~289 TOP/s`) | **`~211 W`** | **Best longevity/efficiency sweet spot (`spark-3` dropped `-13°C` vs `v0.2`!), auto-harvests cool headroom** |
-| **`high`** | **`≤ 78°C`** | `0–100%` | `84°C` | **`up to 296.4 T-MAC/s`** (`592.9 TOP/s`, **`+10.6%` vs `v0.2`!**) | `~348 W` | Max safe yield while `PRL > $0.45`; closed-loop guarded |
+| **`off`** | **Idle Off** | `0%` | `82°C` | `0.0 T-MAC/s` | `~40–50 W` | Inference PoUW only (`testnet2` if enabled); zero idle fan noise |
+| **`low`** | **`≤ 62°C`** | `0–50%` | `74°C` | **`~40 T-MAC/s`** (`~80 TOP/s`) | `~99 W` | Quiet desk clusters; low thermal load |
+| **`med` *(Recommended)*** | **`≤ 70°C`** | **`0–85%`** | **`80°C`** | **`~145 T-MAC/s`** (`~289 TOP/s`) | **`~211 W`** | **Balanced thermal/hashrate profile (`spark-3` dropped `-13°C` vs `v0.2`), auto-harvests cool headroom** |
+| **`high`** | **`≤ 78°C`** | `0–100%` | `84°C` | **`~260 T-MAC/s`** sustained @ 75W (up to `296` peak) | `~278–348 W` | High yield while `PRL > $0.45`; **requires `pearl-watchdog.service`** (unthrottled `75 W` hits `82–83°C`) |
+
+> *10-repeat steady-state `75 W`-cap Mode B verification (`v0.3.4` `PEARL_TMA=1` vs `PEARL_TMA=0`): **`259.6 T-MAC/s`** (`240.5–266.3`, `1.821 TOP/s/W`, `277.7 W`, `83.0°C` unthrottled) vs **`230.6 T-MAC/s`** (`217.1–235.3`, `1.595 TOP/s/W`, `281.6 W`, `82.0°C`) — a verified **`+12.6%`** hashrate / **`+14.1%`** efficiency gain.*
 
 ---
 
 ### 4. PoUW Economics: Why Inference Beats Standalone Useless Mining
+
+> **Network Status Caveat:** Standalone idle V3 INT7 rows reflect **live Pearl `mainnet`** revenue rates. All **V4 FP8 inference PoUW** dollar figures below are **mainnet-equivalent projections** — `v4-fp8` currently submits proofs to **Pearl `testnet2`** (zero live mainnet PRL revenue until V4 activates on mainnet). Revenue also fluctuates with `PRL` price, network difficulty, and electricity cost.
 
 ![PoUW Economics: Marginal Cost per PRL, Workload Scaling and 4x DGX Spark Hybrid Strategy](assets/daily-yield-economics-4x-spark.svg)
 
@@ -200,8 +245,8 @@ At first glance, running `100%` idle mining for 18 unused hours/day produces mor
 
 | Inference-Only Workload (Zero Useless Mining, 4× DGX Spark) | Avg Hashrate | Monthly Gross | Δ Power Cost | **Net Monthly** | **Power Cost / PRL** | Margin |
 |---|---:|---:|---:|---:|---:|---:|
-| **`500M tok/day` DeepSeek-V4.1-Flash** (25% active, **measured**) | `10.3 T-MAC/s` | `$3.70/mo` | `-$0.39/mo` | **`+$3.31/mo`** | **`$0.14/PRL`** | **89.4%** |
-| **`100%` Saturated Prefill DeepSeek-V4.1-Flash** (`38.8 TF/s`, **measured**) | `19.4 T-MAC/s` | `$7.00/mo` | `-$1.85/mo` | **`+$5.16/mo`** | **`$0.36/PRL`** | **73.6%** |
+| **`500M tok/day` DeepSeek-V4.1-Flash** (25% active, **hashrate measured, mainnet-equiv. proj.**) | `10.3 T-MAC/s` | `$3.70/mo` | `-$0.39/mo` | **`+$3.31/mo`** | **`$0.14/PRL`** | **89.4%** |
+| **`100%` Saturated Prefill DeepSeek-V4.1-Flash** (`38.8 TF/s`, **hashrate measured, mainnet-equiv. proj.**) | `19.4 T-MAC/s` | `$7.00/mo` | `-$1.85/mo` | **`+$5.16/mo`** | **`$0.36/PRL`** | **73.6%** |
 | **`80%` Active DeepSeek-V4.1-Flash + Future FP4/Shared PoUW** (`~85%` FLOPs, proj.) | `56.0 T-MAC/s` | `$20.20/mo` | `-$2.09/mo` | **`+$18.11/mo`** | **`$0.14/PRL`** | **89.7%** |
 | **`80%` Active Dense FP8 70B LLM** (same `v0.2` kernels, proj.) | `106.0 T-MAC/s` | `$38.23/mo` | `-$2.51/mo` | **`+$35.72/mo`** | **`$0.09/PRL`** | **93.4%** |
 | *Reference: Dedicated `24/7` Standalone Useless Rig (`339.3 W` wall + `$438/mo` HW)* | *`267.9 T-MAC/s`* | *`$96.62/mo`* | *`-$35.42/mo`* | ***`-$377/mo`*** *(incl. HW)* | *`$0.49/PRL`* | *negative ROI* |
@@ -261,7 +306,7 @@ Custom pure-CUDA SM121 `128×128×64`, 3-stage (48 KB SMEM), `2×2` warp (`64×6
 ## Tuning Notes: TP=4 vs TP=8 & Replicating 140+ tok/s
 
 - **Why TP=4 vs TP=8?** Tensor Parallelism `TP=8` requires **8 physical GPUs / 8 DGX Sparks** and an 8-rank RDMA collective ring. Upstream [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) (`ds41f-4xgx10-switchless`) hardcodes `kRanks = 4` for a 4-Spark ring, whereas our **`pearl/` CUDA library and `PearlRuntime` are completely rank-agnostic** and will drop directly into an 8-rank TP=8 engine without kernel changes.
-- **Replicating Mia's `140–151 tok/s`:** Mia's headline `140–151 tok/s` benchmark runs over a **200GbE RDMA switch** with `DSGB10_RING_DIRECT=2` and `DSGB10_RING_RSBAL=1`. On a **switchless 4-Spark ring**, we already hit **`122.5–158 tok/s`** depending on prompt/speculative draft acceptance (`4.52` drafts/step on short prompts = `158 tok/s`; `2.96` on 64K code = **`122.5 tok/s`** lossless). Isolated A/B testing in [`v0.3.3`](docs/releases/v0.3.3.md) confirmed **`DSGB10_OEA` should stay OFF** (`OEA=4,12,9` only boosted toy `minimal` prompts while losing `-5%` on real 12K/64K coding tasks due to lower speculative draft acceptance).
+- **Replicating Mia's `140–151 tok/s`:** Mia's headline `140–151 tok/s` benchmark runs over a **200GbE RDMA switch** with `DSGB10_RING_DIRECT=2` and `DSGB10_RING_RSBAL=1`. On a **switchless 4-Spark ring**, raw `tok/s` varies heavily with speculative `drafts/step` (`(1 + drafts/step) / (ms/step / 1000)`): our frozen `92,732`-token codebase prompt runs at **`27.87 ms/step`** / **`1.82` drafts/step** = **`101.4 tok/s`** on Stock Mia (`28.80 ms/step` / `97.9 Norm tok/s` with Pearl mining ON; see [`docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md`](docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md)), while shorter/more repetitive prompts with `3.0–4.5` drafts/step reach `120–158 tok/s`. Isolated A/B testing in [`v0.3.3`](docs/releases/v0.3.3.md) confirmed **`DSGB10_OEA` should stay OFF** (`OEA=4,12,9` only boosted toy `minimal` prompts while hurting real coding draft acceptance).
 
 ---
 

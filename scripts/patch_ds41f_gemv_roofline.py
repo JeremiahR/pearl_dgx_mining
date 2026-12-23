@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Apply clean, idempotent Decode GEMV Roofline Geometry patch onto ds41f-engine/engine/model/model.cu.
 
-Grounded in strictly-interleaved cold-L2 GB10 (sm_121a, 48 SMs, 273 GB/s LPDDR5X) silicon A/B:
+Grounded in strictly-interleaved cold-L2 GB10 (sm_121a, 48 SMs, 273 GB/s LPDDR5X) kernel microbenchmark (NOT E2E):
+  WARNING: NOT enabled in prod start.sh — DSGB10_GEMV_ROOFLINE=2 was part of the Build 6 bundle that
+  regressed full-engine C=1 2..7-row decode by +0.93 ms/step (-2.9% Norm tok/s; see docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md).
+  Requires isolated per-flag E2E ablation before production use.
   - wo_b (N=5120, K=2048, 40 layers/step):
       Stock mt=2, wk=16 (320 CTAs x 512T, 2 K-steps/warp = half a kU=4 batch): 44.6 us (229.1 GB/s) at M=4
       mt=1, wk=16 (640 CTAs x 512T, 0-ULP bit-exact):                          43.4 us (1.028x)     at M=4

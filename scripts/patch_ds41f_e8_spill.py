@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Apply clean, idempotent PearlQuant v0.4.1 E8 Cold Session Store compression onto ds41f-engine.
 
-Runtime gating (default OFF until A/B verified):
-  DSGB10_SPILL_E8=0  (default) : Raw uncompressed spill (100% upstream bit-identical path)
-  DSGB10_SPILL_E8=1            : E8-3bit + RHT (Page 3.50->2.50 MiB, Snap 2.81->1.06 MiB, End 5.81->2.38 MiB)
-  DSGB10_SPILL_E8=2            : E8-2bit + RHT (Page 3.50->1.69 MiB, Snap 2.81->0.75 MiB, End 5.81->1.69 MiB)
-  DSGB10_SPILL_E8=3            : E8-3bit + RHT KV + bit-exact verbatim MXFP4 Indexer Keys (Page 3.50->2.63 MiB)
+Runtime gating (enabled by default in start.sh as DSGB10_SPILL_E8=1; note E8 is LOSSY KV compression cos≈0.986 on SSD-spilled sessions):
+  DSGB10_SPILL_E8=0  (binary default) : Raw uncompressed spill (100% upstream bit-identical path)
+  DSGB10_SPILL_E8=1  (start.sh prod)  : E8-3bit + RHT lossy KV & IK (Page 3.50->2.50 MiB, Snap 2.81->1.06 MiB, End 5.81->2.38 MiB)
+  DSGB10_SPILL_E8=2                   : E8-2bit + RHT lossy KV & IK (Page 3.50->1.69 MiB, Snap 2.81->0.75 MiB, End 5.81->1.69 MiB)
+  DSGB10_SPILL_E8=3                   : E8-3bit + RHT lossy KV + bit-exact verbatim MXFP4 Indexer Keys (Page 3.50->2.63 MiB)
 
 Invariants preserved:
   - Fixed-rate deterministic compressed sizes rounded to kPoolGrain (64 KiB O_DIRECT):
