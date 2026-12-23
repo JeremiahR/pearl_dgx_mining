@@ -1947,30 +1947,40 @@ struct PearlRuntime::Impl {
     for (size_t i = 0; i < n_layers && !stop_flag.load(); ++i) {
       InferLayer* L = layers[i].get();
       if (!L || !L->src_l1_fp8 || !L->src_ue8m0) continue;
-      bool was_ready = L->b_ready.load(std::memory_order_acquire);
+      const bool was_ready = L->b_ready.load(std::memory_order_acquire);
+      uint32_t anc_idx = UINT32_MAX;
       if (was_ready) {
-        bool matched = false;
         for (uint32_t a = 0; a < job.num_ancestors; ++a) {
           if (std::memcmp(L->prepared_ancestor, job.ancestors[a], 108) == 0) {
-            matched = true;
+            anc_idx = a;
             break;
           }
         }
-        if (matched) continue;
+        // Fresh (anc_idx 0 or 1): still valid for >= 3 blocks, leave untouched.
+        if (anc_idx < 2) continue;
       }
       // Yield B-prep whenever live inference is active or recently active:
-      // - Initial startup warmup (!was_ready): yield only during active inference (< 0.25 s) so startup finishes fast.
-      // - Ancestor block rotation (was_ready): require >= 5.0 s of true quiet idle AND cap to 8 layers/tick so
-      //   background prep_st NEVER collides with back-to-back prompts, replay, or batch-16 decode!
+      // - Initial startup warmup (!was_ready): yield only during active inference (< 0.25 s).
+      // - Expired layer (was_ready && anc_idx == UINT32_MAX): require >= 0.60 s quiet gap between
+      //   requests and cap to 16 layers/tick (~20 ms on prep_st) so continuous workloads stay mined
+      //   without colliding with active prefill/decode.
+      // - Proactive refresh (was_ready && anc_idx >= 2, still valid for 1-2 blocks): only refresh
+      //   during true quiet idle (>= 3.0 s), capped at 8 layers/tick, so idle gaps keep all 130
+      //   layers ahead of expiry with zero user impact.
+      const bool is_proactive = was_ready && anc_idx != UINT32_MAX;
       {
         const double tnow = now_s();
         sync_infer_activity_ts(tnow);
-        const double min_idle_s = was_ready ? 5.0 : 0.25;
-        if (infer_in_flight.load(std::memory_order_acquire) > 0 ||
-            (tnow - last_infer_call_s.load(std::memory_order_acquire)) < min_idle_s) {
+        const double idle_s = tnow - last_infer_call_s.load(std::memory_order_acquire);
+        const double min_idle_s = !was_ready ? 0.25 : (is_proactive ? 3.0 : 0.60);
+        if (infer_in_flight.load(std::memory_order_acquire) > 0) break;
+        if (idle_s < min_idle_s) {
+          if (is_proactive) continue;
           break;
         }
-        if (was_ready && newly_prepared >= 8) {
+        const int max_per_tick = !was_ready ? 1000 : (is_proactive ? 8 : 16);
+        if (newly_prepared >= max_per_tick) {
+          if (is_proactive) continue;
           break;
         }
       }
