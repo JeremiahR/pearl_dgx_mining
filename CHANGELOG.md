@@ -7,9 +7,9 @@ For standalone shareable release pages with embedded charts and interpretation g
 
 ---
 
-## [Unreleased]
+## [0.5.1] — 2026-12-23
 
-### Added & Improved — Native Rust `pearl-watchdog`, 30-Day Average `PRL` Price Pipeline & Mid-Tech 3-Path README
+### Added & Improved — Native Rust `pearl-watchdog`, 30-Day Average `PRL` Price Pipeline & Live Batched-TEE Economics ([`docs/releases/v0.5.1.md`](docs/releases/v0.5.1.md))
 - **Native Zero-Dependency Rust `pearl-watchdog` ([`pearl-watchdog/`](pearl-watchdog/Cargo.toml), [`scripts/build-pearl-watchdog.sh`](scripts/build-pearl-watchdog.sh)):**
   - Rewrote [`scripts/pearl-watchdog.py`](scripts/pearl-watchdog.py) into a pure-`std` (0 external crates) Rust daemon (`~453–493 KiB` stripped release binary, compiles offline in `< 3 s`, 21/21 `cargo test` PASS) with 100% parity for closed-loop PD thermal control (`off / low / med / high`), derivative damping (`±0.4°C`), `2.0 GiB` unified-memory OOM guard, parallel SSH ControlMaster probing, mainnet/testnet2 gateway self-healing, `dsfront`/`vision` health checks, and exact 27-key `pearl_watchdog_status.json` schema. Deployed live on `spark-1`.
 - **Automated 30-Day Average Pearl (`PRL`) Price Pipeline ([`scripts/fetch_prl_price.py`](scripts/fetch_prl_price.py), [`benchmarks/prl_price_30d.json`](benchmarks/prl_price_30d.json), [`patches/sparkdash-pearl/`](patches/sparkdash-pearl/)):**

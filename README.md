@@ -2,8 +2,8 @@
 
 **Mine Pearl at home on your 4× NVIDIA DGX Spark AI cluster — turning idle GPU hours into live `mainnet` V3 shares and fusing Blackwell `sm_121a` V4 FP8 Proof-of-Useful-Work (PoUW) directly into [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) TP=4 inference.**
 
-[![Version](https://img.shields.io/badge/Release-v0.5.0-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.5.0)
-[![Release Pages](https://img.shields.io/badge/Release%20Pages-v0.1.0%20%E2%86%92%20v0.5.0-34d399?style=flat-square)](docs/releases/README.md)
+[![Version](https://img.shields.io/badge/Release-v0.5.1-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.5.1)
+[![Release Pages](https://img.shields.io/badge/Release%20Pages-v0.1.0%20%E2%86%92%20v0.5.1-34d399?style=flat-square)](docs/releases/README.md)
 [![Changelog](https://img.shields.io/badge/Changelog-CHANGELOG.md-38bdf8?style=flat-square)](CHANGELOG.md)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash--1214-ffd21e?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 [![Hardware](https://img.shields.io/badge/GPU-4x%20NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76b900?style=flat-square&logo=nvidia&logoColor=white)](#verified-benchmarks--methodology)
@@ -516,9 +516,11 @@ python3 scripts/bench_economic_crossover.py --help
 
 ---
 
-## Release History (`v0.1.0` → `v0.5.0`)
+## Release History (`v0.1.0` → `v0.5.1`)
 
 Full shareable release notes with charts and traces live in the **[Release Hub (`docs/releases/README.md`)](docs/releases/README.md)** and **[`CHANGELOG.md`](CHANGELOG.md)**:
+
+- **[`v0.5.1`](docs/releases/v0.5.1.md)** — **Native Zero-Dependency Rust [`pearl-watchdog`](pearl-watchdog/)**, automated **30-day average `PRL` pricing** (`fetch_prl_price.py` + `sparkDash` UI), live `DeepSeek-V4.1-Flash` **batched-TEE `15B tok/mo` discount model** (`fetch_tee_prices.py`), and `$/hr` wait-pay + Mia `v1.7` attribution cleanup.
 
 - **[`v0.5.0`](docs/releases/v0.5.0.md)** — **Upstream Mia `v1.7` (`TP=4 lossless v19` + `ds41-fast` v0.9.0) Integration**, `grouped_pq` V4 FP8 mining hook, PR #21 `state_unspill` E8 compatibility, native `DSGB10_COPY_SAM=1`, native zero-dependency Rust [`pearl-watchdog`](pearl-watchdog/), auto-refreshed 30d avg `PRL` pricing, and 10-repeat 6-build benchmark & honesty sweep.
 - **[`v0.4.1`](docs/releases/v0.4.1.md)** — `[AI]` PearlQuant `E8-3bit + RHT` live cold SSD spill (`2.13×` smaller on disk, `328 ms` GPU reload) + standalone 128K–1M indexer microbenchmark.

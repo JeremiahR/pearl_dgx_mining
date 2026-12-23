@@ -1,15 +1,15 @@
 {
   "schema": 1,
-  "timestamp_utc": "2026-12-23T05:23:46Z",
+  "timestamp_utc": "2026-12-23T05:48:05Z",
   "kwh_rate_usd": 0.145,
   "prl_economics": {
-    "prl_30d_avg_usd": 1.610372,
+    "prl_30d_avg_usd": 1.609441,
     "prl_window_range": "2026-11-23..2026-12-23",
     "prl_day_per_tmac_s": 0.00865888,
-    "network_emac_s": 106.79,
-    "usd_day_per_tmac_s": 0.013944017903360001,
-    "usd_mo_per_tmac_s": 0.4183205371008,
-    "usd_per_tf": 8.069454805185186e-08
+    "network_emac_s": 105.09,
+    "usd_day_per_tmac_s": 0.01393595648608,
+    "usd_mo_per_tmac_s": 0.4180786945824,
+    "usd_per_tf": 8.064789633148149e-08
   },
   "catalog": {
     "tee_providers": [
@@ -71,10 +71,10 @@
         "provider": "Morph",
         "model": "deepseek/deepseek-v4.1-flash-1214:batch",
         "source": "OpenRouter",
-        "in_per_m_usd": 0.037,
-        "out_per_m_usd": 0.144,
+        "in_per_m_usd": 0.034,
+        "out_per_m_usd": 0.131,
         "cache_per_m_usd": 0.001,
-        "blended_80_20_per_m_usd": 0.0584
+        "blended_80_20_per_m_usd": 0.0534
       },
       {
         "provider": "Sail Research",
@@ -102,10 +102,10 @@
         "tag": "morph/fp8",
         "model": "deepseek/deepseek-v4.1-flash-1214",
         "source": "OpenRouter",
-        "in_per_m_usd": 0.074,
-        "out_per_m_usd": 0.287,
+        "in_per_m_usd": 0.068,
+        "out_per_m_usd": 0.261,
         "cache_per_m_usd": 0.002,
-        "blended_80_20_per_m_usd": 0.1166
+        "blended_80_20_per_m_usd": 0.1066
       },
       {
         "provider": "DeepSeek",
@@ -139,7 +139,7 @@
       ],
       "pct_off_batch_tee_input_range": [
         0.078,
-        0.156
+        0.155
       ]
     },
     "provider_utilization_models": [
@@ -154,9 +154,9 @@
             "busy_pct": 50,
             "idle_pct": 50,
             "tokens_served_m_mo": 1505.3,
-            "idle_net_usd_mo": 41.87,
+            "idle_net_usd_mo": 41.84,
             "duplex_net_usd_mo": 0.28,
-            "total_net_usd_mo": 42.16,
+            "total_net_usd_mo": 42.12,
             "idle_share_of_discount_pct": 99.3,
             "pass_through_discount_per_m_usd": 0.028,
             "batch_tee_blend_range_usd": [
@@ -165,7 +165,7 @@
             ],
             "batch_tee_discount_pct_range": [
               7.27,
-              11.67
+              11.66
             ],
             "bulk_15b_mo": {
               "tokens_m": 15000,
@@ -174,18 +174,18 @@
                 3600.0,
                 5775.0
               ],
-              "idle_net_usd_mo": 417.27,
+              "idle_net_usd_mo": 416.96,
               "duplex_net_usd_mo": 2.8,
-              "total_rebate_usd_mo": 420.07
+              "total_rebate_usd_mo": 419.76
             }
           },
           {
             "busy_pct": 70,
             "idle_pct": 30,
             "tokens_served_m_mo": 2107.4,
-            "idle_net_usd_mo": 25.12,
+            "idle_net_usd_mo": 25.11,
             "duplex_net_usd_mo": 0.39,
-            "total_net_usd_mo": 25.52,
+            "total_net_usd_mo": 25.5,
             "idle_share_of_discount_pct": 98.5,
             "pass_through_discount_per_m_usd": 0.0121,
             "batch_tee_blend_range_usd": [
@@ -193,8 +193,8 @@
               0.385
             ],
             "batch_tee_discount_pct_range": [
-              3.15,
-              5.05
+              3.14,
+              5.04
             ],
             "bulk_15b_mo": {
               "tokens_m": 15000,
@@ -203,9 +203,9 @@
                 3600.0,
                 5775.0
               ],
-              "idle_net_usd_mo": 178.83,
+              "idle_net_usd_mo": 178.7,
               "duplex_net_usd_mo": 2.8,
-              "total_rebate_usd_mo": 181.63
+              "total_rebate_usd_mo": 181.5
             }
           },
           {
@@ -214,7 +214,7 @@
             "tokens_served_m_mo": 2709.5,
             "idle_net_usd_mo": 8.37,
             "duplex_net_usd_mo": 0.51,
-            "total_net_usd_mo": 8.88,
+            "total_net_usd_mo": 8.87,
             "idle_share_of_discount_pct": 94.3,
             "pass_through_discount_per_m_usd": 0.0033,
             "batch_tee_blend_range_usd": [
@@ -223,7 +223,7 @@
             ],
             "batch_tee_discount_pct_range": [
               0.85,
-              1.37
+              1.36
             ],
             "bulk_15b_mo": {
               "tokens_m": 15000,
@@ -232,9 +232,9 @@
                 3600.0,
                 5775.0
               ],
-              "idle_net_usd_mo": 46.36,
+              "idle_net_usd_mo": 46.33,
               "duplex_net_usd_mo": 2.8,
-              "total_rebate_usd_mo": 49.16
+              "total_rebate_usd_mo": 49.13
             }
           }
         ]
@@ -250,9 +250,9 @@
             "busy_pct": 50,
             "idle_pct": 50,
             "tokens_served_m_mo": 4656.1,
-            "idle_net_usd_mo": 41.87,
+            "idle_net_usd_mo": 41.84,
             "duplex_net_usd_mo": 1.03,
-            "total_net_usd_mo": 42.91,
+            "total_net_usd_mo": 42.87,
             "idle_share_of_discount_pct": 97.6,
             "pass_through_discount_per_m_usd": 0.0092,
             "batch_tee_blend_range_usd": [
@@ -270,18 +270,18 @@
                 2587.5,
                 4819.5
               ],
-              "idle_net_usd_mo": 134.9,
-              "duplex_net_usd_mo": 3.33,
-              "total_rebate_usd_mo": 138.23
+              "idle_net_usd_mo": 134.8,
+              "duplex_net_usd_mo": 3.32,
+              "total_rebate_usd_mo": 138.12
             }
           },
           {
             "busy_pct": 70,
             "idle_pct": 30,
             "tokens_served_m_mo": 6518.5,
-            "idle_net_usd_mo": 25.12,
-            "duplex_net_usd_mo": 1.45,
-            "total_net_usd_mo": 26.57,
+            "idle_net_usd_mo": 25.11,
+            "duplex_net_usd_mo": 1.44,
+            "total_net_usd_mo": 26.55,
             "idle_share_of_discount_pct": 94.6,
             "pass_through_discount_per_m_usd": 0.0041,
             "batch_tee_blend_range_usd": [
@@ -299,9 +299,9 @@
                 2587.5,
                 4819.5
               ],
-              "idle_net_usd_mo": 57.82,
-              "duplex_net_usd_mo": 3.33,
-              "total_rebate_usd_mo": 61.14
+              "idle_net_usd_mo": 57.77,
+              "duplex_net_usd_mo": 3.32,
+              "total_rebate_usd_mo": 61.1
             }
           },
           {
@@ -328,9 +328,9 @@
                 2587.5,
                 4819.5
               ],
-              "idle_net_usd_mo": 14.99,
-              "duplex_net_usd_mo": 3.33,
-              "total_rebate_usd_mo": 18.32
+              "idle_net_usd_mo": 14.98,
+              "duplex_net_usd_mo": 3.32,
+              "total_rebate_usd_mo": 18.3
             }
           }
         ]
