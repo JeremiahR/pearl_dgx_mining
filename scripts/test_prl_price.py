@@ -188,6 +188,86 @@ class TestFetchPrlPrice(unittest.TestCase):
             self.assertEqual(FPP.main(["--self-test"]), 0)
         self.assertIn("OK", buf.getvalue())
 
+    def test_duplex_margin_and_exact_workload_math(self):
+        # Exact numbers from benchmarks/prl_price_30d.json snapshot
+        net = {"prl_per_day_per_tmac": 0.0087986}
+        wl = FPP.compute_workload_estimates(net, 1.609441, kwh_rate=0.145)
+        self.assertIsNotNone(wl)
+        assert wl is not None
+        prl_per_tf = 0.0087986 / 172800.0
+        expected_prl_1m = prl_per_tf * 1_000_000.0
+        expected_usd_1m = expected_prl_1m * 1.609441
+        expected_elec_1m = (1_000_000.0 * 0.447 / 3_600_000.0) * 0.145
+        expected_net_1m = expected_usd_1m - expected_elec_1m
+        expected_margin = (expected_net_1m / expected_usd_1m) * 100.0
+
+        self.assertAlmostEqual(wl["prl_per_1m_tf"], expected_prl_1m, places=6)
+        self.assertAlmostEqual(wl["usd_per_1m_tf"], expected_usd_1m, places=6)
+        self.assertAlmostEqual(wl["duplex_elec_usd_per_1m_tf"], expected_elec_1m, places=6)
+        self.assertAlmostEqual(wl["duplex_net_usd_per_1m_tf"], expected_net_1m, places=6)
+        self.assertAlmostEqual(wl["duplex_margin_pct"], 78.03, places=2)
+        self.assertAlmostEqual(wl["duplex_margin_pct"], expected_margin, places=2)
+        self.assertAlmostEqual(wl["est_64k_236tf_per_1k_reqs_usd"], 0.0193, places=4)
+        self.assertAlmostEqual(wl["est_92k_346tf_per_1k_reqs_usd"], 0.0284, places=4)
+        self.assertAlmostEqual(wl["est_256k_1005tf_per_1k_reqs_usd"], 0.0824, places=4)
+        self.assertAlmostEqual(wl["est_44tfs_monthly_gross_usd"], 9.35, places=2)
+        self.assertAlmostEqual(wl["est_260tmac_18h_monthly_gross_usd"], 82.84, places=2)
+        self.assertAlmostEqual(wl["est_260tmac_24h_monthly_gross_usd"], 110.45, places=2)
+
+        # Missing prl_per_day_per_tmac (e.g. typo key prl_per_day_per_tmac_s) must return None, not fallback
+        self.assertIsNone(FPP.compute_workload_estimates({"prl_per_day_per_tmac_s": 0.0087986}, 1.609441))
+
+        with self.assertRaises(ValueError):
+            FPP.compute_workload_estimates(net, 1.609441, kwh_rate=-0.01)
+
+    def test_committed_prl_price_30d_json_key_and_math_contract(self):
+        prl_json = Path(__file__).resolve().parent.parent / "benchmarks" / "prl_price_30d.json"
+        if not prl_json.exists():
+            self.skipTest("benchmarks/prl_price_30d.json not present")
+        doc = json.loads(prl_json.read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertEqual(doc["basis"], "30d_avg")
+        self.assertAlmostEqual(doc["active_price_usd"], doc["price_30d"]["avg_usd"], places=6)
+        # Recompute network yield from raw network_hashrate_mac_s and block_reward_prl
+        net = doc["network"]
+        recomp = FPP.parse_peryn_live(
+            {
+                "pool": {
+                    "networkHashrate": net["network_hashrate_mac_s"],
+                    "blockRewardPrl": net["block_reward_prl"],
+                    "networkHeight": net["network_height"],
+                }
+            },
+            active_price_usd=doc["active_price_usd"],
+        )
+        self.assertAlmostEqual(net["prl_per_day_per_tmac"], recomp["prl_per_day_per_tmac"], places=8)
+        self.assertAlmostEqual(net["usd_per_day_per_tmac"], recomp["usd_per_day_per_tmac"], places=8)
+        recomp_wl = FPP.compute_workload_estimates(net, doc["active_price_usd"])
+        assert recomp_wl is not None
+        for key in (
+            "prl_per_1m_tf",
+            "usd_per_1m_tf",
+            "est_64k_236tf_per_1k_reqs_usd",
+            "est_92k_346tf_per_1k_reqs_usd",
+            "est_256k_1005tf_per_1k_reqs_usd",
+            "est_44tfs_monthly_gross_usd",
+            "est_260tmac_18h_monthly_gross_usd",
+            "est_260tmac_24h_monthly_gross_usd",
+        ):
+            self.assertAlmostEqual(doc["workload_estimates"][key], recomp_wl[key], places=6, msg=f"mismatch on {key}")
+
+    def test_parsers_reject_missing_or_invalid_required_fields(self):
+        with self.assertRaises(ValueError):
+            FPP.parse_peryn_live({"pool": {"blockRewardPrl": 2000.0}})
+        with self.assertRaises(ValueError):
+            FPP.parse_peryn_live({"pool": {"networkHashrate": 0, "blockRewardPrl": 2000.0}})
+        with self.assertRaises(ValueError):
+            FPP.parse_peryn_live({"pool": {"networkHashrate": "bad", "blockRewardPrl": 2000.0}})
+        with self.assertRaises(ValueError):
+            FPP.parse_cmc_lite({"data": {"id": 41876, "statistics": {"price": 0}}})
+        with self.assertRaises(ValueError):
+            FPP.parse_coinbase_spot({"data": {"amount": "-1.0"}})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -275,19 +275,43 @@ export function parseCoinGecko30dChart(payload) {
 function loadPersisted30dPrice() {
   const raw = readJsonSafe(PRICE_30D_CACHE_PATH);
   if (!raw || typeof raw !== "object") return null;
-  const avg = Number(raw.avgUsd);
+  // Support both sparkDash's camelCase cache and scripts/fetch_prl_price.py's schema_version=1 snapshot
+  const p30 = raw.price_30d && typeof raw.price_30d === "object" ? raw.price_30d : null;
+  const avg = Number(raw.avgUsd ?? p30?.avg_usd);
   if (!Number.isFinite(avg) || avg <= 0) return null;
+  const optNum = (a, b) => {
+    const v = a ?? b;
+    const n = Number(v);
+    return v !== undefined && v !== null && Number.isFinite(n) ? n : null;
+  };
+  const winRangeRaw = raw.windowRange ?? p30?.window_range;
+  const startDate = p30?.start_date;
+  const endDate = p30?.end_date;
+  const windowRange =
+    typeof winRangeRaw === "string" && winRangeRaw
+      ? winRangeRaw
+      : typeof startDate === "string" && startDate && typeof endDate === "string" && endDate
+        ? `${startDate}..${endDate}`
+        : null;
+  const sourceRaw = raw.source ?? p30?.source;
+  const fetchedAtRaw =
+    raw.fetchedAt !== undefined && raw.fetchedAt !== null
+      ? Number(raw.fetchedAt)
+      : raw.fetched_at_ts !== undefined && raw.fetched_at_ts !== null
+        ? Number(raw.fetched_at_ts) * 1000
+        : 0;
+  const cmcIdRaw = Number(raw.cmcId ?? p30?.cmc_id);
   return {
     avgUsd: avg,
-    medianUsd: Number.isFinite(Number(raw.medianUsd)) ? Number(raw.medianUsd) : null,
-    minUsd: Number.isFinite(Number(raw.minUsd)) ? Number(raw.minUsd) : null,
-    maxUsd: Number.isFinite(Number(raw.maxUsd)) ? Number(raw.maxUsd) : null,
-    samples: Number.isFinite(Number(raw.samples)) ? Number(raw.samples) : null,
-    windowDays: Number.isFinite(Number(raw.windowDays)) ? Number(raw.windowDays) : 30,
-    windowRange: typeof raw.windowRange === "string" && raw.windowRange ? raw.windowRange : null,
-    source: typeof raw.source === "string" && raw.source ? raw.source : "CoinMarketCap (30d avg)",
-    fetchedAt: Number.isFinite(Number(raw.fetchedAt)) ? Number(raw.fetchedAt) : 0,
-    cmcId: Number.isFinite(Number(raw.cmcId)) && Number(raw.cmcId) > 0 ? Number(raw.cmcId) : DEFAULT_CMC_ID,
+    medianUsd: optNum(raw.medianUsd, p30?.median_usd),
+    minUsd: optNum(raw.minUsd, p30?.min_usd),
+    maxUsd: optNum(raw.maxUsd, p30?.max_usd),
+    samples: optNum(raw.samples, p30?.samples),
+    windowDays: optNum(raw.windowDays, p30?.window_days) ?? 30,
+    windowRange,
+    source: typeof sourceRaw === "string" && sourceRaw ? sourceRaw : "CoinMarketCap (30d avg)",
+    fetchedAt: Number.isFinite(fetchedAtRaw) ? fetchedAtRaw : 0,
+    cmcId: Number.isFinite(cmcIdRaw) && cmcIdRaw > 0 ? cmcIdRaw : DEFAULT_CMC_ID,
   };
 }
 
@@ -301,6 +325,7 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
   let prevLiveIdleIters = null;
   let lastInferActivityTs = 0;
   let lastIdleActivityTs = 0;
+  let lastSparkCount = 4;
 
   // Current in-progress 5-minute accumulator
   let bucket = {
@@ -555,6 +580,7 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
   function collectFleetGpuPower() {
     let totalW = 0;
     let count = 0;
+    let maxTempC = 0;
     const nodes = [];
     if (monitors && typeof monitors.values === "function") {
       for (const m of monitors.values()) {
@@ -572,12 +598,17 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
             totalW += w;
             count += 1;
           }
+          const tC = Number(gpu?.temperature);
+          const tempRounded = Number.isFinite(tC) ? Math.round(tC * 10) / 10 : null;
+          if (tempRounded !== null && tempRounded > maxTempC) {
+            maxTempC = tempRounded;
+          }
           nodes.push({
             id: snap.id,
             name: snap.name || snap.id,
             online: Boolean(snap.online),
             powerW: Number.isFinite(w) ? Math.round(w * 100) / 100 : null,
-            tempC: Number.isFinite(Number(gpu?.temperature)) ? Math.round(Number(gpu.temperature) * 10) / 10 : null,
+            tempC: tempRounded,
             utilPct: Number.isFinite(Number(gpu?.usage)) ? Math.round(Number(gpu.usage)) : null,
           });
         } catch {
@@ -585,7 +616,7 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
         }
       }
     }
-    return { totalW: Math.round(totalW * 10) / 10, count, nodes };
+    return { totalW: Math.round(totalW * 10) / 10, count, nodes, maxTempC };
   }
 
   function resolveKwhPrice() {
@@ -838,6 +869,7 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
     prevLiveIdleIters = rawIdleIters;
 
     const sparkCount = st.config.sparkCount || 4;
+    lastSparkCount = sparkCount;
     const idleFloorW = sparkCount * IDLE_BASE_W_PER_SPARK;
     // When inference preempts idle mining, attribute only idle floor W (not LLM prefill W) to idle bucket
     const bucketPowerW = st.inferringNow ? Math.min(st.power.clusterGpuW, idleFloorW) : st.power.clusterGpuW;
@@ -910,6 +942,7 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
     const profDef = IDLE_PROFILES[activeProfile] || IDLE_PROFILES.med;
 
     const sparkCount = fleet.count || 4;
+    lastSparkCount = sparkCount;
     const nowMs = Date.now();
     const rawIdleIters = Number(rank0?.idle_iters || 0);
     const rawInferCalls = Number(rank0?.infer_calls || 0) * sparkCount;
@@ -1140,7 +1173,10 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
             ? (idlePowerPct <= 0 ? "idle_off" : "manual")
             : String(wd?.thermal_state || (idlePowerPct <= 0 ? "idle_off" : "locked")),
         hottestSpark: String(wd?.hottest_spark || ""),
-        hottestTempC: Number(wd?.hottest_temp_c ?? fleet.maxTempC ?? 0),
+        hottestTempC:
+          wdFresh && Number.isFinite(Number(wd?.hottest_temp_c)) && Number(wd.hottest_temp_c) > 0
+            ? Number(wd.hottest_temp_c)
+            : Math.round(maxTempC * 10) / 10,
         thermalBackoffs: Number(wd?.thermal_adjustments ?? wd?.thermal_backoffs ?? 0),
         gatewayRestarts: Number(wd?.gateway_restarts ?? 0),
         lastAction: String(wd?.last_action || ""),
@@ -1241,11 +1277,11 @@ export function createPearlMiningService({ monitors, getSettings, fetchImpl } = 
     writeIdleProfile,
     recordSample,
     flushNow() {
-      flushCurrentBucket(4, bucket.startTs, true);
+      flushCurrentBucket(lastSparkCount, bucket.startTs, true);
     },
     stop() {
       clearInterval(sampleTimer);
-      flushCurrentBucket(4, bucket.startTs, true);
+      flushCurrentBucket(lastSparkCount, bucket.startTs, true);
     },
   };
 }

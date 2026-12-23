@@ -107,5 +107,5 @@
   <text x="831.4" y="433" class="mono" font-size="10" font-weight="700" fill="#fdba74" text-anchor="end">-4.3%</text>
   <rect x="868.0" y="436" width="166.2" height="8.5" rx="2" fill="url(#emGrad)"/>
   <text x="1039.2" y="444" class="mono" font-size="10" font-weight="700" fill="#34d399" text-anchor="start">+22.5%</text>
-  <text x="44" y="502" class="sans" font-size="11.5" fill="#64748b">Source: benchmarks/goal10_6way_report.md (300 audited cold requests) · Full explanation: docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md</text>
+  <text x="44" y="502" class="sans" font-size="11.5" fill="#64748b">Source: benchmarks/goal10_modeA_*.json (scripts/gen_release_charts.py) · Audit: docs/GEMINIS_HONEST_LOOK_AT_PEARL_OVERHEAD.md</text>
 </svg>

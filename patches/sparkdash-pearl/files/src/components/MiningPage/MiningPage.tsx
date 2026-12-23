@@ -549,7 +549,7 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
           </div>
 
           {status?.watchdog?.online ? (
-            <div className={`pm-wd-bar pm-wd-bar--${status.watchdog.thermalState === "cooling" || status.watchdog.thermalState === "critical_cutoff" ? "warn" : "ok"}`}>
+            <div className={`pm-wd-bar pm-wd-bar--${status.watchdog.thermalState === "cooling" || status.watchdog.thermalState === "critical_cutoff" || status.watchdog.thermalState === "mem_guard" ? "warn" : "ok"}`}>
               <span>
                 <b>Thermal Controller</b>:{" "}
                 {status.watchdog.mode === "manual"
@@ -558,6 +558,8 @@ export function MiningPage({ sparks, settings, onSelectSpark }: MiningPageProps)
                     ? `Idle mining off · hottest ${status.watchdog.hottestSpark} ${status.watchdog.hottestTempC.toFixed(1)}°C`
                     : status.watchdog.thermalState === "critical_cutoff"
                       ? `Critical cutoff on ${status.watchdog.hottestSpark} (${status.watchdog.hottestTempC.toFixed(1)}°C) → 0%`
+                      : status.watchdog.thermalState === "mem_guard"
+                        ? `Memory guard active → 0% · hottest ${status.watchdog.hottestSpark} ${status.watchdog.hottestTempC.toFixed(1)}°C`
                       : status.watchdog.thermalState === "infer_yield"
                         ? `Yielded to LLM inference (holding ${status.watchdog.effectiveIdlePct}% ready) · hottest ${status.watchdog.hottestSpark} ${status.watchdog.hottestTempC.toFixed(1)}°C`
                         : status.watchdog.thermalState === "post_infer_cool" || status.watchdog.thermalState === "cooling_hold"

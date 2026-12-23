@@ -490,3 +490,127 @@ test("30d price falls back to CoinGecko when CMC chart fails, and to live spot w
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("watchdog status key contract, live fleet maxTempC fallback, and actual sparkCount flush", async () => {
+  const { tmpDir, confPath, histPath, monitors } = setupFixture({ tmac: 50.0 });
+  const cachePath = path.join(tmpDir, "prl_price_30d.json");
+  // Write a canonical scripts/fetch_prl_price.py schema_version=1 snapshot (snake_case)
+  fs.writeFileSync(
+    cachePath,
+    JSON.stringify({
+      schema_version: 1,
+      fetched_at_ts: Math.floor(Date.now() / 1000),
+      basis: "30d_avg",
+      active_price_usd: 1.609441,
+      price_30d: {
+        avg_usd: 1.609441,
+        median_usd: 1.586539,
+        min_usd: 1.297495,
+        max_usd: 2.481643,
+        samples: 701,
+        window_days: 30,
+        start_date: "2026-11-23",
+        end_date: "2026-12-23",
+        window_range: "2026-11-23..2026-12-23",
+        source: "CoinMarketCap (detail/chart range=1M)",
+        cmc_id: 41876,
+      },
+    }),
+    "utf8"
+  );
+
+  process.env.PEARL_RUN_DIR = tmpDir;
+  process.env.PEARL_CONF_PATH = confPath;
+  process.env.PEARL_HISTORY_PATH = histPath;
+  process.env.PEARL_PRICE_CACHE_PATH = cachePath;
+  process.env.PEARL_DISABLE_MARKET_FETCH = "1";
+
+  const fakeFetch = (url) => {
+    if (url.includes("peryn.ai/api/live")) {
+      return makeJsonResponse({
+        pool: {
+          networkHashrate: 1.05091777245325e20,
+          blockRewardPrl: 2076.2053,
+          shareOfNetwork: 0.170792,
+          networkHeight: 160747,
+        },
+      });
+    }
+    return makeJsonResponse({}, false, 404);
+  };
+
+  const { createPearlMiningService } = await import(`../pearlMining.js?t=10-${Date.now()}`);
+  const svc = createPearlMiningService({
+    monitors,
+    getSettings: () => ({ energyPricePerKwh: 0.145, energyCurrency: "$" }),
+    fetchImpl: fakeFetch,
+  });
+  try {
+    // Without watchdog file, hottestTempC must fall back to live fleet maxTempC (64.0C), NOT 0
+    const stNoWd = svc.buildStatus();
+    assert.equal(stNoWd.watchdog.online, false);
+    assert.equal(stNoWd.watchdog.hottestTempC, 64.0);
+    // Loaded fetch_prl_price.py schema_version=1 snapshot cleanly
+    assert.equal(stNoWd.market.prlPrice30dAvgUsd, 1.609441);
+    assert.equal(stNoWd.market.prlPriceWindowRange, "2026-11-23..2026-12-23");
+    assert.equal(stNoWd.market.prlPriceBasis, "30d_avg");
+
+    // Refresh Peryn live stats and verify exact yield & electricity math matches fetch_prl_price.py
+    await svc.refreshMarket(true);
+    const stLive = svc.buildStatus();
+    assert.ok(Math.abs(stLive.market.prlPerDayPerTmac - 0.0087986) < 1e-7);
+    // 2 Sparks * 50 T-MAC/s = 100 T-MAC/s -> 0.87986 PRL/day -> $1.416083/day gross
+    // 110W - 2*12.5W = 85W incremental -> 2.04 kWh/day * $0.145 = $0.2958/day elec
+    assert.ok(Math.abs(stLive.earnings.prlPerDay - 0.87986) < 1e-5);
+    assert.ok(Math.abs(stLive.earnings.usdPerDay - 1.416083) < 1e-4);
+    assert.ok(Math.abs(stLive.earnings.powerCostPerDay - 0.2958) < 1e-4);
+    assert.ok(Math.abs(stLive.earnings.netUsdPerDay - (1.416083 - 0.2958)) < 1e-4);
+
+    // Flush bucket via flushNow() and verify persisted powerCostPerDay uses actual 2 Sparks (not hardcoded 4!)
+    svc.recordSample(stLive);
+    svc.flushNow();
+    const saved = JSON.parse(fs.readFileSync(histPath, "utf8"));
+    assert.equal(saved.length, 1);
+    assert.ok(Math.abs(saved[0].powerCostPerDay - 0.296) < 0.002, `expected 2-spark powerCostPerDay ~0.296, got ${saved[0].powerCostPerDay}`);
+
+    // Now write a live pearl_watchdog_status.json matching scripts/pearl-watchdog.py schema
+    const nowS = Math.floor(Date.now() / 1000);
+    fs.writeFileSync(
+      path.join(tmpDir, "pearl_watchdog_status.json"),
+      JSON.stringify({
+        ts: nowS,
+        mode: "thermal",
+        profile: "med",
+        recommended_profile: "med",
+        target_temp_c: 70.0,
+        warn_temp_c: 70.0,
+        crit_temp_c: 80.0,
+        max_pct: 85,
+        target_idle_pct: 45,
+        effective_idle_pct: 52,
+        thermal_state: "cooling",
+        infer_active: false,
+        hottest_spark: "spark-2",
+        hottest_temp_c: 71.4,
+        thermal_adjustments: 3,
+        thermal_backoffs: 3,
+        gateway_restarts: 1,
+        last_action: "cooling -5% -> 52%",
+      }),
+      "utf8"
+    );
+    const stWd = svc.buildStatus();
+    assert.equal(stWd.watchdog.online, true);
+    assert.equal(stWd.watchdog.thermalState, "cooling");
+    assert.equal(stWd.watchdog.hottestSpark, "spark-2");
+    assert.equal(stWd.watchdog.hottestTempC, 71.4);
+    assert.equal(stWd.watchdog.effectiveIdlePct, 52);
+    assert.equal(stWd.watchdog.thermalBackoffs, 3);
+    assert.equal(stWd.watchdog.gatewayRestarts, 1);
+  } finally {
+    svc.stop();
+    delete process.env.PEARL_DISABLE_MARKET_FETCH;
+    delete process.env.PEARL_PRICE_CACHE_PATH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

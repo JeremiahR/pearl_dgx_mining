@@ -45,6 +45,7 @@ DEFAULT_CMC_ID = 41876
 PEARL_BLOCK_TIME_S = 194.0  # Consensus 3m14s target block time
 BLOCKS_PER_DAY = 86400.0 / PEARL_BLOCK_TIME_S
 DEFAULT_KWH_RATE = 0.145
+DUPLEX_J_PER_TF = 0.447  # Measured 36-trial 2x2 factorial marginal duplex energy (e2e_economic_crossover_v02.json)
 IDLE_BASE_W_PER_SPARK = 12.5
 DEFAULT_SPARK_COUNT = 4
 
@@ -152,7 +153,14 @@ def parse_cmc_lite(payload: Any) -> dict[str, Any]:
         raise ValueError("CMC lite payload missing 'data' object")
 
     raw_id = data.get("id")
-    cmc_id = int(raw_id) if isinstance(raw_id, (int, float, str)) and str(raw_id).isdigit() else DEFAULT_CMC_ID
+    cmc_id = DEFAULT_CMC_ID
+    try:
+        if raw_id is not None and not isinstance(raw_id, bool):
+            parsed_id = float(raw_id)
+            if math.isfinite(parsed_id) and parsed_id > 0 and parsed_id.is_integer():
+                cmc_id = int(parsed_id)
+    except (TypeError, ValueError):
+        cmc_id = DEFAULT_CMC_ID
     stats = data.get("statistics") if isinstance(data.get("statistics"), dict) else {}
     spot = stats.get("price")
     if not _is_pos_finite(spot):
@@ -251,8 +259,13 @@ def parse_peryn_live(payload: Any, active_price_usd: float | None = None) -> dic
     if not isinstance(pool, dict):
         raise ValueError("Peryn payload missing 'pool' object")
 
-    net_hashrate = float(pool["networkHashrate"])
-    block_reward = float(pool["blockRewardPrl"])
+    if "networkHashrate" not in pool or "blockRewardPrl" not in pool:
+        raise ValueError("Peryn payload missing networkHashrate or blockRewardPrl")
+    try:
+        net_hashrate = float(pool["networkHashrate"])
+        block_reward = float(pool["blockRewardPrl"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Peryn payload has non-numeric networkHashrate or blockRewardPrl: {exc}") from exc
     if not (_is_pos_finite(net_hashrate) and _is_pos_finite(block_reward)):
         raise ValueError("Peryn payload missing valid networkHashrate or blockRewardPrl")
 
@@ -297,16 +310,22 @@ def parse_peryn_live(payload: Any, active_price_usd: float | None = None) -> dic
 def compute_workload_estimates(
     network: dict[str, Any] | None,
     active_price_usd: float | None,
+    *,
+    kwh_rate: float = DEFAULT_KWH_RATE,
 ) -> dict[str, Any] | None:
-    """Compute per-TF and per-key-workload PRL & USD gross estimates at active_price_usd.
+    """Compute per-TF and per-key-workload PRL & USD gross/net estimates at active_price_usd.
 
     Unit conversion: 1 MAC = 2 FLOPs => 1 TF = 0.5 T-MAC, 1 T-MAC/s for 1 day = 172,800 TF.
+    Marginal duplex electricity uses measured 0.447 J/TF (e2e_economic_crossover_v02.json).
     """
     if not network or not _is_pos_finite(active_price_usd):
         return None
     prl_per_day_per_tmac = network.get("prl_per_day_per_tmac")
     if not _is_pos_finite(prl_per_day_per_tmac):
         return None
+    kwh = float(kwh_rate)
+    if not math.isfinite(kwh) or kwh < 0.0:
+        raise ValueError(f"kwh_rate must be a non-negative finite number, got {kwh_rate!r}")
 
     price = float(active_price_usd)
     prl_day_tmac = float(prl_per_day_per_tmac)
@@ -314,6 +333,9 @@ def compute_workload_estimates(
     prl_per_tf = prl_per_tmac * 0.5  # 1 TF = 0.5 T-MAC
     prl_per_1m_tf = prl_per_tf * 1_000_000.0
     usd_per_1m_tf = prl_per_1m_tf * price
+    duplex_elec_usd_per_1m_tf = (1_000_000.0 * DUPLEX_J_PER_TF / 3_600_000.0) * kwh
+    duplex_net_usd_per_1m_tf = usd_per_1m_tf - duplex_elec_usd_per_1m_tf
+    duplex_margin_pct = (duplex_net_usd_per_1m_tf / usd_per_1m_tf) * 100.0 if usd_per_1m_tf > 0.0 else 0.0
 
     prl_day_tfs = prl_day_tmac * 0.5  # 1 TF/s = 0.5 T-MAC/s
     usd_day_tfs = prl_day_tfs * price
@@ -333,8 +355,13 @@ def compute_workload_estimates(
     return {
         "price_usd_used": round(price, 6),
         "flops_per_mac": 2,
+        "duplex_j_per_tf": DUPLEX_J_PER_TF,
+        "kwh_rate_usd": round(kwh, 6),
         "prl_per_1m_tf": round(prl_per_1m_tf, 6),
         "usd_per_1m_tf": round(usd_per_1m_tf, 6),
+        "duplex_elec_usd_per_1m_tf": round(duplex_elec_usd_per_1m_tf, 6),
+        "duplex_net_usd_per_1m_tf": round(duplex_net_usd_per_1m_tf, 6),
+        "duplex_margin_pct": round(duplex_margin_pct, 2),
         "prl_per_day_per_tfs": round(prl_day_tfs, 8),
         "usd_per_day_per_tfs": round(usd_day_tfs, 8),
         "est_64k_236tf_per_1k_reqs_prl": round(prl_64k_1k, 6),
@@ -357,6 +384,7 @@ def collect_prl_snapshot(
     fetcher: Callable[[str, float], Any] | None = None,
     timeout: float = 15.0,
     now_ts: int | None = None,
+    kwh_rate: float = DEFAULT_KWH_RATE,
 ) -> dict[str, Any]:
     """Fetch 30-day average PRL price, live spot price, and Peryn network stats."""
     fetch_fn = fetcher if fetcher is not None else fetch_json
@@ -427,7 +455,7 @@ def collect_prl_snapshot(
     except Exception as exc:
         errors.append(f"peryn_live: {exc}")
 
-    workload_estimates = compute_workload_estimates(network, active_price_usd)
+    workload_estimates = compute_workload_estimates(network, active_price_usd, kwh_rate=kwh_rate)
 
     return {
         "schema_version": 1,
@@ -619,6 +647,11 @@ def run_self_test() -> int:
     assert wl is not None
     expected_usd_1m_tf = (expected_prl_tmac / 172800.0) * 1_000_000.0 * 1.6
     assert abs(wl["usd_per_1m_tf"] - expected_usd_1m_tf) < 1e-5
+    expected_elec_1m_tf = (1_000_000.0 * DUPLEX_J_PER_TF / 3_600_000.0) * DEFAULT_KWH_RATE
+    expected_margin_pct = ((expected_usd_1m_tf - expected_elec_1m_tf) / expected_usd_1m_tf) * 100.0
+    assert abs(wl["duplex_elec_usd_per_1m_tf"] - expected_elec_1m_tf) < 1e-5
+    assert abs(wl["duplex_net_usd_per_1m_tf"] - (expected_usd_1m_tf - expected_elec_1m_tf)) < 1e-5
+    assert abs(wl["duplex_margin_pct"] - expected_margin_pct) < 0.02
     assert abs(wl["est_44tfs_monthly_gross_usd"] - round(22.0 * expected_prl_tmac * 30.0 * 1.6, 2)) < 1e-6
     assert abs(wl["est_260tmac_18h_monthly_gross_usd"] - round(260.0 * 0.75 * expected_prl_tmac * 30.0 * 1.6, 2)) < 1e-6
     md = render_markdown(snap)
@@ -680,7 +713,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    snapshot = collect_prl_snapshot(timeout=args.timeout)
+    snapshot = collect_prl_snapshot(timeout=args.timeout, kwh_rate=args.kwh_rate)
     if args.out is not None:
         write_json_atomic(args.out, snapshot)
 

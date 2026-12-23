@@ -13,8 +13,8 @@
 
 If you already run a 4× NVIDIA DGX Spark desk cluster for local coding and chat with `DeepSeek-V4.1-Flash-1214`, your GPUs spend most of the day waiting for your next prompt — and even during inference, they execute hundreds of TFLOPs of FP8 matrix math that can simultaneously prove useful work. **`pearl_dgx_mining`** turns that cluster into a turnkey, thermally self-managed **home AI + Pearl mining rig**:
 
-- **Live `mainnet` V3 gap-mining between prompts:** Automatically mines Pearl V3 INT7 via Peryn whenever the cluster is idle — hitting **`259.6 T-MAC/s` (`519.2 TOP/s`, `$3.63/day` / `$108.94/mo` gross 24/7, or `$81.71/mo` gross / `+$62.83/mo` net at 18h/day unused home hours)** at **`1.821 TOP/s/W`** (`75 W` sustained cap; `99.9%` accepted shares, `1,027 / 1,028`) with **`~1%` (`+6 ms`) wake-up TTFT** when a new prompt arrives *(all USD estimates use the **30-day average PRL price of `$1.61/PRL`**, `2026-11-23` → `2026-12-23`, live Peryn `106.45 E-MAC/s`, `$0.145/kWh`)*.
-- **Fused V4 FP8 inference mining (`testnet2` today, mainnet-ready):** Covers **100% of dense FP8 attention** during prefill (including Mia `v1.7` / `TP=4 lossless v19`'s new `grouped_pq` path) plus CUDA-graph-native decode PoUW — proving **`236–1,005 TF`** per 64K–256K prompt (**`~$0.019–$0.082` per 1,000 prompts**; `345.8 TF` / **`~$0.028` per 1,000** on our 92K frozen coding prompt) and **`44.1 TF/s` sustained** (`$0.31/day` / `$9.25/mo` gross, **`+$7.19/mo` net** @ `78%` electricity margin; mainnet-equiv. @ 30d avg `$1.61/PRL`), verified end-to-end with **Plonky2/Starky ZK-STARK proofs**.
+- **Live `mainnet` V3 gap-mining between prompts:** Automatically mines Pearl V3 INT7 via Peryn whenever the cluster is idle — hitting **`259.6 T-MAC/s` (`519.2 TOP/s`, `$3.68/day` / `$110.28/mo` gross 24/7, or `$82.71/mo` gross / `+$64.06/mo` net at 18h/day unused home hours)** at **`1.821 TOP/s/W`** (`75 W` sustained cap; `99.9%` accepted shares, `1,027 / 1,028`) with **`~1%` (`+6 ms`) wake-up TTFT** when a new prompt arrives *(all USD estimates use the **30-day average PRL price of `$1.61/PRL`**, `2026-11-23` → `2026-12-23`, live Peryn `105.09 E-MAC/s`, `$0.145/kWh`)*.
+- **Fused V4 FP8 inference mining (`testnet2` today, mainnet-ready):** Covers **100% of dense FP8 attention** during prefill (including Mia `v1.7` / `TP=4 lossless v19`'s new `grouped_pq` path) plus CUDA-graph-native decode PoUW — proving **`236–1,005 TF`** per 64K–256K prompt (**`~$0.019–$0.082` per 1,000 prompts**; `345.8 TF` / **`~$0.028` per 1,000** on our 92K frozen coding prompt) and **`44.1 TF/s` sustained** (`$0.31/day` / `$9.37/mo` gross, **`+$7.31/mo` net** @ `78%` electricity margin; mainnet-equiv. @ 30d avg `$1.61/PRL`), verified end-to-end with **Plonky2/Starky ZK-STARK proofs**.
 - **Measured inference mining cost (single binary, toggleable at runtime):** Multi-agent coding (`×2..×16`) is **`1.4%–3.2%` slower** than Stock Mia `v1.7`, single-stream `C=1` Prose decode drops from **`87.6 → 81.8 tok/s` (`-6.6%`, `+12 ms` TTFT)**, `4K–8K` prompts add **`+0.07 s`**, and `64K–256K` cold prompts add **`+1.05 s` to `+1.92 s`**. The patched engine adds **`0.0%` binary overhead** vs Stock Mia when toggled off (`PEARL_ENABLE=0`, 10/10 bit-exact SHA-256).
 - **Cluster upgrades over vanilla Stock Mia `v1.7` (even with mining OFF):** Bundles upstream **Mia `v1.7` (`TP=4 lossless v19`)** with uniform `2190 MHz` clocks (**`-24%` cluster power**), **`2.13×` smaller cold NVMe session spills (`E8-3bit`)**, **Tailscale SSH `LimitMEMLOCK=infinity` auto-fix**, a **native zero-dependency Rust [`pearl-watchdog`](pearl-watchdog/)** thermal/OOM daemon (`low ≤62°C`, `med ≤70°C`, `high ≤78°C`), and bundled [`sparkDash`](patches/sparkdash-pearl/) live slider + auto-refreshed 30-day average `PRL` profit dashboard. *(Note: `v0.5.0` with inference mining ON does **not** beat Stock Mia `v1.7` on raw tok/s or prefill speed — use Path 1 `PEARL_INFER_MINE=0` for zero speed loss + live `mainnet` idle mining.)*
 
@@ -23,22 +23,22 @@ If you already run a 4× NVIDIA DGX Spark desk cluster for local coding and chat
 ## Cluster Performance & Payoff at a Glance
 
 > **The Gut Takeaway — What does mining during inference actually cost the user?**
-> Single-stream `C=1` Prose decode drops from **`87.6 → 81.8 tok/s` (`-6.6%`, `+12 ms` TTFT)** — a measurable drop, though both rates remain ~10× above human reading speed (`~5–8 tok/s`). Multi-agent coding (`×2..×16`) drops **`1.4%–3.2%`** (`46.0` vs `45.4 tok/s/stream` at `×4`, `29.5` vs `30.7` at `×8`). Cold prompts add **`+0.07 s`** at `4K–8K`, **`+0.26–0.36 s`** at `16K–32K`, and **`+1.05–1.92 s`** on `64K–256K` reads (`5.76 → 6.81 s` at `64K`, `25.13 → 27.05 s` at `256K`) while proving **`236–1,005 TF`** (`~$0.019–$0.081` per 1,000 prompts, mainnet-equiv. @ `$1.61/PRL` 30d avg).
+> Single-stream `C=1` Prose decode drops from **`87.6 → 81.8 tok/s` (`-6.6%`, `+12 ms` TTFT)** — a measurable drop, though both rates remain ~10× above human reading speed (`~5–8 tok/s`). Multi-agent coding (`×2..×16`) drops **`1.4%–3.2%`** (`46.0` vs `45.4 tok/s/stream` at `×4`, `29.5` vs `30.7` at `×8`). Cold prompts add **`+0.07 s`** at `4K–8K`, **`+0.25–0.36 s`** at `16K–32K`, and **`+1.05–1.92 s`** on `64K–256K` reads (`5.76 → 6.81 s` at `64K`, `25.13 → 27.05 s` at `256K`) while proving **`236–1,005 TF`** (`~$0.019–$0.082` per 1,000 prompts, mainnet-equiv. @ `$1.61/PRL` 30d avg).
 >
-> **What that pays per hour of extra wait (`$/hr`):** Dividing USD earned by the extra seconds added works out to **`$0.05–$0.18/hr` of wait time** (`$0.047/hr` at `4K`, `$0.066/hr` at `64K`, `$0.153/hr` at `256K`, `$0.180/hr` on `92K` 10-repeat `goal10`, and `$0.244/hr` at `256K` with `PEARL_DECODE_MINE=0`). By comparison, standalone `75 W` idle V3 earns **`$0.151/hr` gross (`$0.117/hr` net)**. The takeaway is simple: **if a human is staring at the screen waiting, inference mining does not pay a human hourly wage** (use **Path 1** — `PEARL_INFER_MINE=0` for `0%` wait penalty + live `mainnet` idle mining); **for unattended agents, batch jobs, or background workloads where no human is waiting**, long-context inference PoUW matches or beats idle `$/hr` at 23% lower energy/TF.
+> **What that pays per hour of extra wait (`$/hr`):** Dividing USD earned by the extra seconds added works out to **`$0.05–$0.18/hr` of wait time** (`$0.048/hr` at `4K`, `$0.066/hr` at `64K`, `$0.155/hr` at `256K`, `$0.182/hr` on `92K` 10-repeat `goal10`, and `$0.246/hr` at `256K` with `PEARL_DECODE_MINE=0`). By comparison, standalone `75 W` idle V3 earns **`$0.153/hr` gross (`$0.119/hr` net)**. The takeaway is simple: **if a human is staring at the screen waiting, inference mining does not pay a human hourly wage** (use **Path 1** — `PEARL_INFER_MINE=0` for `0%` wait penalty + live `mainnet` idle mining); **for unattended agents, batch jobs, or background workloads where no human is waiting**, long-context inference PoUW matches or beats idle `$/hr` at 23% lower energy/TF.
 
-*All USD estimates below use the **30-day average Pearl (`PRL`) price of `$1.61/PRL`** (`$1.6104` mean across 701 hourly CoinMarketCap `id=41876` points, **`2026-11-23` → `2026-12-23`**, min `$1.30`, max `$2.48`, live spot `$1.48`), live Peryn `mainnet` (`106.45 E-MAC/s`, `2,076.32 PRL/block`, `194 s` block = `0.0086864 PRL/day` / `$0.4197/mo` per `T-MAC/s`; `$0.0810` per `1M TF`), and `$0.145/kWh` electricity. Both [`sparkDash`](patches/sparkdash-pearl/) and [`scripts/fetch_prl_price.py`](scripts/fetch_prl_price.py) refresh this 30-day average automatically.*
+*All USD estimates below use the **30-day average Pearl (`PRL`) price of `$1.61/PRL`** (`$1.6094` mean across 701 hourly CoinMarketCap `id=41876` points, **`2026-11-23` → `2026-12-23`**, min `$1.30`, max `$2.48`, live spot `$1.48`), live Peryn `mainnet` (`105.09 E-MAC/s`, `2,076.21 PRL/block`, `194 s` block = `0.0087986 PRL/day` / `$0.4248/mo` per `T-MAC/s`; `$0.0819` per `1M TF`), and `$0.145/kWh` electricity. Both [`sparkDash`](patches/sparkdash-pearl/) and [`scripts/fetch_prl_price.py`](scripts/fetch_prl_price.py) refresh this 30-day average automatically.*
 
 | Capability (4× NVIDIA DGX Spark, GB10 `sm_121a`, TP=4) | Verified Result & Concrete USD Value (`$1.61/PRL` 30d avg) | Network / Status |
 |---|---|---|
-| **Standalone Idle V3 (`75 W` TMA cap, 10-repeat)** | **`259.6 T-MAC/s`** (`519.2 TOP/s`) · **`1.821 TOP/s/W`** (`+12.6%` rate / `+14.1%` eff.) · **`$3.63/day` (`$108.94/mo` gross 24/7)** or **`+$62.83/mo` net @ 18h/day** | **Live `mainnet`** (Peryn pool, `99.9%` accepted) |
-| **Duplex Inference PoUW (`100%` dense FP8 attn)** | **`236–1,005 TF`** / 64K–256K prompt (`~$0.019–$0.081` / 1k req) · **`345.8 TF`** / 92K (`~$0.028` / 1k) · **`44.1 TF/s`** sustained (**`$0.31/day` / `+$7.40/mo` net**) | **`testnet2`** (Plonky2 ZK-STARK verified; mainnet-equiv. USD proj.) |
-| **Path 1 — Idle-Only Home Payoff (`mainnet` V3, 18h/day)** | **`+$10.74/mo`** (`low ≤62°C`) · **`+$43.13/mo`** (`med ≤70°C ★`) · **`+$62.83/mo`** (`high 75W TMA`) | **Live `mainnet` today** (`$1.61/PRL` 30d avg, `$0.145/kWh`) |
-| **Path 2 — Hybrid Payoff (`500M tok/day` + 18h idle)** | **`+$14.68/mo`** (`low`) · **`+$47.07/mo`** (`med ★`) · **`+$66.76/mo`** (`high 75W TMA`, beats uncapped `+$65.64/mo`) | V3 live + V4 mainnet-equiv. proj. (`$1.61/PRL` 30d avg) |
-| **Duplex Energy Survival vs. Standalone Idle** | **`0.447 J/TF` (`$0.349/PRL`)** duplex vs. `0.582 J/TF` (`$0.455/PRL`) idle (**23% cheaper/TF**) | 36-trial 2×2 factorial V4 FP8 crossover |
+| **Standalone Idle V3 (`75 W` TMA cap, 10-repeat)** | **`259.6 T-MAC/s`** (`519.2 TOP/s`) · **`1.821 TOP/s/W`** (`+12.6%` rate / `+14.1%` eff.) · **`$3.68/day` (`$110.28/mo` gross 24/7)** or **`+$64.06/mo` net @ 18h/day** | **Live `mainnet`** (Peryn pool, `99.9%` accepted) |
+| **Duplex Inference PoUW (`100%` dense FP8 attn)** | **`236–1,005 TF`** / 64K–256K prompt (`~$0.019–$0.082` / 1k req) · **`345.8 TF`** / 92K (`~$0.028` / 1k) · **`44.1 TF/s`** sustained (**`$0.31/day` / `+$7.31/mo` net**) | **`testnet2`** (Plonky2 ZK-STARK verified; mainnet-equiv. USD proj.) |
+| **Path 1 — Idle-Only Home Payoff (`mainnet` V3, 18h/day)** | **`+$10.90/mo`** (`low ≤62°C`) · **`+$43.88/mo`** (`med ≤70°C ★`) · **`+$64.06/mo`** (`high 75W TMA`) | **Live `mainnet` today** (`$1.61/PRL` 30d avg, `$0.145/kWh`) |
+| **Path 2 — Hybrid Payoff (`500M tok/day` + 18h idle)** | **`+$14.32/mo`** (`low`) · **`+$47.30/mo`** (`med ★`) · **`+$67.47/mo`** (`high 75W TMA`, beats uncapped `+$66.14/mo`) | V3 live + V4 mainnet-equiv. proj. (`$1.61/PRL` 30d avg) |
+| **Duplex Energy Survival vs. Standalone Idle** | **`0.447 J/TF` (`$0.354/PRL`)** duplex vs. `0.582 J/TF` (`$0.461/PRL`) idle (**23% cheaper/TF**) | 36-trial 2×2 factorial V4 FP8 crossover |
 | **Daily AI Overhead (Unconfounded `[PEARL]`, `[AI]` OFF)** | **`-6.6%`** `×1` (`87.6→81.8`) · **`-1.4% to -3.2%`** `×2..×16` · **`+0.07 s`** `4K–8K` · **`+1.05–1.92 s`** `64K–256K` | Patched binary w/ `PEARL_ENABLE=0`: `0.0%` binary tax vs Stock Mia (10/10 bit-exact) |
 | **Path 3 — Cluster & Ops Upgrades Over Stock Mia `v1.7`** | Mia `v1.7` (`v19`) · **`-24%` power** (`2190 MHz`) · **`2.13×`** SSD spill (`E8-3bit`) · Tailscale `LimitMEMLOCK` + Rust [`pearl-watchdog`](pearl-watchdog/) + [`sparkDash`](patches/sparkdash-pearl/) | **Same raw speed as Stock Mia `v1.7` when mining is OFF (`0.0%` tax); lower power & smaller NVMe spills** |
-| **Batched TEE Fee Discount (`15B tok/mo`, 70% busy)** | **`-3.1% to -5.0%`** (`-$0.0121/M`, `-$182/mo` on `80/20` batch) · **`-1.3% to -2.4%`** (`95/5`) · **`-0.08% to -0.16%`** at `100%` busy (V4 alone) | [See bulk `15B/mo` batched-TEE breakdown ↓](#4-how-much-can-inference-providers-reduce-batched-tee-fees-using-pearl-mining) |
+| **Batched TEE Fee Discount (`15B tok/mo`, 70% busy)** | **`-3.2% to -5.2%`** (`-$0.0124/M`, `-$185.29/mo` on `80/20` batch) · **`-1.3% to -2.4%`** (`95/5`) · **`-0.08% to -0.16%`** at `100%` busy (V4 alone) | [See bulk `15B/mo` batched-TEE breakdown ↓](#4-how-much-can-inference-providers-reduce-batched-tee-fees-using-pearl-mining) |
 
 ---
 
@@ -48,19 +48,19 @@ Pick the exact tradeoff that fits your desk cluster today — you can switch bet
 
 | Rollout Path | Config Toggles | AI Feel vs. Stock Mia `v1.7` | Monthly Net Yield (`$1.61/PRL` 30d avg, `$0.145/kWh`) | Best For |
 |---|---|---|---|---|
-| **Path 1 — Idle-Only Home Mining (`mainnet` V3 Today)** | `PEARL_ENABLE=1`<br>`PEARL_INFER_MINE=0`<br>`./pearl-ctl.sh profile med` | **`0.0%` inference overhead** (`+6 ms` wake-up TTFT from idle gaps) | **`+$10.74`** (`low`) · **`+$43.13`** (`med ★`) · **`+$62.83/mo`** (`high 75W`) *(live `mainnet`)* | Monetizing unused hours **today** with zero inference latency impact until V4 FP8 activates on mainnet |
-| **Path 2 — Full Hybrid / Inference PoUW (`testnet2` V4 + `mainnet` V3)** | `PEARL_ENABLE=1`<br>`PEARL_INFER_MINE=1`<br>*(opt. `PEARL_DECODE_MINE=0`)* | **`-6.6%` `×1` (`87.6→81.8`), `-1.4% to -3.2%` `×2..×16`, `+0.07 s` `4K–8K`, `+1.05–1.92 s` `64K–256K`** | **`+$14.11`** (`low`) · **`+$46.50`** (`med ★`) · **`+$66.19/mo`** (`high 75W`) *(or `+$3.36/mo` infer-only, 78% margin)* | Running V4 FP8 PoUW today (`testnet2`, mainnet-ready) at **23% lower energy/TF** (`$0.35` vs `$0.46/PRL` survival) |
+| **Path 1 — Idle-Only Home Mining (`mainnet` V3 Today)** | `PEARL_ENABLE=1`<br>`PEARL_INFER_MINE=0`<br>`./pearl-ctl.sh profile med` | **`0.0%` inference overhead** (`+6 ms` wake-up TTFT from idle gaps) | **`+$10.90`** (`low`) · **`+$43.88`** (`med ★`) · **`+$64.06/mo`** (`high 75W`) *(live `mainnet`)* | Monetizing unused hours **today** with zero inference latency impact until V4 FP8 activates on mainnet |
+| **Path 2 — Full Hybrid / Inference PoUW (`testnet2` V4 + `mainnet` V3)** | `PEARL_ENABLE=1`<br>`PEARL_INFER_MINE=1`<br>*(opt. `PEARL_DECODE_MINE=0`)* | **`-6.6%` `×1` (`87.6→81.8`), `-1.4% to -3.2%` `×2..×16`, `+0.07 s` `4K–8K`, `+1.05–1.92 s` `64K–256K`** | **`+$14.32`** (`low`) · **`+$47.30`** (`med ★`) · **`+$67.47/mo`** (`high 75W`) *(or `+$3.41/mo` infer-only, 78% margin)* | Running V4 FP8 PoUW today (`testnet2`, mainnet-ready) at **23% lower energy/TF** (`$0.35` vs `$0.46/PRL` survival) |
 | **Path 3 — Pure AI Cluster Upgrade (No Inference Mining)** | `PEARL_INFER_MINE=0` *(opt. idle)* or `PEARL_ENABLE=0` *(zero mining)* | **`0.0%` mining tax** (10/10 bit-exact SHA-256) **+ `-24%` power, `2.13×` NVMe spill, Rust watchdog** | `$0/mo` *(or Path 1 idle yield if `PEARL_ENABLE=1`)* | Operators who want a cooler, safer Mia `v1.7` cluster with `2.13×` SSD spill, Rust `pearl-watchdog` & `sparkDash` |
 
-1. **Path 1 — Mine Idly at Home Today (`mainnet` V3) Until FP8 Mainnet Activation:** Set `PEARL_INFER_MINE=0` and let your cluster automatically harvest live `mainnet` V3 shares between prompts — **`259.6 T-MAC/s` @ `75 W` cap (`1.821 TOP/s/W`, `99.9%` shares accepted, `$3.63/day` 24/7 rate)** with **`0.0%` AI inference overhead** (`+6 ms` wake-up TTFT). At realistic 18h/day unused home hours and the **30-day average PRL price (`$1.61/PRL`, `2026-11-23` → `2026-12-23`)**, that nets **`+$11/mo` (`+$10.74`, `low ≤62°C`) · `+$43/mo` (`+$43.13`, `med ≤70°C ★`) · `+$63/mo` (`+$62.83`, `high 75W`)** in live `mainnet` payouts today.
-2. **Path 2 — Mine During Inference Today (`testnet2` V4 FP8, Mainnet-Ready):** Keep `PEARL_INFER_MINE=1` on top of Path 1 (Hybrid) or standalone (`./pearl-ctl.sh profile off`). Proves **`236–1,005 TF` per 64K–256K prompt (`~$0.019–$0.082` / 1,000 prompts)** and **`44.1 TF/s` sustained (`$0.31/day` / `+$7.19/mo` net, `78%` electricity margin)** at **23% lower energy/TF than standalone idle (`0.447` vs `0.582 J/TF`)** — surviving electricity costs down to **`$0.35/PRL`** vs **`$0.46/PRL`** for idle — at a measured cost vs Stock Mia `v1.7` of **`-6.6%` `×1` decode (`87.6 → 81.8 tok/s`), `-1.4% to -3.2%` `×2..×16` decode, `+0.07 s` at `4K–8K`, and `+1.05–1.92 s` at `64K–256K`**.
+1. **Path 1 — Mine Idly at Home Today (`mainnet` V3) Until FP8 Mainnet Activation:** Set `PEARL_INFER_MINE=0` and let your cluster automatically harvest live `mainnet` V3 shares between prompts — **`259.6 T-MAC/s` @ `75 W` cap (`1.821 TOP/s/W`, `99.9%` shares accepted, `$3.68/day` 24/7 rate)** with **`0.0%` AI inference overhead** (`+6 ms` wake-up TTFT). At realistic 18h/day unused home hours and the **30-day average PRL price (`$1.61/PRL`, `2026-11-23` → `2026-12-23`)**, that nets **`+$11/mo` (`+$10.90`, `low ≤62°C`) · `+$44/mo` (`+$43.88`, `med ≤70°C ★`) · `+$64/mo` (`+$64.06`, `high 75W`)** in live `mainnet` payouts today.
+2. **Path 2 — Mine During Inference Today (`testnet2` V4 FP8, Mainnet-Ready):** Keep `PEARL_INFER_MINE=1` on top of Path 1 (Hybrid) or standalone (`./pearl-ctl.sh profile off`). Proves **`236–1,005 TF` per 64K–256K prompt (`~$0.019–$0.082` / 1,000 prompts)** and **`44.1 TF/s` sustained (`$0.31/day` / `+$7.31/mo` net, `78%` electricity margin)** at **23% lower energy/TF than standalone idle (`0.447` vs `0.582 J/TF`)** — surviving electricity costs down to **`$0.35/PRL`** vs **`$0.46/PRL`** for idle — at a measured cost vs Stock Mia `v1.7` of **`-6.6%` `×1` decode (`87.6 → 81.8 tok/s`), `-1.4% to -3.2%` `×2..×16` decode, `+0.07 s` at `4K–8K`, and `+1.05–1.92 s` at `64K–256K`**.
 3. **Path 3 — Roll This Out *Without* Inference Mining (`PEARL_INFER_MINE=0` or `PEARL_ENABLE=0`):** Matches Stock Mia `v1.7` inference speed with zero binary tax (**`0.0%` overhead, 10/10 bit-exact SHA-256**) while adding **`-24%` lower cluster power** (uniform `2190 MHz`), **`2.13×` smaller NVMe session spills (`E8-3bit`)**, **Tailscale SSH `LimitMEMLOCK=infinity` auto-fix**, the **native zero-dependency Rust [`pearl-watchdog`](pearl-watchdog/)** (`2.0 GiB` OOM guard + closed-loop `°C` thermal protection), the **[`sparkDash`](patches/sparkdash-pearl/) dashboard**, and optional live `mainnet` idle gap-mining.
 
 ---
 
 ## Home Economics: Electricity, Yield & Why Duplex Survives Lower Prices
 
-> **30-Day Average Price & Live Network Basis (`2026-12-23`):** Every USD estimate in this document uses the **30-day average Pearl (`PRL`) price of `$1.61/PRL`** (`$1.6104` mean across 701 hourly CoinMarketCap `id=41876` points from **`2026-11-23` → `2026-12-23`**, min `$1.30`, max `$2.48`, live spot `$1.48`), live Peryn `mainnet` (`106.45 E-MAC/s`, `2,076.32 PRL/block`, `194 s` block time = **`0.0086864 PRL/day per T-MAC/s`** = **`$0.01399/day`** = **`$0.4197/mo per T-MAC/s`**, or **`$0.0810` per `1M TF` / `1 ExaFLOP`**), and `$0.145/kWh` residential electricity. Both [`sparkDash`](patches/sparkdash-pearl/) and [`scripts/fetch_prl_price.py`](scripts/fetch_prl_price.py) refresh this 30-day average automatically so projections stay immune to single-hour spot volatility.
+> **30-Day Average Price & Live Network Basis (`2026-12-23`):** Every USD estimate in this document uses the **30-day average Pearl (`PRL`) price of `$1.61/PRL`** (`$1.6094` mean across 701 hourly CoinMarketCap `id=41876` points from **`2026-11-23` → `2026-12-23`**, min `$1.30`, max `$2.48`, live spot `$1.48`), live Peryn `mainnet` (`105.09 E-MAC/s`, `2,076.21 PRL/block`, `194 s` block time = **`0.0087986 PRL/day per T-MAC/s`** = **`$0.01416/day`** = **`$0.4248/mo per T-MAC/s`**, or **`$0.0819` per `1M TF` / `1 ExaFLOP`**), and `$0.145/kWh` residential electricity. Both [`sparkDash`](patches/sparkdash-pearl/) and [`scripts/fetch_prl_price.py`](scripts/fetch_prl_price.py) refresh this 30-day average automatically so projections stay immune to single-hour spot volatility.
 >
 > **Network Status Note:** Standalone idle V3 INT7 figures reflect **live Pearl `mainnet`** payouts via Peryn. All **V4 FP8 inference PoUW** dollar figures below are **mainnet-equivalent projections** — `v4-fp8` currently submits proofs to **Pearl `testnet2`** until V4 activates on mainnet.
 
@@ -68,35 +68,35 @@ Pick the exact tradeoff that fits your desk cluster today — you can switch bet
 
 ### 1. Monetizing Unused Home Hours — Idle-Only (`mainnet` Today) & Hybrid (V4 Ready)
 
-You would **never** buy 4× DGX Sparks just to mine standalone PoW: a dedicated `24/7` rig (`267.9 T-MAC/s` at `339.3 W` wall power) grosses **`$112.43/mo`** (at `$1.61/PRL` 30d avg), pays `$35.42/mo` in power (`$0.51/PRL`), and eats **`$438/mo` in hardware depreciation** (`~$16K / 3 yr`) — a **`-$361/mo` net loss**.
+You would **never** buy 4× DGX Sparks just to mine standalone PoW: a dedicated `24/7` rig (`267.9 T-MAC/s` at `339.3 W` wall power) grosses **`$113.81/mo`** (at `$1.61/PRL` 30d avg), pays `$35.42/mo` in power (`$0.50/PRL`), and eats **`$438/mo` in hardware depreciation** (`~$16K / 3 yr`) — a **`-$360/mo` net loss**.
 
 When you **already own the cluster for local AI**, hardware capex is sunk and your GPUs typically sit idle ~18 hours a day. Monetizing those unused hours turns a sunk asset into clean monthly cash flow:
 
 #### Path 1 — Idle-Only (`mainnet` V3 Today, 18h/day Unused Hours, `0.0%` AI Inference Overhead)
 
-*Measured live Peryn V3 INT7 `mainnet` payouts @ **`$1.61/PRL` (30d avg, `2026-11-23` → `2026-12-23`)**, `106.45 E-MAC/s`, `$0.145/kWh`:*
+*Measured live Peryn V3 INT7 `mainnet` payouts @ **`$1.61/PRL` (30d avg, `2026-11-23` → `2026-12-23`)**, `105.09 E-MAC/s`, `$0.145/kWh`:*
 
 | 4× Spark Idle-Only Profile (18h/day Unused) | Active Idle Rate (`24h Avg`) | Idle Power (`ΔW`) | Daily PRL | Monthly Gross (`$1.61` 30d avg) | Δ Elec (`$0.145/kWh`) | **Net Monthly** |
 |---|---:|---:|---:|---:|---:|---:|
-| **`low ≤62°C`** *(Quiet)* | `45.6 T-MAC/s` (`34.2` avg) | `96.6 W` (`+46.3 W`) | `0.297 PRL` | `$14.35/mo` | `-$3.61/mo` | **`+$10.74/mo`** (`75%`) |
-| **`med ≤70°C ★`** *(Recommended)* | `190.1 T-MAC/s` (`142.6` avg) | `263.4 W` (`+213.1 W`) | `1.239 PRL` | `$59.84/mo` | `-$16.71/mo` | **`+$43.13/mo`** (`72%`) |
-| **`high ≤78°C`** *(`75 W` TMA verified)* | **`259.6 T-MAC/s`** (`194.7` avg) | `277.7 W` (`+238 W`) | `1.691 PRL` | **`$81.71/mo`** | `-$18.88/mo` | **`+$62.83/mo`** (`77%`) |
+| **`low ≤62°C`** *(Quiet)* | `45.6 T-MAC/s` (`34.2` avg) | `96.6 W` (`+46.3 W`) | `0.301 PRL` | `$14.53/mo` | `-$3.63/mo` | **`+$10.90/mo`** (`75%`) |
+| **`med ≤70°C ★`** *(Recommended)* | `190.1 T-MAC/s` (`142.6` avg) | `263.4 W` (`+213.1 W`) | `1.254 PRL` | `$60.57/mo` | `-$16.69/mo` | **`+$43.88/mo`** (`72%`) |
+| **`high ≤78°C`** *(`75 W` TMA verified)* | **`259.6 T-MAC/s`** (`194.7` avg) | `277.7 W` (`+238.2 W`) | `1.713 PRL` | **`$82.71/mo`** | `-$18.65/mo` | **`+$64.06/mo`** (`77%`) |
 
-*(Note: At 24/7 continuous duty, `75 W` TMA `259.6 T-MAC/s` grosses **`$3.63/day` / `$108.94/mo`**; 18h/day reflects realistic home idle availability.)*
+*(Note: At 24/7 continuous duty, `75 W` TMA `259.6 T-MAC/s` grosses **`$3.68/day` / `$110.28/mo`**; 18h/day reflects realistic home idle availability, with `high` measured vs the `39.5 W` uniform `2190 MHz` quiet base in `goal10_modeB`.)*
 
 #### Path 2 — Hybrid (`500M tok/day` Inference PoUW `10.3 T-MAC/s` avg + 18h `mainnet` V3 Idle)
 
-*Inference PoUW = mainnet-equivalent projection (`testnet2` today); Idle V3 = live `mainnet`; all USD @ **`$1.61/PRL` (30d avg, `2026-11-23` → `2026-12-23`)**, `106.45 E-MAC/s`, `$0.145/kWh`:*
+*Inference PoUW = mainnet-equivalent projection (`testnet2` today); Idle V3 = live `mainnet`; all USD @ **`$1.61/PRL` (30d avg, `2026-11-23` → `2026-12-23`)**, `105.09 E-MAC/s`, `$0.145/kWh`:*
 
-| 4× Spark Hybrid Profile (`500M tok/day` + 18h Idle) | Idle Power (`ΔW` vs `50.3 W`) | 24h Avg Hashrate (Infer + Idle) | Daily PRL | Monthly Gross (`$1.61` 30d avg) | Δ Elec (`$0.145/kWh`) | **Net Monthly** |
+| 4× Spark Hybrid Profile (`500M tok/day` + 18h Idle) | Idle Power (`ΔW` vs quiet base) | 24h Avg Hashrate (Infer + Idle) | Daily PRL | Monthly Gross (`$1.61` 30d avg) | Δ Elec (`$0.145/kWh`) | **Net Monthly** |
 |---|---:|---:|---:|---:|---:|---:|
-| **`0%` Idle (Inference PoUW Only)** | `50.3 W` (`+0 W` idle, `0.447 J/TF` duplex) | `10.3 + 0.0` = **`10.3 T-MAC/s`** | `0.089 PRL` | `$4.32/mo` | `-$0.96/mo` | **`+$3.36/mo`** (`78%`) |
-| **`low ≤62°C`** *(Quiet)* | `96.6 W` (`+46.3 W` × 18h) | `10.3 + 34.2` = **`44.5 T-MAC/s`** | `0.387 PRL` | `$18.68/mo` | `-$4.57/mo` | **`+$14.11/mo`** (`76%`) |
-| **`med ≤70°C ★`** *(Recommended)* | `263.4 W` (`+213.1 W` × 18h) | `10.3 + 142.6` = **`152.9 T-MAC/s`** | `1.328 PRL` | `$64.17/mo` | `-$17.67/mo` | **`+$46.50/mo`** (`72%`) |
-| **`high ≤78°C` (`75 W` TMA Verified) ★ Max Net** | **`277.7 W`** (`+238 W` × 18h) | `10.3 + 194.7` = **`205.0 T-MAC/s`** | `1.781 PRL` | **`$86.03/mo`** | `-$19.84/mo` | **`+$66.19/mo`** (`77%`) |
-| **`100%` Uncapped (`267.9 T-MAC/s` ref)** | `339.3 W` (`+289.0 W` × 18h) | `10.3 + 200.9` = **`211.2 T-MAC/s`** | `1.835 PRL` | `$88.64/mo` | `-$23.57/mo` | **`+$65.07/mo`** (`73%`) |
+| **`0%` Idle (Inference PoUW Only)** | `50.3 W` (`+0 W` idle, `0.447 J/TF` duplex) | `10.3 + 0.0` = **`10.3 T-MAC/s`** | `0.091 PRL` | `$4.38/mo` | `-$0.96/mo` | **`+$3.41/mo`** (`78%`) |
+| **`low ≤62°C`** *(Quiet)* | `96.6 W` (`+46.3 W` × 18h) | `10.3 + 34.2` = **`44.5 T-MAC/s`** | `0.392 PRL` | `$18.90/mo` | `-$4.59/mo` | **`+$14.32/mo`** (`76%`) |
+| **`med ≤70°C ★`** *(Recommended)* | `263.4 W` (`+213.1 W` × 18h) | `10.3 + 142.6` = **`152.9 T-MAC/s`** | `1.345 PRL` | `$64.95/mo` | `-$17.65/mo` | **`+$47.30/mo`** (`73%`) |
+| **`high ≤78°C` (`75 W` TMA Verified) ★ Max Net** | **`277.7 W`** (`+238.2 W` × 18h) | `10.3 + 194.7` = **`205.0 T-MAC/s`** | `1.804 PRL` | **`$87.08/mo`** | `-$19.61/mo` | **`+$67.47/mo`** (`77%`) |
+| **`100%` Uncapped (`267.9 T-MAC/s` ref)** | `339.3 W` (`+289.0 W` × 18h) | `10.3 + 200.9` = **`211.2 T-MAC/s`** | `1.858 PRL` | `$89.73/mo` | `-$23.59/mo` | **`+$66.14/mo`** (`74%`) |
 
-> **Why `high ≤78°C` (`75 W` TMA) actually nets MORE than uncapped `100%`:** Because 3-stage SM121 TMA (`PEARL_TMA=1`) hits `259.6 T-MAC/s` at `277.7 W` instead of `267.9 T-MAC/s` at `339.3 W`, the `75 W` cap saves **`~61 W`** of wall power (`-$3.73/mo` electricity) while retaining `97%` of uncapped hashrate — netting **`+$66.19/mo` (`77%` margin)** vs **`+$65.07/mo` (`73%` margin)** uncapped! Once Pearl V4 FP8 activates on mainnet (`~295 T-MAC/s` / `590 TF/s` cluster at 100% idle), idle yield rises an additional `~10%`.
+> **Why `high ≤78°C` (`75 W` TMA) actually nets MORE than uncapped `100%`:** Because 3-stage SM121 TMA (`PEARL_TMA=1`) hits `259.6 T-MAC/s` at `277.7 W` instead of `267.9 T-MAC/s` at `339.3 W`, the `75 W` cap saves **`~62 W`** of wall power (`-$3.98/mo` Δ electricity) while retaining `97%` of uncapped hashrate — netting **`+$67.47/mo` (`77%` margin)** vs **`+$66.14/mo` (`74%` margin)** uncapped! Once Pearl V4 FP8 activates on mainnet (`~295 T-MAC/s` / `590 TF/s` cluster at 100% idle), idle yield rises an additional `~10%`.
 
 ### 2. Why Duplex PoUW Outlasts Standalone Idle as PRL Price Drops (`2×2` Crossover)
 
@@ -109,18 +109,18 @@ To measure this directly, [`scripts/bench_economic_crossover.py`](scripts/bench_
 | Workload Regime (`N=3`, `45.0 s` window) | Mode | Busy Time | Energy (`Wh` ± std) | Avg Power | Total FP8 Mined (`dup` / `idle`) | **Marginal `J / TF`** | **Breakeven PRL (`$0.145/kWh`)** | **Switch-Off Order (PRL `∞ → $0`)** |
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | **Low-Util Mixed** (`~26%` active, `c=1`, `60K→640`) | `pure_inference` | `11.9 s` | `1.015 ± 0.008` | `81.2 W` | `0.0 TF` | — | — | Baseline |
-| | **`duplex_only`** | `14.0 s` | `1.043 ± 0.010` | `83.4 W` | **`225.1 TF`** (`225` / `0`) | **`0.447 J/TF`** ✓ | **`$0.349/PRL`** ✓ | **#2 — Survives longest** |
-| | `standalone_idle_only` | `11.6 s` | `3.504 ± 0.189` | `280.3 W` | `15,387 TF` (`0` / `15,387`) | `0.582 J/TF` | `$0.455/PRL` | **#1 — Shuts off first** |
-| | `both_duplex_and_idle` | `15.1 s` | `2.365 ± 0.260` | `189.2 W` | `7,338 TF` (`225` / `7,113`) | `0.662 J/TF` | `$0.518/PRL` | Dominated pre-`v0.3` RAM fix |
+| | **`duplex_only`** | `14.0 s` | `1.043 ± 0.010` | `83.4 W` | **`225.1 TF`** (`225` / `0`) | **`0.447 J/TF`** ✓ | **`$0.354/PRL`** ✓ | **#2 — Survives longest** |
+| | `standalone_idle_only` | `11.6 s` | `3.504 ± 0.189` | `280.3 W` | `15,387 TF` (`0` / `15,387`) | `0.582 J/TF` | `$0.461/PRL` | **#1 — Shuts off first** |
+| | `both_duplex_and_idle` | `15.1 s` | `2.365 ± 0.260` | `189.2 W` | `7,338 TF` (`225` / `7,113`) | `0.662 J/TF` | `$0.524/PRL` | Dominated pre-`v0.3` RAM fix |
 | **High-Util Prefill** (`~67%` active, `c=4`, `347K→128`) | `pure_inference` | `30.1 s` | `2.244 ± 0.004` | `179.5 W` | `0.0 TF` | — | — | Baseline |
-| | `duplex_only` | `41.3 s` | `2.434 ± 0.017` | `194.7 W` | `1,294.2 TF` (`1,294` / `0`) | **`0.529 J/TF`** | **`$0.414/PRL`** | **Exact tie** (`512`-row chunks) |
-| | **`standalone_idle_only`** | `29.9 s` | `3.460 ± 0.009` | `276.8 W` | **`8,290.3 TF`** (`0` / `8,290`) | **`0.528 J/TF`** | **`$0.413/PRL`** | **Exact tie** (`3.8×` more TF at high PRL) |
+| | `duplex_only` | `41.3 s` | `2.434 ± 0.017` | `194.7 W` | `1,294.2 TF` (`1,294` / `0`) | **`0.529 J/TF`** | **`$0.419/PRL`** | **Exact tie** (`512`-row chunks) |
+| | **`standalone_idle_only`** | `29.9 s` | `3.460 ± 0.009` | `276.8 W` | **`8,290.3 TF`** (`0` / `8,290`) | **`0.528 J/TF`** | **`$0.418/PRL`** | **Exact tie** (`3.8×` more TF at high PRL) |
 | **High-Util Mixed** (`~81%` active, `c=4` dec, `96K→2048`) | `pure_inference` | `36.6 s` | `1.790 ± 0.010` | `143.2 W` | `0.0 TF` | — | — | Baseline |
-| | `duplex_only` *(pre-`v0.3`)* | `47.9 s` | `1.888 ± 0.097` | `139.0 W` | `361.2 TF` (`361` / `0`) | `0.982 J/TF` | `$0.768/PRL` | **#1 — Motivated `PEARL_DECODE_MAX_M=12`** |
-| | **`standalone_idle_only`** | `36.5 s` | `2.423 ± 0.070` | `193.9 W` | **`4,383.4 TF`** (`0` / `4,383`) | **`0.520 J/TF`** ✓ | **`$0.407/PRL`** ✓ | **#2 — Survives longest** |
+| | `duplex_only` *(pre-`v0.3`)* | `47.9 s` | `1.888 ± 0.097` | `139.0 W` | `361.2 TF` (`361` / `0`) | `0.982 J/TF` | `$0.777/PRL` | **#1 — Motivated `PEARL_DECODE_MAX_M=12`** |
+| | **`standalone_idle_only`** | `36.5 s` | `2.423 ± 0.070` | `193.9 W` | **`4,383.4 TF`** (`0` / `4,383`) | **`0.520 J/TF`** ✓ | **`$0.412/PRL`** ✓ | **#2 — Survives longest** |
 
 **What the crossover experiment proved:**
-1. **Duplex PoUW genuinely undercuts standalone idle on energy (`c=1` mixed):** Because the GPUs are already awake executing your LLM prompt, `duplex_only` costs **`0.447 J/TF` (`$0.349/PRL`)** vs. **`0.582 J/TF` (`$0.455/PRL`)** for standalone idle — **23% cheaper per TFLOP**. As `PRL` drops below `$0.455`, you turn off idle gap-mining while duplex keeps earning profitably down to `$0.35/PRL`.
+1. **Duplex PoUW genuinely undercuts standalone idle on energy (`c=1` mixed):** Because the GPUs are already awake executing your LLM prompt, `duplex_only` costs **`0.447 J/TF` (`$0.354/PRL`)** vs. **`0.582 J/TF` (`$0.461/PRL`)** for standalone idle — **23% cheaper per TFLOP**. As `PRL` drops below `$0.461`, you turn off idle gap-mining while duplex keeps earning profitably down to `$0.35/PRL`.
 2. **Latency overhead matters under concurrency (`c=4`):** The `high_util_mixed` row exposed how `v0.2` batched decode mining stretched `c=4` busy time by `+11.3 s` (`0.982 J/TF`) — which directly drove our `v0.3.0` **`PEARL_DECODE_MAX_M=12`** fix (`-10.1 s` / `-22.6%` TTLT on `c=4` mixed).
 3. **Two governing inequalities:** Duplex survives longer than standalone idle whenever $\text{J/TF}_{\text{duplex}} < \text{J/TF}_{\text{idle}} \approx 0.53\text{ J/TF}$, and `Both` beats `Standalone Idle Only` at high PRL whenever latency overhead stays below **`1.8 ms` per TFLOP mined** ($\text{TF}_{\text{duplex}} / \Delta t_{\text{busy}} > R_{\text{idle}} \approx 550\text{ TF/s}$).
 
@@ -130,11 +130,11 @@ To measure this directly, [`scripts/bench_economic_crossover.py`](scripts/bench_
 
 | Inference-Only Workload (Zero Idle Mining, 4× DGX Spark) | Avg Hashrate | Monthly Gross (`$1.61` 30d avg) | Δ Power Cost (`0.447 J/TF`) | **Net Monthly** | **Power Cost / PRL** | Margin |
 |---|---:|---:|---:|---:|---:|---:|
-| **`500M tok/day` DeepSeek-V4.1-Flash** (`25%` active, **measured rate, mainnet-equiv. proj.**) | `10.3 T-MAC/s` | `$4.32/mo` | `-$0.96/mo` | **`+$3.36/mo`** | **`$0.35/PRL`** | **78.0%** |
-| **`100%` Saturated Prefill DeepSeek-V4.1-Flash** (`44.1 TF/s` = `22.05 T-MAC/s`, **measured `goal10`**) | `22.05 T-MAC/s` | `$9.25/mo` (`$0.31/day`) | `-$2.06/mo` | **`+$7.19/mo`** | **`$0.35/PRL`** | **77.7%** |
-| **`80%` Active DeepSeek-V4.1-Flash + Future FP4/Shared PoUW** (`~85%` FLOPs, proj.) | `56.0 T-MAC/s` | `$23.50/mo` | `-$5.23/mo` | **`+$18.27/mo`** | **`$0.35/PRL`** | **77.7%** |
-| **`80%` Active Dense FP8 70B LLM** (same `v0.2+` kernels, proj.) | `106.0 T-MAC/s` | `$44.49/mo` | `-$9.89/mo` | **`+$34.60/mo`** | **`$0.35/PRL`** | **77.8%** |
-| *Reference: Dedicated `24/7` Standalone Rig (`339.3 W` wall + `$438/mo` HW)* | *`267.9 T-MAC/s`* | *`$112.43/mo`* | *`-$35.42/mo`* | ***`-$361/mo`*** *(incl. HW)* | *`$0.51/PRL`* | *negative ROI* |
+| **`500M tok/day` DeepSeek-V4.1-Flash** (`25%` active, **measured rate, mainnet-equiv. proj.**) | `10.3 T-MAC/s` | `$4.38/mo` | `-$0.96/mo` | **`+$3.41/mo`** | **`$0.35/PRL`** | **78.0%** |
+| **`100%` Saturated Prefill DeepSeek-V4.1-Flash** (`44.1 TF/s` = `22.05 T-MAC/s`, **measured `goal10`**) | `22.05 T-MAC/s` | `$9.37/mo` (`$0.31/day`) | `-$2.06/mo` | **`+$7.31/mo`** | **`$0.35/PRL`** | **78.0%** |
+| **`80%` Active DeepSeek-V4.1-Flash + Future FP4/Shared PoUW** (`~85%` FLOPs, proj.) | `56.0 T-MAC/s` | `$23.79/mo` | `-$5.23/mo` | **`+$18.56/mo`** | **`$0.35/PRL`** | **78.0%** |
+| **`80%` Active Dense FP8 70B LLM** (same `v0.2+` kernels, proj.) | `106.0 T-MAC/s` | `$45.03/mo` | `-$9.89/mo` | **`+$35.14/mo`** | **`$0.35/PRL`** | **78.0%** |
+| *Reference: Dedicated `24/7` Standalone Rig (`339.3 W` wall + `$438/mo` HW)* | *`267.9 T-MAC/s`* | *`$113.81/mo`* | *`-$35.42/mo`* | ***`-$360/mo`*** *(incl. HW)* | *`$0.50/PRL`* | *negative ROI* |
 
 <details>
 <summary>Exact DeepSeek-V4.1-Flash-1214 FLOP attribution (`100%` dense FP8 attention = `3.723 GFLOPs/tok`) &amp; historical `v0.2.0` NVML power trace</summary>
@@ -174,7 +174,7 @@ Live keyless API prices pulled via [`scripts/fetch_tee_prices.py`](scripts/fetch
 | **Chutes** (OpenRouter) | `deepseek/deepseek-v4.1-flash-1214:tee` | `$0.550` / `$1.400` | `$0.720/M` | `$0.275` / `$0.700` | `$0.360/M` |
 | **Tinfoil** (OpenRouter) | `deepseek/deepseek-v4.1-flash-1214:tee` | `$0.600` / `$1.450` | `$0.770/M` | `$0.300` / `$0.725` | `$0.385/M` |
 
-*\*No major TEE host currently sells a dedicated `:tee:batch` SKU; the batched column applies the standard 50% async batch discount (verified live on OpenRouter's non-TEE Morph `:batch` SKU at `$0.037/$0.144` vs `$0.074/$0.287` sync).*
+*\*No major TEE host currently sells a dedicated `:tee:batch` SKU; the batched column applies the standard 50% async batch discount (verified live on OpenRouter's non-TEE Morph `:batch` SKU at `$0.035/$0.133` vs `$0.069/$0.265` sync).*
 
 **Bulk `15B tok/mo` (`500M tok/day`) Pass-Through Discount by Fleet Utilization** *(grounded in measured 4× DGX Spark throughput: `11,885 tok/s` `C=8` prefill, `252 tok/s` `C=16` decode → `1,161 tok/s` blended `80/20`, `3,593 tok/s` blended `95/5`; `259.6 T-MAC/s` idle V3 @ `277.7 W`)*:
 
@@ -218,15 +218,15 @@ To judge this stack fairly, look at **both halves** of daily experience: **(A)**
 
 ### A. What Pearl Mining Costs During Inference
 
-*Unconfounded `[PEARL]` delta vs Stock Mia `v1.7` (`[AI]` boosts matched/OFF). USD equivalents use **`$1.61/PRL` (30d avg, `2026-11-23` → `2026-12-23`)**, `106.45 E-MAC/s` (`$0.0810` per `1M TF`); V4 FP8 figures are mainnet-equivalent projections, V3 idle is live `mainnet`:*
+*Unconfounded `[PEARL]` delta vs Stock Mia `v1.7` (`[AI]` boosts matched/OFF). USD equivalents use **`$1.61/PRL` (30d avg, `2026-11-23` → `2026-12-23`)**, `105.09 E-MAC/s` (`$0.0819` per `1M TF`); V4 FP8 figures are mainnet-equivalent projections, V3 idle is live `mainnet`:*
 
 | Daily Scenario | Technical / Hardware Delta (`v0.5.0` vs Stock Mia `v1.7` / `goal10`) | **User-Observable Impact** | Pearl Proved & USD Equiv. (`$1.61/PRL` 30d avg) | **Pay / Hr of Extra Wait** |
 |---|---|---|---|---:|
-| **Interactive Chat / Coding (`C=1` decode)** | `87.6 → 81.8 tok/s` (`-6.6%`, `+12 ms` TTFT on `v1.7` Prose); `+3.3%` `ms/step` on 92K code | `-5.8 tok/s` (`87.6 → 81.8 tok/s`, `+12 ms` TTFT); both stay ~10× above human reading speed (`~5–8 tok/s`) | `0.26 TF` / short reply · `345.8 TF` / 92K prompt (**`~$0.028` / 1k prompts**, `~$0.84/mo` @ 1k/day) | **`$0.180/hr`** *(92K prefill)* |
-| **Multi-Agent Coding (`C=2` to `C=16`)** | `-1.4%` to `-3.2%` aggregate decode (`×4`: `168.3 → 165.9`, `×8`: `217.0 → 212.6`, `×16`: `260.3 → 252.0`); `~0.0%` on `c8_distinct_code` | `-0.5 to -1.2 tok/s` per stream (`46.0` vs `45.4` at `×4`, `29.5` vs `30.7` at `×8`) | `0.38–0.87 TF` / short wave · `44.1 TF/s` sustained on `C=8` prefill (**`$0.31/day` / `+$7.19/mo` net**) | **`$0.25/hr`** *(`C=8` prefill)* |
-| **Short-to-Medium Context (`4K–32K` cold)** | `+67 ms` (`4K`), `+71 ms` (`8K`), `+0.26 s` (`16K`), `+0.36 s` (`32K`) | `+0.07 s` at `4K–8K`; `+0.26–0.36 s` at `16K–32K` | `10.9–127.2 TF` / prompt (`~$0.0009–$0.010` / 1k prompts) | **`$0.047–$0.103/hr`** |
-| **Long Context Cold Read (`64K–256K` cold)** | `+1.05 s` (`64K`, `5.76 → 6.81 s`), `+1.26 s` (`128K`), `+1.92 s` (`256K`, `25.13 → 27.05 s`, `-7.1%`) | `+1.05 s` to `+1.92 s` added to a `6–25 s` cold read | **`236.4–1,005.3 TF`** (`1.005 PF` at 256K = **`~$0.019–$0.081` / 1k prompts**) | **`$0.066–$0.153/hr`** *(`$0.244/hr` w/ `DECODE_MINE=0`)* |
-| **Waking From Idle `mainnet` V3 Mining (`Mode C`)** | `+1.1%` (`+6 ms`) TTFT on `C=8` coding, `0.0%` wall time | `+6 ms` wake-up TTFT while mining `~260–283 T-MAC/s` (`mainnet`) in idle gaps | **`4,948.9 TF` / 10 s gap (`~$0.40` / 1k gaps)** · **`+$62.83/mo` net** @ 18h/day (live `mainnet`) | **`$0.151/hr` gross** *(runs while idle)* |
+| **Interactive Chat / Coding (`C=1` decode)** | `87.6 → 81.8 tok/s` (`-6.6%`, `+12 ms` TTFT on `v1.7` Prose); `+3.3%` `ms/step` on 92K code | `-5.8 tok/s` (`87.6 → 81.8 tok/s`, `+12 ms` TTFT); both stay ~10× above human reading speed (`~5–8 tok/s`) | `0.26 TF` / short reply · `345.8 TF` / 92K prompt (**`~$0.028` / 1k prompts**, `~$0.85/mo` @ 1k/day) | **`$0.182/hr`** *(92K prefill)* |
+| **Multi-Agent Coding (`C=2` to `C=16`)** | `-1.4%` to `-3.2%` aggregate decode (`×4`: `168.3 → 165.9`, `×8`: `217.0 → 212.6`, `×16`: `260.3 → 252.0`); `~0.0%` on `c8_distinct_code` | `-0.5 to -1.2 tok/s` per stream (`46.0` vs `45.4` at `×4`, `29.5` vs `30.7` at `×8`) | `0.38–0.87 TF` / short wave · `44.1 TF/s` sustained on `C=8` prefill (**`$0.31/day` / `+$7.31/mo` net**) | **`$0.26/hr`** *(`C=8` prefill)* |
+| **Short-to-Medium Context (`4K–32K` cold)** | `+67 ms` (`4K`), `+71 ms` (`8K`), `+0.25 s` (`16K`), `+0.36 s` (`32K`) | `+0.07 s` at `4K–8K`; `+0.25–0.36 s` at `16K–32K` | `10.9–127.2 TF` / prompt (`~$0.0009–$0.010` / 1k prompts) | **`$0.048–$0.105/hr`** |
+| **Long Context Cold Read (`64K–256K` cold)** | `+1.05 s` (`64K`, `5.76 → 6.81 s`), `+1.26 s` (`128K`), `+1.92 s` (`256K`, `25.13 → 27.05 s`, `-7.1%`) | `+1.05 s` to `+1.92 s` added to a `6–25 s` cold read | **`236.4–1,005.3 TF`** (`1.005 PF` at 256K = **`~$0.019–$0.082` / 1k prompts**) | **`$0.066–$0.155/hr`** *(`$0.246/hr` w/ `DECODE_MINE=0`)* |
+| **Waking From Idle `mainnet` V3 Mining (`Mode C`)** | `+1.1%` (`+6 ms`) TTFT on `C=8` coding, `0.0%` wall time | `+6 ms` wake-up TTFT while mining `~260–283 T-MAC/s` (`mainnet`) in idle gaps | **`4,948.9 TF` / 10 s gap (`~$0.41` / 1k gaps)** · **`+$64.06/mo` net** @ 18h/day (live `mainnet`) | **`$0.153/hr` gross** *(runs while idle)* |
 | **Patched Binary w/ Mining Disabled (`PEARL_ENABLE=0`)** | `0.0%` binary overhead (`-0.3%` `ms/step`, 10/10 bit-exact SHA-256) | Same speed & output as Stock Mia without swapping binaries | `0 TF` (or Path 1 idle `mainnet` if `PEARL_INFER_MINE=0`) | — |
 
 *Want even tighter `C=1` decode speed while keeping **99.8%** of your useful FP8 PoUW? Set `PEARL_DECODE_MINE=0` (keeps 100% of prefill mining while leaving decode CUDA graphs completely untouched).*
@@ -250,10 +250,10 @@ Because silicon lottery lets `spark-3`/`spark-4` boost ~200 MHz hotter than `spa
 
 | Profile (`./pearl-ctl.sh profile`) | **Thermal Target** | Auto Power Range | Crit Cutoff | Live V3 `mainnet` Rate | Typical Cluster Power | Net Monthly (`$1.61/PRL` 30d avg, 18h Idle / Hybrid) | Desk Experience & Recommendation |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **`off`** | **Idle Off** | `0%` | `82°C` | `0.0 T-MAC/s` | `~40–50 W` | `$0.00` / `+$3.93/mo` | Inference PoUW only (`testnet2` if enabled); zero idle fan noise |
-| **`low`** | **`≤ 62°C`** | `0–50%` | `74°C` | **`~45.6 T-MAC/s`** (`~91 TOP/s`) | `~97 W` | **`+$10.74`** / **`+$14.68/mo`** | Whisper-quiet desk clusters; minimal heat |
-| **`med` *(Recommended)*** | **`≤ 70°C`** | **`0–85%`** | **`80°C`** | **`~190.1 T-MAC/s`** (`~380 TOP/s`) | **`~211–263 W`** | **`+$43.13`** / **`+$47.07/mo`** | **Best daily balance (`spark-3` dropped `-13°C` vs `v0.2`), auto-harvests cool headroom** |
-| **`high`** *(`75 W` TMA)* | **`≤ 78°C`** | `0–100%` | `84°C` | **`259.6 T-MAC/s`** (`519 TOP/s`) | `~278 W` | **`+$62.83`** / **`+$66.76/mo`** | **Highest net profit** (beats uncapped `100%` by saving `~61 W`); **run with `pearl-watchdog.service`** |
+| **`off`** | **Idle Off** | `0%` | `82°C` | `0.0 T-MAC/s` | `~40–50 W` | `$0.00` / `+$3.41/mo` | Inference PoUW only (`testnet2` if enabled); zero idle fan noise |
+| **`low`** | **`≤ 62°C`** | `0–50%` | `74°C` | **`~45.6 T-MAC/s`** (`~91 TOP/s`) | `~97 W` | **`+$10.90`** / **`+$14.32/mo`** | Whisper-quiet desk clusters; minimal heat |
+| **`med` *(Recommended)*** | **`≤ 70°C`** | **`0–85%`** | **`80°C`** | **`~190.1 T-MAC/s`** (`~380 TOP/s`) | **`~211–263 W`** | **`+$43.88`** / **`+$47.30/mo`** | **Best daily balance (`spark-3` dropped `-13°C` vs `v0.2`), auto-harvests cool headroom** |
+| **`high`** *(`75 W` TMA)* | **`≤ 78°C`** | `0–100%` | `84°C` | **`259.6 T-MAC/s`** (`519 TOP/s`) | `~278 W` | **`+$64.06`** / **`+$67.47/mo`** | **Highest net profit** (beats uncapped `100%` by saving `~62 W`); **run with `pearl-watchdog.service`** |
 
 ---
 
@@ -263,7 +263,7 @@ We built and attributed **two completely separate categories of optimizations** 
 
 ### 1. Pearl-Specific Optimizations (`[PEARL]` — Shrink Mining Tax & Maximize Hashrate/Watt)
 
-- **3-Stage Blackwell `sm_121a` TMA 2D Loader (`PEARL_TMA=1`, [`v0.3.4`](docs/releases/v0.3.4.md)):** Strictly 3-stage `48 KB` SMEM (`SWIZZLE_64B`, `2` CTAs/SM, zero spills, dynamic `cuTensorMapEncodeTiled` resolution with zero `-lcuda` dependency). Across 10 steady-state `75 W` repeats, lifts live idle V3 hashrate **`+12.6%`** (`230.6 → 259.6 T-MAC/s`, **`$3.63/day` / `+$62.83/mo` net @ 18h**) and efficiency **`+14.1%`** (`1.595 → 1.821 TOP/s/W`), while trimming prefill mining overhead vs `PEARL_TMA=0` (`+8.4% → +7.1%` 64K TTFT, `-6.8% → -5.1%` `c8_prefill`).
+- **3-Stage Blackwell `sm_121a` TMA 2D Loader (`PEARL_TMA=1`, [`v0.3.4`](docs/releases/v0.3.4.md)):** Strictly 3-stage `48 KB` SMEM (`SWIZZLE_64B`, `2` CTAs/SM, zero spills, dynamic `cuTensorMapEncodeTiled` resolution with zero `-lcuda` dependency). Across 10 steady-state `75 W` repeats, lifts live idle V3 hashrate **`+12.6%`** (`230.6 → 259.6 T-MAC/s`, **`$3.68/day` / `+$64.06/mo` net @ 18h**) and efficiency **`+14.1%`** (`1.595 → 1.821 TOP/s/W`), while trimming prefill mining overhead vs `PEARL_TMA=0` (`+8.4% → +7.1%` 64K TTFT, `-6.8% → -5.1%` `c8_prefill`).
 - **Fused Zero-DRAM Fill + Merkle Kernels ([`v0.3.2`](docs/releases/v0.3.2.md), [`v0.2.0`](docs/releases/v0.2.0.md)):** `launch_v3_fill_i8_merkle`, `launch_fill_idle_a_merkle`, and `launch_prequant_row_fp8_merkle` compute PRNG/prequant and 1024-byte keyed BLAKE3 Merkle leaves directly in `16 KB` SMEM before DRAM write — cutting idle prep DRAM traffic **50%** (`+5.65%` V3 E2E) and speeding up `wq_a` by **`+38%`**.
 - **4-Warp Parallel BLAKE3 Epilogue & 2-Stream Ping-Pong Idle Pipeline ([`v0.3.0`](docs/releases/v0.3.0.md), [`v0.3.2`](docs/releases/v0.3.2.md)):** Distributes V4 lottery hashing across all 4 warps, routes narrow `512`-row interleaved prefill chunks to `BM=64` (`2×` SM occupancy), and overlaps idle prep on `idle_prep_st` behind active Tensor Core GEMMs (`+10.6%` uncapped peak to `296.4 T-MAC/s`).
 - **55% VRAM-Slim Non-Owning `InferLayer` ([`v0.2.0`](docs/releases/v0.2.0.md)):** Reuses Mia's existing L1 FP8 weight buffers (`2.30× → 1.03×` weight VRAM, `1.5 GiB` cap) instead of duplicating them — preserving the full **`10 GiB` KV session cache** while covering 100% of dense FP8 attention (`wq_a`, `wkv`, 4-slice `TOA wq_b` with 4-way `A` cache, and `wo_b` with fused `DO_SUM4` FP32 epilogue, now wired into Mia `v1.7`'s `grouped_pq` path as well).
@@ -300,17 +300,17 @@ Measured directly with [`sparkDash`](patches/sparkdash-pearl/)'s exact `DecodeBe
 
 #### Prefill (`4K` → `256K` Context, Cold `cached = 0` — `[AI]` Boosts MATCHED / OFF)
 
-*USD equivalents show mainnet-equivalent value @ **`$1.61/PRL` (30d avg, `2026-11-23` → `2026-12-23`)**, `106.45 E-MAC/s` (`$0.0810` per `1M TF`):*
+*USD equivalents show mainnet-equivalent value @ **`$1.61/PRL` (30d avg, `2026-11-23` → `2026-12-23`)**, `105.09 E-MAC/s` (`$0.0819` per `1M TF`):*
 
 | Context | Stock Mia `v1.7` Prefill (TTFT / Tokens) | **Pearl `v0.5.0` Mining ON** Prefill (TTFT / Tokens) | Technical Δ (Rate / TTFT) | **Useful FP8 / Req (`testnet2` · Mainnet-Equiv. USD)** | User-Observable Impact | **Pay / Hr of Extra Wait** |
 |---:|---:|---:|---:|---:|---|---:|
-| **`4K`** | `11,421.2 tok/s` (`446 ms` / `4,113`) | **`9,534.4 tok/s`** (`513 ms` / `4,116`) | `-16.5%` / `+67 ms` | `10.9 TF` (`~$0.0009` / 1k req) | `+0.07 s` (`446 → 513 ms`) | `$0.047/hr` |
-| **`8K`** | `12,491.1 tok/s` (`743 ms` / `8,209`) | **`11,208.8 tok/s`** (`814 ms` / `8,214`) | `-10.3%` / `+71 ms` | `20.9 TF` (`~$0.0017` / 1k req) | `+0.07 s` (`743 → 814 ms`) | `$0.086/hr` |
-| **`16K`** | `12,749.6 tok/s` (`1.37 s` / `16,404`) | **`10,620.1 tok/s`** (`1.63 s` / `16,403`) | `-16.7%` / `+0.26 s` | `70.8 TF` (`~$0.0057` / 1k req) | `+0.26 s` (`1.37 → 1.63 s`) | `$0.079/hr` |
-| **`32K`** | `12,927.8 tok/s` (`2.62 s` / `32,784`) | **`11,316.2 tok/s`** (`2.98 s` / `32,788`) | `-12.5%` / `+0.36 s` | `127.2 TF` (`~$0.010` / 1k req) | `+0.36 s` (`2.62 → 2.98 s`) | `$0.103/hr` |
+| **`4K`** | `11,421.2 tok/s` (`446 ms` / `4,113`) | **`9,534.4 tok/s`** (`513 ms` / `4,116`) | `-16.5%` / `+67 ms` | `10.9 TF` (`~$0.0009` / 1k req) | `+0.07 s` (`446 → 513 ms`) | `$0.048/hr` |
+| **`8K`** | `12,491.1 tok/s` (`743 ms` / `8,209`) | **`11,208.8 tok/s`** (`814 ms` / `8,214`) | `-10.3%` / `+71 ms` | `20.9 TF` (`~$0.0017` / 1k req) | `+0.07 s` (`743 → 814 ms`) | `$0.087/hr` |
+| **`16K`** | `12,749.6 tok/s` (`1.37 s` / `16,404`) | **`10,620.1 tok/s`** (`1.63 s` / `16,403`) | `-16.7%` / `+0.25 s` | `70.8 TF` (`~$0.0058` / 1k req) | `+0.25 s` (`1.37 → 1.63 s`) | `$0.082/hr` |
+| **`32K`** | `12,927.8 tok/s` (`2.62 s` / `32,784`) | **`11,316.2 tok/s`** (`2.98 s` / `32,788`) | `-12.5%` / `+0.36 s` | `127.2 TF` (`~$0.010` / 1k req) | `+0.36 s` (`2.62 → 2.98 s`) | `$0.105/hr` |
 | **`64K`** | `11,553.1 tok/s` (`5.76 s` / `65,558`) | **`9,737.0 tok/s`** (`6.81 s` / `65,552`) | `-15.7%` / `+1.05 s` | **`236.4 TF`** (`~$0.000019`/req · **`~$0.019` / 1k**) | `+1.05 s` (`5.76 → 6.81 s`) | `$0.066/hr` |
-| **`128K`** | `10,819.7 tok/s` (`12.20 s` / `131,091`) | **`9,798.0 tok/s`** (`13.46 s` / `131,090`) | `-9.4%` / `+1.26 s` | **`473.4 TF`** (`~$0.000038`/req · **`~$0.038` / 1k**) | `+1.26 s` (`12.20 → 13.46 s`) | `$0.109/hr` |
-| **`256K`** | `10,467.8 tok/s` (`25.13 s` / `262,165`) | **`9,722.5 tok/s`** (`27.05 s` / `262,164`) | **`-7.1%` / `+1.92 s`** | **`1,005.3 TF`** *(`1.005 PF` · **`~$0.081` / 1k**)* | `+1.92 s` (`25.13 → 27.05 s`) | **`$0.153/hr`** |
+| **`128K`** | `10,819.7 tok/s` (`12.20 s` / `131,091`) | **`9,798.0 tok/s`** (`13.46 s` / `131,090`) | `-9.4%` / `+1.26 s` | **`473.4 TF`** (`~$0.000039`/req · **`~$0.039` / 1k**) | `+1.26 s` (`12.20 → 13.46 s`) | `$0.111/hr` |
+| **`256K`** | `10,467.8 tok/s` (`25.13 s` / `262,165`) | **`9,722.5 tok/s`** (`27.05 s` / `262,164`) | **`-7.1%` / `+1.92 s`** | **`1,005.3 TF`** *(`1.005 PF` · **`~$0.082` / 1k**)* | `+1.92 s` (`25.13 → 27.05 s`) | **`$0.155/hr`** |
 
 *Raw JSON traces: [`benchmarks/v050_sparkdash_mia_v17_off.json`](benchmarks/v050_sparkdash_mia_v17_off.json), [`benchmarks/v050_sparkdash_pearl_v050_prefill_on.json`](benchmarks/v050_sparkdash_pearl_v050_prefill_on.json), and [`benchmarks/v050_sparkdash_pearl_v050_on.json`](benchmarks/v050_sparkdash_pearl_v050_on.json). Note: Mia's README `×1 = 99.1 tok/s` was measured over a 200G RoCE switch at uncapped boost clocks; our cluster runs a switchless 200GbE ring locked uniformly to `2190 MHz` (`-24%` power), so both Stock Mia `v1.7` and Pearl `v0.5.0` above were measured back-to-back on the exact same cluster, clocks, and `sparkDash` runner. Live long-running benchmarks write atomic progress & ETA telemetry viewable anytime via `python3 scripts/bench_status.py --host spark-1 -w 5`.*
 
@@ -336,7 +336,7 @@ All attribution numbers below come from our strictly apples-to-apples **10-repea
 | **2. `pearl_ctrl_tma0`** | ON (`TMA=0`) | **OFF** | `8526.0` (`+8.4%`) | `29.03` (`+4.2%`) | `2.00` ⚠ | **`97.15` (`-4.0%`)** | `11,675` (`-6.8%`) | `238.7` (`+0.3%`) | `345.8 TF` / `43.4 TF/s` |
 | **3. `pearl_opt_only`** | ON (`TMA=1`) | **OFF** | `8425.3` (`+7.1%`) | `28.80` (`+3.3%`) | `1.98` ⚠ | **`97.92` (`-3.2%`)** | `11,885` (`-5.1%`) | `238.3` (`+0.2%`) | **`345.8 TF`** (`~$0.028`/1k) · **`44.1 TF/s`** (`$0.31/day`) |
 | **4. `pearl_opt_off`** | OFF (`0 TF`) | **OFF** | `7940.8` (`+1.0%`) | `27.78` (`-0.3%`) | `1.82` | **`101.50` (`+0.3%`)** | `12,498` (`-0.2%`) | `237.9` (`-0.0%`) | `0 TF` (10/10 bit-exact SHA!) |
-| **5. `pearl_plus_ai_turbo`** | ON (`TMA=1`) | **ON**† | `8470.8` (`+7.7%`) | `29.34` (`+5.3%`) | `1.89` ⚠ | **`96.12` (`-5.0%`)** | `11,988` (`-4.3%`) | **`291.4` (`+22.5%`)** | `345.9 TF` / `44.6 TF/s` |
+| **5. `pearl_plus_ai_turbo`** | ON (`TMA=1`) | **ON**† | `8470.8` (`+7.7%`) | `29.34` (`+5.3%`) | `1.89` ⚠ | **`96.12` (`-5.0%`)** | `11,988` (`-4.3%`) | **`291.4` (`+22.5%`)** | `345.8 TF` / `44.6 TF/s` |
 | **6. `full_opt_mining_off`** | OFF (`0 TF`) | **ON**† | `7882.0` (`+0.2%`) | `28.71` (`+3.0%`) | `1.85` | **`98.24` (`-2.9%`)** | **`12,594` (`+0.6%`)** | **`289.9` (`+21.8%`)** | `0 TF` |
 
 *\*`Norm tok/s` locks `drafts/step` to Stock Mia's `1.82` (`2.82 tok/step ÷ ms/step`) so speculative draft variance (`⚠`, `|Δdrafts/step| > 0.05`) never disguises real GPU latency. †Builds 5–6 turn ON the unreleased `[AI]` swarm bundle (kept OFF in prod `start.sh`): Wide-64 delivers `+21.8–22.5%` on `c8_distinct_code`, while bundled `C=1` decode flags added `+0.93 ms/step` (`-2.9%`) on `C=1` — pending per-flag ablation.*
@@ -349,22 +349,22 @@ All attribution numbers below come from our strictly apples-to-apples **10-repea
 
 ### B. Mode B — Standalone Idle V3 (`75 W` Cap, 0 Inference Traffic, 10 Steady-State Repeats, `mainnet`)
 
-*Pure `[PEARL]` standalone idle benchmark (`[AI]` boosts N/A — zero inference traffic). USD rate @ **`$1.61/PRL` (30d avg, `2026-11-23` → `2026-12-23`)**, `106.45 E-MAC/s`:*
+*Pure `[PEARL]` standalone idle benchmark (`[AI]` boosts N/A — zero inference traffic). USD rate @ **`$1.61/PRL` (30d avg, `2026-11-23` → `2026-12-23`)**, `105.09 E-MAC/s`:*
 
 | Target | Power Cap | Live V3 `T-MAC/s` (min–max) | Equivalent `TOP/s` | Cluster Power | Max Temp | **`TOP/s` per W** | **`TOP/s` per ΔW** | Live `mainnet` USD (`$1.61` 30d avg) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`stock_mia`** | N/A | `0.0` (no miner) | `0.0` | `~40 W` | `~50°C` | `0.000` | `0.000` | `$0.00` |
-| **`pearl_ctrl_tma0`** (`PEARL_TMA=0`) | `75 W` | `230.6` (`217.1–235.3`) | `461.2` | `281.6 W` | `82.0°C` | `1.595` | `1.861` | `$3.23/day` (`$96.78/mo` 24/7) |
-| **`pearl_opt_only`** (`PEARL_TMA=1`) | `75 W` | **`259.6` (`+12.6%`)** (`240.5–266.3`) | **`519.2`** | `277.7 W` | `83.0°C` | **`1.821` (`+14.1%`)** | **`2.114`** | **`$3.63/day` (`$108.94/mo` 24/7 · `+$62.83/mo` net @ 18h)** |
+| **`pearl_ctrl_tma0`** (`PEARL_TMA=0`) | `75 W` | `230.6` (`217.1–235.3`) | `461.2` | `281.6 W` | `82.0°C` | `1.595` | `1.861` | `$3.27/day` (`$97.97/mo` 24/7) |
+| **`pearl_opt_only`** (`PEARL_TMA=1`) | `75 W` | **`259.6` (`+12.6%`)** (`240.5–266.3`) | **`519.2`** | `277.7 W` | `83.0°C` | **`1.821` (`+14.1%`)** | **`2.114`** | **`$3.68/day` (`$110.28/mo` 24/7 · `+$64.06/mo` net @ 18h)** |
 
 ### C. Mode C — Live Between-Request Gap Mining (`75 W` Idle V3 in `10 s` Gaps vs Mode A `idle = 0%`, Build 5)
 
-*Matched Build 5 comparison (**`[AI]` boosts ON** on both Mode A and Mode C rows so the delta isolates pure `75 W` gap-mining preemption). Each `4,948.9 TF` 10 s idle gap earns **`~$0.00040/gap` (`~$0.40` per 1,000 gaps)** live on `mainnet` @ **`$1.61/PRL` (30d avg)**:*
+*Matched Build 5 comparison (**`[AI]` boosts ON** on both Mode A and Mode C rows so the delta isolates pure `75 W` gap-mining preemption). Each `4,948.9 TF` 10 s idle gap earns **`~$0.00041/gap` (`~$0.41` per 1,000 gaps)** live on `mainnet` @ **`$1.61/PRL` (30d avg)**:*
 
 | Workload | Mode | TTFT ms (Δ vs Mode A) | Wall / TTLT | Decode / Agg tok/s | Gap Idle V3 (`mainnet`) | Gap Idle TF (`$1.61` 30d avg) | Useful FP8 (`testnet2`) | Cluster Power |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **`c8_distinct_code`** | Mode A (`idle=0%`) | `552.5` | `14.06 s` | `291.38` | `0.0 T-MAC/s` | `0.0` | `0.3 TF` | `118.8 W` |
-| ↳ | **Mode C (`75 W` gaps)** | **`558.7` (`+1.1%`)** | **`14.06 s` (`0.0%`)** | **`291.38`** | **`282.7 T-MAC/s`** | **`4,948.9 TF`** (`~$0.40`/1k gaps) | `0.3 TF` | `207.8 W` |
+| ↳ | **Mode C (`75 W` gaps)** | **`558.7` (`+1.1%`)** | **`14.06 s` (`0.0%`)** | **`291.38`** | **`282.7 T-MAC/s`** | **`4,948.9 TF`** (`~$0.41`/1k gaps) | `0.3 TF` | `207.8 W` |
 | **`c1_mixed_32k_512`** | Mode A (`idle=0%`) | `4246.4` | `9.40 s` | `54.48` | `0.0 T-MAC/s` | `0.0` | `171.0 TF` | `146.8 W` |
 | ↳ | **Mode C (`75 W` gaps)** | **`3880.1` (`-8.6%`)*** | `8.26 s` | `61.98` | **`290.5 T-MAC/s`** | **`5,009.4 TF`** (`~$0.41`/1k gaps) | `171.0 TF` | `247.3 W` |
 | **`64k_code_frozen`** | Mode A (`idle=0%`) | `8470.8` | `18.85 s` | `98.50` (`29.34 ms/step`) | `0.0 T-MAC/s` | `0.0` | `345.8 TF` | `149.6 W` |
@@ -500,9 +500,9 @@ systemctl --user restart pearl-gateway-mainnet.service ds41f-1214.service
 ./pearl-watchdog/target/release/pearl-watchdog --install-systemd
 
 # Switch turnkey thermal-aware idle profiles live (no restart!)
-./pearl-ctl.sh profile med   # RECOMMENDED: ≤70°C (~211–263 W, +$43.13/mo idle / +$47.07/mo hybrid @ $1.61 30d avg)
-./pearl-ctl.sh profile low   # Whisper-quiet: ≤62°C (~97 W, +$10.74/mo idle / +$14.68/mo hybrid)
-./pearl-ctl.sh profile high  # Max net yield: ≤78°C (~278 W TMA, +$62.83/mo idle / +$66.76/mo hybrid)
+./pearl-ctl.sh profile med   # RECOMMENDED: ≤70°C (~211–263 W, +$43.88/mo idle / +$47.30/mo hybrid @ $1.61 30d avg)
+./pearl-ctl.sh profile low   # Whisper-quiet: ≤62°C (~97 W, +$10.90/mo idle / +$14.32/mo hybrid)
+./pearl-ctl.sh profile high  # Max net yield: ≤78°C (~278 W TMA, +$64.06/mo idle / +$67.47/mo hybrid)
 ./pearl-ctl.sh profile off   # 0% idle (inference PoUW only if PEARL_INFER_MINE=1)
 ./pearl-ctl.sh pct 35        # Or set any exact 0..100% value live
 ./pearl-ctl.sh watchdog      # Live 4-Spark thermal & self-healing telemetry
