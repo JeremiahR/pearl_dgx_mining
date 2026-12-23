@@ -283,6 +283,7 @@ export interface PearlMiningStatus {
     netUsdPerDay: number | null;
     netUsdPerMonth: number | null;
     netTotalPowerUsdPerDay: number | null;
+    basis?: "live" | "60m-avg" | "off";
   };
   headlineEarnings?: PearlMiningStatus["earnings"] & {
     basis: "live" | "60m-avg" | "off";
