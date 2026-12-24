@@ -17,6 +17,7 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -79,6 +80,8 @@ class WatchdogController:
         stale_job_s: float = 480.0,
         gw_disconnect_s: float = 60.0,
         gw_restart_cooldown_s: float = 300.0,
+        vision_unhealthy_s: float = 30.0,
+        vision_restart_cooldown_s: float = 180.0,
         min_mem_gib: float = 2.0,
     ):
         self.deadband_low_c = deadband_low_c
@@ -88,6 +91,8 @@ class WatchdogController:
         self.stale_job_s = stale_job_s
         self.gw_disconnect_s = gw_disconnect_s
         self.gw_restart_cooldown_s = gw_restart_cooldown_s
+        self.vision_unhealthy_s = vision_unhealthy_s
+        self.vision_restart_cooldown_s = vision_restart_cooldown_s
         self.min_mem_gib = min_mem_gib
 
         self.mode = "thermal"  # "thermal" (profile-driven) or "manual" (fixed slider %)
@@ -111,6 +116,9 @@ class WatchdogController:
         self.infer_gw_unhealthy_since = 0.0
         self.last_infer_gw_restart_ts = 0.0
         self.infer_gw_restarts = 0
+        self.vision_unhealthy_since = 0.0
+        self.last_vision_restart_ts = 0.0
+        self.vision_restarts = 0
         self.thermal_adjustments = 0
 
     def apply_profile(self, name: str, now_ts: float, keep_current_pct: bool = False) -> int:
@@ -338,6 +346,34 @@ class WatchdogController:
             self.infer_gw_unhealthy_since = 0.0
         return False, ""
 
+    def check_vision_heal(self, vision_healthy: bool, vision_err: str, now_ts: float) -> tuple[bool, str]:
+        """Return (should_restart_vision, reason) if vision_encoder.py fails real CUDA/image probes."""
+        if vision_healthy:
+            self.vision_unhealthy_since = 0.0
+            return False, ""
+        if self.vision_unhealthy_since == 0.0:
+            self.vision_unhealthy_since = now_ts
+            return False, ""
+        dur = now_ts - self.vision_unhealthy_since
+        cooldown_ok = (
+            self.last_vision_restart_ts == 0.0
+            or (now_ts - self.last_vision_restart_ts) >= self.vision_restart_cooldown_s
+        )
+        if dur >= self.vision_unhealthy_s and cooldown_ok:
+            self.last_vision_restart_ts = now_ts
+            self.vision_unhealthy_since = 0.0
+            self.vision_restarts += 1
+            detail = (vision_err or "").strip()
+            reason = (
+                f"vision encoder unhealthy for {int(dur)}s ({detail})"
+                if detail
+                else f"vision encoder unhealthy for {int(dur)}s"
+            )
+            self.last_action = f"self_heal_vision: {reason}"
+            self.last_action_ts = now_ts
+            return True, reason
+        return False, ""
+
 
 def sample_cluster_telemetry(hosts: list[str]) -> dict[str, dict]:
     """Read GPU temp, power, clock & MemAvailable across all cluster nodes via pooled SSH ControlMaster."""
@@ -386,6 +422,135 @@ def sample_cluster_telemetry(hosts: list[str]) -> dict[str, dict]:
             if d is not None:
                 res[host] = d
     return res
+
+
+_VISION_PROBE_PAYLOAD = (
+    b'{"images":[{"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}]}'
+)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def check_vision_health(host: str, port: int, timeout: float = 5.0) -> tuple[bool, str]:
+    """Send a framed 1x1 PNG probe to vision_encoder.py and verify ok=true (catches CUDA OOM)."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(struct.pack("<I", len(_VISION_PROBE_PAYLOAD)) + _VISION_PROBE_PAYLOAD)
+            (hdr_len,) = struct.unpack("<I", _recv_exact(s, 4))
+            if hdr_len == 0 or hdr_len > 1_048_576:
+                return False, f"invalid reply header length {hdr_len}"
+            hdr = json.loads(_recv_exact(s, hdr_len).decode("utf-8", errors="replace"))
+            try:
+                (data_len,) = struct.unpack("<Q", _recv_exact(s, 8))
+                rem = min(data_len, 16 * 1024 * 1024)
+                while rem > 0:
+                    c = s.recv(min(rem, 65536))
+                    if not c:
+                        break
+                    rem -= len(c)
+            except OSError:
+                pass
+        if hdr.get("ok") is True:
+            return True, ""
+        err = str(hdr.get("error") or "vision encoder returned ok=false").splitlines()[0].strip()[:160]
+        return False, err
+    except Exception as e:
+        return False, f"vision probe failed: {e}"
+
+
+def heal_vision_encoder(vision_host: str, bind_host: str, bind_port: int) -> None:
+    """Non-invasively defragment zone Normal (rootless MADV_HUGEPAGE) and restart vision_encoder.py."""
+    script = f"""set -u
+sudo -n sh -c 'echo 1 > /proc/sys/vm/compact_memory' >/dev/null 2>&1 || true
+python3 - <<'PY' >/dev/null 2>&1 || true
+import ctypes
+def free_blocks():
+    in_normal = False
+    with open("/proc/zoneinfo") as f:
+        for line in f:
+            if line.startswith("Node "):
+                in_normal = "zone   Normal" in line or line.rstrip().endswith("Normal")
+            elif in_normal and "nr_free_pages_blocks" in line:
+                return int(line.split()[-1])
+    return 999999
+if free_blocks() < 8192:
+    libc = ctypes.CDLL("libc.so.6")
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    sz = 256 * 1024 * 1024
+    addr = libc.mmap(None, sz, 3, 0x22, -1, 0)
+    if addr and addr != ctypes.c_void_p(-1).value:
+        try:
+            libc.madvise(addr, sz, 14)
+            for off in range(0, sz, 2 * 1024 * 1024):
+                ctypes.c_ubyte.from_address(addr + off).value = 1
+        finally:
+            libc.munmap(addr, sz)
+PY
+d="$HOME/dsgb10/vision"
+mkdir -p "$d/run" "$d/logs"
+if [ -f "$d/run/vision.pid" ]; then
+  p=$(cat "$d/run/vision.pid" 2>/dev/null || true)
+  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+    kill -TERM "$p" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6; do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done
+    kill -9 "$p" 2>/dev/null || true
+  fi
+fi
+python3 - <<'PY' >/dev/null 2>&1 || true
+import os, signal
+skip = {{os.getpid(), os.getppid()}}
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    if pid in skip:
+        continue
+    try:
+        argv = open(f"/proc/{{pid}}/cmdline", "rb").read().split(b"\x00")
+        if argv and b"python" in os.path.basename(argv[0]) and any(b"vision_encoder.py" in a for a in argv[1:]):
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+PY
+sleep 0.5
+cd "$HOME" || exit 1
+if [ -s "$d/run/vision.cmd" ]; then
+  vcmd=$(cat "$d/run/vision.cmd")
+  setsid nohup sh -c "exec $vcmd" > "$d/logs/vision.log" 2>&1 < /dev/null &
+else
+  setsid nohup "$HOME/venvs/vision/bin/python" -u dsgb10/vision/code/vision_encoder.py \\
+    --model "$d/model" --host "{bind_host}" --port "{bind_port}" \\
+    --max-images 50 --max-rows 55000 --cache-mb 2048 > "$d/logs/vision.log" 2>&1 < /dev/null &
+fi
+echo $! > "$d/run/vision.pid"
+"""
+    cmd = (
+        ["bash", "-c", script]
+        if vision_host in ("", "localhost", "127.0.0.1")
+        else [
+            "ssh",
+            "-o", "ConnectTimeout=2",
+            "-o", "BatchMode=yes",
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPersist=300",
+            "-o", "ControlPath=/tmp/pearl-wd-%r@%h",
+            vision_host,
+            script,
+        ]
+    )
+    subprocess.run(cmd, timeout=20, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def check_tcp_port(host: str, port: int, timeout: float = 0.4) -> bool:
@@ -467,6 +632,10 @@ def main():
     ap.add_argument("--interval", type=float, default=10.0, help="Polling interval in seconds")
     ap.add_argument("--gw-service", default="pearl-gateway-mainnet.service",
                     help="Systemd user unit to restart if gateway wedges")
+    ap.add_argument("--vision-addr", default=os.environ.get("PEARL_VISION_ADDR", "10.99.0.2:18950"),
+                    help="Vision encoder host:port for CUDA health probes")
+    ap.add_argument("--vision-host", default=os.environ.get("PEARL_VISION_HOST", "spark-2"),
+                    help="SSH host for remote vision encoder self-heal")
     ap.add_argument("--once", action="store_true", help="Run a single telemetry + decision cycle and exit")
     ap.add_argument("--install-systemd", action="store_true", help="Install and enable pearl-watchdog.service")
     args = ap.parse_args()
@@ -537,7 +706,9 @@ def main():
         mem_tight_host = min(mems, key=lambda k: mems[k]) if mems else ""
         min_mem_gib = mems[mem_tight_host] if mem_tight_host else None
         dsfront_healthy, infer_active = check_inference_health()
-        vision_healthy = check_tcp_port("10.99.0.2", 18950)
+        v_host, v_port_s = args.vision_addr.rsplit(":", 1)
+        v_port = int(v_port_s)
+        vision_healthy, vision_err = check_vision_health(v_host, v_port)
         new_pct, changed = ctrl.step_thermal(
             temps,
             now,
@@ -583,6 +754,11 @@ def main():
                 check=False,
             )
 
+        should_heal_vis, vis_reason = ctrl.check_vision_heal(vision_healthy, vision_err, now)
+        if should_heal_vis:
+            print(f"pearl-watchdog: SELF-HEALING vision encoder ({vis_reason})", flush=True)
+            heal_vision_encoder(args.vision_host, v_host, v_port)
+
         # 5. Write atomic status JSON for pearl-ctl.sh & sparkDash
         hottest_host = max(temps, key=lambda k: temps[k]) if temps else ""
         hottest_temp = temps[hottest_host] if hottest_host else 0.0
@@ -604,6 +780,7 @@ def main():
             "infer_active": infer_active,
             "dsfront_healthy": dsfront_healthy,
             "vision_healthy": vision_healthy,
+            "vision_error": vision_err,
             "hottest_spark": hottest_host,
             "hottest_temp_c": hottest_temp,
             "min_mem_avail_gib": min_mem_gib,
@@ -614,6 +791,7 @@ def main():
             "thermal_backoffs": ctrl.thermal_adjustments,
             "gateway_restarts": ctrl.gw_restarts,
             "infer_gateway_restarts": ctrl.infer_gw_restarts,
+            "vision_restarts": ctrl.vision_restarts,
             "last_action": ctrl.last_action,
             "last_action_ts": int(ctrl.last_action_ts),
         }

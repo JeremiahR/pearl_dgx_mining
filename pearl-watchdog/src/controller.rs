@@ -68,6 +68,8 @@ pub struct ControllerConfig {
     pub stale_job_s: f64,
     pub gw_disconnect_s: f64,
     pub gw_restart_cooldown_s: f64,
+    pub vision_unhealthy_s: f64,
+    pub vision_restart_cooldown_s: f64,
     pub min_mem_gib: f64,
 }
 
@@ -81,6 +83,8 @@ impl Default for ControllerConfig {
             stale_job_s: 480.0,
             gw_disconnect_s: 60.0,
             gw_restart_cooldown_s: 300.0,
+            vision_unhealthy_s: 30.0,
+            vision_restart_cooldown_s: 180.0,
             min_mem_gib: 2.0,
         }
     }
@@ -108,6 +112,9 @@ pub struct WatchdogController {
     pub infer_gw_unhealthy_since: f64,
     pub last_infer_gw_restart_ts: f64,
     pub infer_gw_restarts: u64,
+    pub vision_unhealthy_since: f64,
+    pub last_vision_restart_ts: f64,
+    pub vision_restarts: u64,
     pub thermal_adjustments: u64,
 }
 
@@ -144,6 +151,9 @@ impl WatchdogController {
             infer_gw_unhealthy_since: 0.0,
             last_infer_gw_restart_ts: 0.0,
             infer_gw_restarts: 0,
+            vision_unhealthy_since: 0.0,
+            last_vision_restart_ts: 0.0,
+            vision_restarts: 0,
             thermal_adjustments: 0,
         }
     }
@@ -496,6 +506,45 @@ impl WatchdogController {
         (false, String::new())
     }
 
+    /// Return `(should_restart_vision, reason)` if the vision encoder fails real CUDA/image
+    /// probes (e.g. `CUDA_ERROR_OUT_OF_MEMORY` from fragmented `zone Normal` or dead/wedged server).
+    pub fn check_vision_heal(
+        &mut self,
+        vision_healthy: bool,
+        vision_err: &str,
+        now_ts: f64,
+    ) -> (bool, String) {
+        if vision_healthy {
+            self.vision_unhealthy_since = 0.0;
+            return (false, String::new());
+        }
+
+        if self.vision_unhealthy_since == 0.0 {
+            self.vision_unhealthy_since = now_ts;
+            return (false, String::new());
+        }
+
+        let dur = now_ts - self.vision_unhealthy_since;
+        let cooldown_ok = self.last_vision_restart_ts == 0.0
+            || (now_ts - self.last_vision_restart_ts) >= self.cfg.vision_restart_cooldown_s;
+        if dur >= self.cfg.vision_unhealthy_s && cooldown_ok {
+            self.last_vision_restart_ts = now_ts;
+            self.vision_unhealthy_since = 0.0;
+            self.vision_restarts += 1;
+            let detail = vision_err.trim();
+            let reason = if detail.is_empty() {
+                format!("vision encoder unhealthy for {}s", dur as i64)
+            } else {
+                format!("vision encoder unhealthy for {}s ({detail})", dur as i64)
+            };
+            self.last_action = format!("self_heal_vision: {reason}");
+            self.last_action_ts = now_ts;
+            return (true, reason);
+        }
+
+        (false, String::new())
+    }
+
     pub fn profile_impact(&self) -> String {
         if let Some(p) = get_profile(&self.profile_name) {
             p.impact.to_string()
@@ -761,5 +810,45 @@ mod tests {
         assert_eq!(c.target_temp_c, 78.0);
         assert_eq!(c.max_pct, 100);
         assert_eq!(c.apply_profile("low", 30.0, true), 50); // clamped to low's max_pct=50
+    }
+
+    #[test]
+    fn test_vision_self_heal_cuda_oom_and_cooldown() {
+        let mut cfg = ControllerConfig::default();
+        cfg.vision_unhealthy_s = 30.0;
+        cfg.vision_restart_cooldown_s = 180.0;
+        let mut c = WatchdogController::with_config("med", cfg);
+
+        // First unhealthy tick starts the timer without restarting immediately
+        let (heal0, _) = c.check_vision_heal(false, "CUDA error: out of memory", 1000.0);
+        assert!(!heal0);
+        assert_eq!(c.vision_restarts, 0);
+
+        // Still under 30s -> wait
+        let (heal1, _) = c.check_vision_heal(false, "CUDA error: out of memory", 1020.0);
+        assert!(!heal1);
+
+        // >= 30s -> triggers self-heal
+        let (heal2, reason) = c.check_vision_heal(false, "CUDA error: out of memory", 1035.0);
+        assert!(heal2);
+        assert!(reason.contains("CUDA error: out of memory"));
+        assert_eq!(c.vision_restarts, 1);
+        assert!(c.last_action.starts_with("self_heal_vision:"));
+
+        // Cooldown prevents thrashing during warm-up / persistent failure
+        let _ = c.check_vision_heal(false, "CUDA error: out of memory", 1050.0);
+        let (heal3, _) = c.check_vision_heal(false, "CUDA error: out of memory", 1100.0);
+        assert!(!heal3);
+
+        // Recovery clears unhealthy timer; later failure after cooldown can heal again
+        let (heal4, _) = c.check_vision_heal(true, "", 1150.0);
+        assert!(!heal4);
+        assert_eq!(c.vision_unhealthy_since, 0.0);
+
+        let _ = c.check_vision_heal(false, "probe timeout", 1300.0);
+        let (heal5, reason5) = c.check_vision_heal(false, "probe timeout", 1335.0);
+        assert!(heal5);
+        assert!(reason5.contains("probe timeout"));
+        assert_eq!(c.vision_restarts, 2);
     }
 }

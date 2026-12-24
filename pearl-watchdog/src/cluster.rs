@@ -389,6 +389,197 @@ pub fn sample_cluster_telemetry(
     map
 }
 
+/// Minimal valid 1x1 RGB PNG (base64) for verifying that the vision encoder can actually
+/// decode/encode an image on CUDA rather than merely accepting TCP connections after a failed warm-up.
+const VISION_PROBE_PAYLOAD: &[u8] = br#"{"images":[{"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}]}"#;
+
+/// End-to-end framed vision protocol probe against `vision_encoder.py`.
+/// Returns `(true, "")` when the encoder replies `{"ok": true, ...}`, or `(false, reason)` on
+/// connection error, timeout, protocol failure, or `{"ok": false, "error": "..."}` (e.g. CUDA OOM).
+pub fn check_vision_health(addr: &str, timeout: Duration) -> (bool, String) {
+    let clean = addr.trim().strip_prefix("tcp://").unwrap_or(addr.trim());
+    let sock = match clean.to_socket_addrs().ok().and_then(|mut it| it.next()) {
+        Some(s) => s,
+        None => return (false, format!("invalid vision address '{clean}'")),
+    };
+    let mut stream = match TcpStream::connect_timeout(&sock, timeout) {
+        Ok(s) => s,
+        Err(e) => return (false, format!("TCP connect failed: {e}")),
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req_len = (VISION_PROBE_PAYLOAD.len() as u32).to_le_bytes();
+    if let Err(e) = stream
+        .write_all(&req_len)
+        .and_then(|_| stream.write_all(VISION_PROBE_PAYLOAD))
+    {
+        return (false, format!("request write failed: {e}"));
+    }
+
+    let mut hdr_len_buf = [0u8; 4];
+    if let Err(e) = stream.read_exact(&mut hdr_len_buf) {
+        return (false, format!("reply header length failed: {e}"));
+    }
+    let hdr_len = u32::from_le_bytes(hdr_len_buf) as usize;
+    if hdr_len == 0 || hdr_len > 1_048_576 {
+        return (false, format!("invalid reply header length {hdr_len}"));
+    }
+
+    let mut hdr_buf = vec![0u8; hdr_len];
+    if let Err(e) = stream.read_exact(&mut hdr_buf) {
+        return (false, format!("reply header read failed: {e}"));
+    }
+
+    // Drain the trailing u64 data_len + bf16 embedding bytes so vision_encoder.py completes
+    // sendall() cleanly without logging BrokenPipeError.
+    let mut data_len_buf = [0u8; 8];
+    if stream.read_exact(&mut data_len_buf).is_ok() {
+        let mut rem = u64::from_le_bytes(data_len_buf).min(16 * 1024 * 1024) as usize;
+        let mut sink = [0u8; 65536];
+        while rem > 0 {
+            let want = rem.min(sink.len());
+            match stream.read(&mut sink[..want]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => rem -= n,
+            }
+        }
+    }
+
+    let hdr_str = String::from_utf8_lossy(&hdr_buf);
+    let parsed = match parse_json(&hdr_str) {
+        Ok(v) => v,
+        Err(_) => return (false, "invalid JSON reply from vision encoder".to_string()),
+    };
+    if parsed.get("ok").and_then(JsonValue::as_bool) == Some(true) {
+        return (true, String::new());
+    }
+    let err = parsed
+        .get("error")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("vision encoder returned ok=false");
+    let first_line = err.lines().next().unwrap_or(err).trim();
+    let concise: String = first_line.chars().take(160).collect();
+    (false, concise)
+}
+
+/// Resolve the SSH host for healing the vision encoder.
+/// Returns `None` when the encoder runs locally (`127.0.0.1`/`localhost`), or `Some(host)` when remote.
+pub fn resolve_vision_ssh_target(
+    vision_addr: &str,
+    explicit_host: Option<&str>,
+) -> Option<String> {
+    resolve_infer_gateway_ssh_target(vision_addr, explicit_host)
+}
+
+/// Split `host:port` (stripping optional `tcp://`) into `(host, port)`.
+fn split_host_port(addr: &str, default_port: u16) -> (String, u16) {
+    let clean = addr.trim().strip_prefix("tcp://").unwrap_or(addr.trim());
+    if let Some((h, p)) = clean.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return (h.to_string(), port);
+        }
+    }
+    (clean.to_string(), default_port)
+}
+
+/// Non-invasive self-heal of the remote (or local) vision side-encoder (`vision_encoder.py`).
+/// Never touches `dsgb10_rank` or `dsfront`.
+///
+/// Steps on the vision host:
+/// 1. Defragment `zone Normal` into contiguous 2 MiB pageblocks (best-effort `sudo -n` compaction,
+///    plus rootless `MADV_HUGEPAGE` 256 MiB direct compaction whenever `nr_free_pages_blocks < 8192`)
+///    so NVIDIA GB10 `cuDevicePrimaryCtxRetain` (`kgrctxAllocMainCtxBuffer`) succeeds without OOM.
+/// 2. Stop the wedged/unhealthy `vision_encoder.py` process cleanly.
+/// 3. Relaunch `vision_encoder.py` detached using `~/dsgb10/vision/run/vision.cmd` (or defaults).
+pub fn heal_vision_encoder(vision_addr: &str, explicit_host: Option<&str>) {
+    let (bind_host, bind_port) = split_host_port(vision_addr, 18950);
+    let script = format!(
+        r#"set -u
+# 1. Best-effort compaction (passwordless sudo if configured, plus rootless MADV_HUGEPAGE fallback)
+sudo -n sh -c 'echo 1 > /proc/sys/vm/compact_memory' >/dev/null 2>&1 || true
+python3 - <<'PY' >/dev/null 2>&1 || true
+import ctypes
+def free_blocks():
+    in_normal = False
+    with open("/proc/zoneinfo") as f:
+        for line in f:
+            if line.startswith("Node "):
+                in_normal = "zone   Normal" in line or line.rstrip().endswith("Normal")
+            elif in_normal and "nr_free_pages_blocks" in line:
+                return int(line.split()[-1])
+    return 999999
+if free_blocks() < 8192:
+    libc = ctypes.CDLL("libc.so.6")
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    sz = 256 * 1024 * 1024
+    addr = libc.mmap(None, sz, 3, 0x22, -1, 0)
+    if addr and addr != ctypes.c_void_p(-1).value:
+        try:
+            libc.madvise(addr, sz, 14)
+            for off in range(0, sz, 2 * 1024 * 1024):
+                ctypes.c_ubyte.from_address(addr + off).value = 1
+        finally:
+            libc.munmap(addr, sz)
+PY
+# 2. Stop wedged vision_encoder.py cleanly (inspect /proc/*/cmdline so we never kill our own shell)
+d="$HOME/dsgb10/vision"
+mkdir -p "$d/run" "$d/logs"
+if [ -f "$d/run/vision.pid" ]; then
+  p=$(cat "$d/run/vision.pid" 2>/dev/null || true)
+  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+    kill -TERM "$p" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6; do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done
+    kill -9 "$p" 2>/dev/null || true
+  fi
+fi
+python3 - <<'PY' >/dev/null 2>&1 || true
+import os, signal
+skip = {{os.getpid(), os.getppid()}}
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    if pid in skip:
+        continue
+    try:
+        argv = open(f"/proc/{{pid}}/cmdline", "rb").read().split(b"\x00")
+        if argv and b"python" in os.path.basename(argv[0]) and any(b"vision_encoder.py" in a for a in argv[1:]):
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+PY
+sleep 0.5
+# 3. Relaunch detached with stdout/stderr/stdin closed so SSH returns immediately
+cd "$HOME" || exit 1
+if [ -s "$d/run/vision.cmd" ]; then
+  vcmd=$(cat "$d/run/vision.cmd")
+  setsid nohup sh -c "exec $vcmd" > "$d/logs/vision.log" 2>&1 < /dev/null &
+else
+  setsid nohup "$HOME/venvs/vision/bin/python" -u dsgb10/vision/code/vision_encoder.py \
+    --model "$d/model" --host "{bind_host}" --port "{bind_port}" \
+    --max-images 50 --max-rows 55000 --cache-mb 2048 > "$d/logs/vision.log" 2>&1 < /dev/null &
+fi
+echo $! > "$d/run/vision.pid"
+"#
+    );
+
+    if let Some(remote_host) = resolve_vision_ssh_target(vision_addr, explicit_host) {
+        let ctrl_path = ssh_control_path();
+        let mut cmd = Command::new("ssh");
+        cmd.args(build_ssh_control_args(&ctrl_path));
+        cmd.args([remote_host.as_str(), script.as_str()]);
+        let _ = run_command_with_timeout(&mut cmd, Duration::from_secs(20));
+    } else {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", script.as_str()]);
+        let _ = run_command_with_timeout(&mut cmd, Duration::from_secs(20));
+    }
+}
+
 /// Non-blocking TCP reachability check (e.g., vision encoder at `10.99.0.2:18950` or infer bridge `192.168.1.33:8338`).
 pub fn check_tcp_port(addr: &str, timeout: Duration) -> bool {
     let clean = addr.trim().strip_prefix("tcp://").unwrap_or(addr.trim());
@@ -756,5 +947,57 @@ Buffers:           512000 kB
             resolve_infer_gateway_ssh_target("192.168.1.33:8338", Some("localhost")),
             None
         );
+    }
+
+    #[test]
+    fn check_vision_health_handles_ok_and_cuda_oom() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let addr = format!("127.0.0.1:{port}");
+
+        let handle = thread::spawn(move || {
+            // 1st probe: healthy reply with 16 dummy embedding bytes
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut len_b = [0u8; 4];
+                s.read_exact(&mut len_b).unwrap();
+                let req_len = u32::from_le_bytes(len_b) as usize;
+                let mut req = vec![0u8; req_len];
+                s.read_exact(&mut req).unwrap();
+                let hdr = br#"{"ok":true,"images":[{"rows":184}]}"#;
+                let data = [0u8; 16];
+                s.write_all(&(hdr.len() as u32).to_le_bytes()).unwrap();
+                s.write_all(hdr).unwrap();
+                s.write_all(&(data.len() as u64).to_le_bytes()).unwrap();
+                s.write_all(&data).unwrap();
+            }
+            // 2nd probe: CUDA OOM error reply (mimics failed warm-up on fragmented GB10)
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut len_b = [0u8; 4];
+                s.read_exact(&mut len_b).unwrap();
+                let req_len = u32::from_le_bytes(len_b) as usize;
+                let mut req = vec![0u8; req_len];
+                s.read_exact(&mut req).unwrap();
+                let hdr = br#"{"ok":false,"error":"CUDA error: out of memory\nReturning 2 from cuDevicePrimaryCtxRetain"}"#;
+                s.write_all(&(hdr.len() as u32).to_le_bytes()).unwrap();
+                s.write_all(hdr).unwrap();
+                s.write_all(&0u64.to_le_bytes()).unwrap();
+            }
+        });
+
+        let (ok1, err1) = check_vision_health(&addr, Duration::from_secs(2));
+        assert!(ok1);
+        assert!(err1.is_empty());
+
+        let (ok2, err2) = check_vision_health(&addr, Duration::from_secs(2));
+        assert!(!ok2);
+        assert_eq!(err2, "CUDA error: out of memory");
+
+        handle.join().unwrap();
+
+        assert_eq!(
+            resolve_vision_ssh_target("10.99.0.2:18950", Some("spark-2")).as_deref(),
+            Some("spark-2")
+        );
+        assert_eq!(resolve_vision_ssh_target("127.0.0.1:18950", None), None);
     }
 }

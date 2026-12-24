@@ -17,8 +17,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cluster::{
-    aggregate_cluster_stats, check_inference_health, check_tcp_port, heal_infer_gateway,
-    heal_mainnet_gateway, sample_cluster_telemetry, SparkTelemetry,
+    aggregate_cluster_stats, check_inference_health, check_tcp_port, check_vision_health,
+    heal_infer_gateway, heal_mainnet_gateway, heal_vision_encoder, sample_cluster_telemetry,
+    SparkTelemetry,
 };
 use controller::{get_profile, WatchdogController};
 use json_mini::{parse as parse_json, JsonValue};
@@ -72,6 +73,7 @@ struct Args {
     profile: Option<String>,
     metrics_url: String,
     vision_addr: String,
+    vision_host: Option<String>,
     infer_bridge_addr: String,
     infer_gateway_host: Option<String>,
     install_systemd: bool,
@@ -101,7 +103,15 @@ impl Args {
         let mut gw_service = "pearl-gateway-mainnet.service".to_string();
         let mut profile: Option<String> = None;
         let mut metrics_url = "http://127.0.0.1:8888/metrics".to_string();
-        let mut vision_addr = "10.99.0.2:18950".to_string();
+        let mut vision_addr = env::var("PEARL_VISION_ADDR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "10.99.0.2:18950".to_string());
+        let mut vision_host = env::var("PEARL_VISION_HOST")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let mut infer_bridge_addr = env::var("PEARL_INFER_BRIDGE_ADDR")
             .ok()
             .map(|s| s.trim().to_string())
@@ -182,6 +192,10 @@ impl Args {
                 "--vision-addr" => {
                     vision_addr = next_val("--vision-addr")?;
                 }
+                "--vision-host" => {
+                    let h = next_val("--vision-host")?.trim().to_string();
+                    vision_host = if h.is_empty() { None } else { Some(h) };
+                }
                 "--infer-bridge-addr" => {
                     infer_bridge_addr = next_val("--infer-bridge-addr")?;
                 }
@@ -217,6 +231,7 @@ impl Args {
             profile,
             metrics_url,
             vision_addr,
+            vision_host,
             infer_bridge_addr,
             infer_gateway_host,
             install_systemd,
@@ -241,7 +256,8 @@ OPTIONS:
   --gateway-script <PATH>    Fallback path to peryn-gateway.py when systemd unit is unavailable
   --gw-service <UNIT>        Systemd user unit for mainnet gateway (default: pearl-gateway-mainnet.service)
   --metrics-url <URL>        dsfront metrics endpoint (default: http://127.0.0.1:8888/metrics)
-  --vision-addr <HOST:PORT>  Vision encoder TCP health address (default: 10.99.0.2:18950)
+  --vision-addr <HOST:PORT>  Vision encoder address for CUDA health probes (default: $PEARL_VISION_ADDR or 10.99.0.2:18950)
+  --vision-host <H>          SSH host for remote vision encoder self-heal (default: $PEARL_VISION_HOST or parsed from vision addr)
   --infer-bridge-addr <ADDR> Infer gateway bridge TCP address (default: $PEARL_INFER_BRIDGE_ADDR or 127.0.0.1:8338)
   --infer-gateway-host <H>   SSH host for remote infer gateway self-heal (default: $PEARL_INFER_GATEWAY_HOST or parsed from bridge addr)
   --install-systemd          Install and start ~/.config/systemd/user/pearl-watchdog.service
@@ -439,6 +455,7 @@ fn build_status_json(
     infer_active: bool,
     dsfront_healthy: bool,
     vision_healthy: bool,
+    vision_err: &str,
     infer_bridge_healthy: bool,
     min_mem_gib: Option<f64>,
     mem_tight_host: &str,
@@ -482,6 +499,7 @@ fn build_status_json(
         ("infer_active", JsonValue::Bool(infer_active)),
         ("dsfront_healthy", JsonValue::Bool(dsfront_healthy)),
         ("vision_healthy", JsonValue::Bool(vision_healthy)),
+        ("vision_error", JsonValue::Str(vision_err.to_string())),
         ("infer_bridge_healthy", JsonValue::Bool(infer_bridge_healthy)),
         ("hottest_spark", JsonValue::Str(hottest_host)),
         ("hottest_temp_c", JsonValue::Float(hottest_temp)),
@@ -502,6 +520,10 @@ fn build_status_json(
         (
             "infer_gateway_restarts",
             JsonValue::Int(ctrl.infer_gw_restarts as i64),
+        ),
+        (
+            "vision_restarts",
+            JsonValue::Int(ctrl.vision_restarts as i64),
         ),
         ("last_action", JsonValue::Str(ctrl.last_action.clone())),
         ("last_action_ts", JsonValue::Int(ctrl.last_action_ts as i64)),
@@ -528,6 +550,12 @@ fn install_systemd(args: &Args) -> io::Result<()> {
     }
     if let Some(ref prof) = args.profile {
         exec_cmd.push_str(&format!(" --profile {prof}"));
+    }
+    if args.vision_addr != "10.99.0.2:18950" {
+        exec_cmd.push_str(&format!(" --vision-addr {}", args.vision_addr));
+    }
+    if let Some(ref host) = args.vision_host {
+        exec_cmd.push_str(&format!(" --vision-host {host}"));
     }
     if args.infer_bridge_addr != "127.0.0.1:8338" {
         exec_cmd.push_str(&format!(" --infer-bridge-addr {}", args.infer_bridge_addr));
@@ -600,6 +628,10 @@ fn main() {
         ctrl.mode, ctrl.profile_name, ctrl.target_temp_c, ctrl.effective_pct, ctrl.max_pct
     ));
 
+    let mut last_vision_deep_probe_ts = 0.0f64;
+    let mut cached_vision_healthy = false;
+    let mut cached_vision_err = String::new();
+
     while !signals::should_stop() {
         let now = now_unix_f64();
 
@@ -625,7 +657,20 @@ fn main() {
         }
 
         let (dsfront_healthy, infer_active) = check_inference_health(&args.metrics_url);
-        let vision_healthy = check_tcp_port(&args.vision_addr, Duration::from_millis(400));
+        let need_deep_vision_probe = args.once
+            || last_vision_deep_probe_ts == 0.0
+            || !cached_vision_healthy
+            || (now - last_vision_deep_probe_ts) >= 30.0
+            || !check_tcp_port(&args.vision_addr, Duration::from_millis(400));
+        let (vision_healthy, vision_err) = if need_deep_vision_probe {
+            last_vision_deep_probe_ts = now;
+            let res = check_vision_health(&args.vision_addr, Duration::from_secs(5));
+            cached_vision_healthy = res.0;
+            cached_vision_err = res.1.clone();
+            res
+        } else {
+            (cached_vision_healthy, cached_vision_err.clone())
+        };
         let infer_bridge_healthy =
             check_tcp_port(&args.infer_bridge_addr, Duration::from_millis(400));
 
@@ -662,6 +707,16 @@ fn main() {
             heal_infer_gateway(&args.infer_bridge_addr, args.infer_gateway_host.as_deref());
         }
 
+        let (should_heal_vis, vis_reason) =
+            ctrl.check_vision_heal(vision_healthy, &vision_err, now);
+        if should_heal_vis {
+            log_line(&format!(
+                "pearl-watchdog: SELF-HEALING vision encoder ({vis_reason})"
+            ));
+            heal_vision_encoder(&args.vision_addr, args.vision_host.as_deref());
+            last_vision_deep_probe_ts = 0.0;
+        }
+
         // 5. Write atomic status JSON for pearl-ctl.sh & sparkDash
         let status = build_status_json(
             now,
@@ -670,6 +725,7 @@ fn main() {
             infer_active,
             dsfront_healthy,
             vision_healthy,
+            &vision_err,
             infer_bridge_healthy,
             min_mem_gib,
             &mem_tight_host,
@@ -805,6 +861,7 @@ mod tests {
             false,
             true,
             true,
+            "",
             true,
             Some(14.25),
             "spark-3",
@@ -829,6 +886,7 @@ mod tests {
             "infer_active",
             "dsfront_healthy",
             "vision_healthy",
+            "vision_error",
             "infer_bridge_healthy",
             "hottest_spark",
             "hottest_temp_c",
@@ -841,6 +899,7 @@ mod tests {
             "thermal_backoffs",
             "gateway_restarts",
             "infer_gateway_restarts",
+            "vision_restarts",
             "last_action",
             "last_action_ts",
         ];
@@ -935,7 +994,7 @@ mod tests {
                 },
             );
         }
-        let status = build_status_json(now, &ctrl, &telem, false, true, true, false, Some(16.0), "spark-1");
+        let status = build_status_json(now, &ctrl, &telem, false, true, true, "", false, Some(16.0), "spark-1");
         let parsed = parse_json(&status.to_pretty_string()).expect("valid JSON");
         assert_eq!(
             parsed

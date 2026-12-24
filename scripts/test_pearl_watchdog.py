@@ -115,6 +115,22 @@ class TestWatchdogController(unittest.TestCase):
         self.assertTrue(heal2)
         self.assertIn("testnet2", reason2)
 
+    def test_vision_self_heal_cuda_oom_and_cooldown(self):
+        c = pw.WatchdogController(profile="med", vision_unhealthy_s=30.0, vision_restart_cooldown_s=180.0)
+        heal0, _ = c.check_vision_heal(False, "CUDA error: out of memory", 1000.0)
+        self.assertFalse(heal0)
+        heal1, reason1 = c.check_vision_heal(False, "CUDA error: out of memory", 1035.0)
+        self.assertTrue(heal1)
+        self.assertIn("CUDA error: out of memory", reason1)
+        self.assertEqual(c.vision_restarts, 1)
+        # Cooldown prevents thrashing
+        c.check_vision_heal(False, "CUDA error: out of memory", 1050.0)
+        heal2, _ = c.check_vision_heal(False, "CUDA error: out of memory", 1100.0)
+        self.assertFalse(heal2)
+        # Recovery clears timer
+        c.check_vision_heal(True, "", 1150.0)
+        self.assertEqual(c.vision_unhealthy_since, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
