@@ -56,6 +56,7 @@ PEARL_INFER_MIN_M=256
 PEARL_INFER_LAYER_STRIDE=1
 PEARL_INFER_WKV=1
 PEARL_INFER_WQB=1
+PEARL_DECODE_MINE=0
 PEARL_INFER_TOA_WQB=1
 PEARL_INFER_WOB=1
 # Skip L=20..39 CED-skipped layers by default (reclaims ~1.05 GiB RAM/Spark, helps avoid swap, 100% prefill FLOPs kept)
