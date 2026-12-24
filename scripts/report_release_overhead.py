@@ -126,8 +126,8 @@ def main() -> None:
     )
 
     print("\n## 2. Historical Release Progression (v0.3.4 -> v0.9.2, Each vs Its Own Same-Session OFF)\n")
-    print("| Release | 92K TTFT | 64K Prefill | C=8 64K Burst | C=8 Mixed | Output Decode | 6-Day Weighted |")
-    print("|---|---:|---:|---:|---:|---:|---:|")
+    print("| Release | 92K TTFT | 64K Prefill | C=8 64K Burst | C=8 Mixed | Output Decode | 6-Day Weighted (As Shipped) | 6-Day Weighted (Prefill-Only) |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|")
 
     releases = [
         ("v0.3.4",   "goal10_modeA_1_stock_mia.json",   "goal10_modeA_3_pearl_opt_only.json", None, None, True),
@@ -171,14 +171,18 @@ def main() -> None:
                 if dovs: d_pct = sum(dovs) / len(dovs)
 
         pf_eff = (t_pct if t_pct is not None else pf64_pct)
+        # Prefill-only 6-day weighted: applies each release's measured prefill overhead to 7.8% prefill GPU share
+        # (for v0.9.2, MIN_M=64 skips <256 uncached tokens -> 91% of uncached tokens; earlier releases mined >=32 -> ~99%)
+        ge_share = tp["ge256_share"] if not dec_mined else 0.99
+        w_pf_only = tp["w_pf"] * (pf_eff * ge_share)
         if not dec_mined:
-            w_ov = tp["w_pf"] * (pf_eff * tp["ge256_share"])
+            w_shipped = w_pf_only
             d_str = "off (0 TF)"
         else:
-            w_ov = tp["w_pf"] * pf_eff + tp["w_dec"] * d_pct
+            w_shipped = tp["w_pf"] * (pf_eff * ge_share) + tp["w_dec"] * d_pct
             d_str = f"{d_pct:+.2f}%"
         f = lambda x: f"{x:+.2f}%" if x is not None else "—"
-        print(f"| {ver} | {f(t_pct)} | {f(pf64_pct)} | {f(p_pct)} | {f(m_pct)} | {d_str} | {w_ov:+.2f}% |")
+        print(f"| {ver} | {f(t_pct)} | {f(pf64_pct)} | {f(p_pct)} | {f(m_pct)} | {d_str} | {w_shipped:+.2f}% | {w_pf_only:+.2f}% |")
 
 
 if __name__ == "__main__":
