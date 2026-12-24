@@ -1550,6 +1550,79 @@ def main() -> None:
         "PEARL_V4_V070",
     )
 
+    # 14. Wave A + Wave B: Bug A fix (run_local_wqb BF16 -> FP8 qq_loc/qs_loc), comm-shadow prestage_infer_a_fp8
+    #     for TOA wq_b (hiding A-prep behind kv_write/compressor/allgather/indexer), and PEARL_INFER_SHARED_SHADOW_ONLY.
+    #     Uses distinct marker "PEARL_V4_WAVE_AB" so it applies cleanly to both fresh and v0.7.0-patched ds41f trees.
+    patch_file(
+        eng / "model" / "prefill.cu",
+        [
+            (
+                '      if (pearl_rt->try_infer_gemm_fp8_split4(pearl_toa_wqb4_h[L], n4, p.qr, out0, out1, out2, out3, kQ, st)) {',
+                '      if (pearl_rt->try_infer_gemm_fp8_split4(pearl_toa_wqb4_h[L], n4, qq_loc, qs_loc, out0, out1, out2, out3, kQ, st)) {  // PEARL_V4_WAVE_AB',
+            ),
+            (
+                "    if (pack_qkv) {\n"
+                "      attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);\n"
+                "      dsk::act_quant(p.qr, n, kQLora, p.qq + (size_t)r0 * kQLora, p.qs + (size_t)r0 * (kQLora / 32), st);\n"
+                "      attn::kv_write(U(p.kvx + (size_t)r0 * kHead), U(w.kv_norm), p.pos + r0, tab, win, nullptr, n, st);\n"
+                "    }",
+                "    if (pack_qkv) {\n"
+                "      attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);\n"
+                "      dsk::act_quant(p.qr, n, kQLora, p.qq + (size_t)r0 * kQLora, p.qs + (size_t)r0 * (kQLora / 32), st);\n"
+                "      if (pearl_rt && toa && !need_q_ag && L < 20 && (n & ~3) > 0) {\n"
+                "        const int wqb_pre_h = (kRanks == 4 && pearl_toa_wqb4_h[L] >= 0) ? pearl_toa_wqb4_h[L] : pearl_toa_wqb_handles[L][0];\n"
+                "        if (wqb_pre_h >= 0) {\n"
+                "          pearl_rt->prestage_infer_a_fp8(wqb_pre_h, p.qq + (size_t)r0 * kQLora, p.qs + (size_t)r0 * (kQLora / 32), n & ~3, st);\n"
+                "        }\n"
+                "      }\n"
+                "      attn::kv_write(U(p.kvx + (size_t)r0 * kHead), U(w.kv_norm), p.pos + r0, tab, win, nullptr, n, st);\n"
+                "    }",
+            ),
+            (
+                "  } else {\n"
+                "    comm::allgather_multi(ch, ag, nag, st);\n"
+                "    // the window: the 127 positions before the chunk (none in the replay), then the chunk's own keys.\n"
+                "    // Overlap ring_copy (+ kv_write + compressor_emit_p when not packed/local) on p.cs with wq_b on st.\n"
+                "    cs_after(p, st, 0);",
+                "  } else {\n"
+                "    comm::allgather_multi(ch, ag, nag, st);\n"
+                "    if (pearl_rt && toa && need_q_ag && L < 20 && (n & ~3) > 0) {\n"
+                "      const int wqb_pre_h = (kRanks == 4 && pearl_toa_wqb4_h[L] >= 0) ? pearl_toa_wqb4_h[L] : pearl_toa_wqb_handles[L][0];\n"
+                "      if (wqb_pre_h >= 0) {\n"
+                "        pearl_rt->prestage_infer_a_fp8(wqb_pre_h, p.qq + (size_t)r0 * kQLora, p.qs + (size_t)r0 * (kQLora / 32), n & ~3, st);\n"
+                "      }\n"
+                "    }\n"
+                "    // the window: the 127 positions before the chunk (none in the replay), then the chunk's own keys.\n"
+                "    // Overlap ring_copy (+ kv_write + compressor_emit_p when not packed/local) on p.cs with wq_b on st.\n"
+                "    cs_after(p, st, 0);",
+            ),
+            (
+                '  const bool do_shared = std::getenv("PEARL_INFER_SHARED") && std::atoi(std::getenv("PEARL_INFER_SHARED")) != 0;  // PEARL_V4_SHARED_FP8',
+                '  const bool do_shared_shadow = std::getenv("PEARL_INFER_SHARED_SHADOW_ONLY") && std::atoi(std::getenv("PEARL_INFER_SHARED_SHADOW_ONLY")) != 0;\n'
+                '  const bool do_shared = (std::getenv("PEARL_INFER_SHARED") && std::atoi(std::getenv("PEARL_INFER_SHARED")) != 0) || do_shared_shadow;  // PEARL_V4_SHARED_FP8',
+            ),
+            (
+                "    pearl_shared_slice(L, M, Mh, 0, st);\n"
+                "    rs_join(p, st);  // ag(B) done; p.cs now free for sh(B) overlapped with FULL-M bkt+up!\n"
+                "    if (prof) pev_rec(7, st);\n"
+                "    // 3. Launch sh(B) on p.cs overlapped with FULL-M bkt+up on st (zero up split!)\n"
+                "    cs_after(p, st, 2);\n"
+                "    pearl_shared_slice(L, M, M - Mh, Mh, p.cs);",
+                "    if (pearl_rt && pearl_rt->infer_shared_shadow_only()) {\n"
+                "      dsk::moe_shared_slice(p.yq, p.ys, M, Mh, 0, kExperts, w.moe, p.moe_ws, st);\n"
+                "    } else {\n"
+                "      pearl_shared_slice(L, M, Mh, 0, st);\n"
+                "    }\n"
+                "    rs_join(p, st);  // ag(B) done; p.cs now free for sh(B) overlapped with FULL-M bkt+up!\n"
+                "    if (prof) pev_rec(7, st);\n"
+                "    // 3. Launch sh(B) on p.cs overlapped with FULL-M bkt+up on st (zero up split!)\n"
+                "    cs_after(p, st, 2);\n"
+                "    pearl_shared_slice(L, M, M - Mh, Mh, p.cs);",
+            ),
+        ],
+        "PEARL_V4_WAVE_AB",
+    )
+
     print("All ds41f patches applied cleanly!")
 
 

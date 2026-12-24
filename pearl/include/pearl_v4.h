@@ -201,7 +201,8 @@ void launch_prequant_row_fp8_merkle(const uint8_t* d_row_fp8, const uint8_t* d_u
                                     const uint32_t* d_seed_b8 = nullptr,
                                     uint8_t hash_id_a = kHashId1024, uint32_t h = 4,
                                     DeviceAKeys* d_a_keys_out = nullptr,
-                                    int32_t* d_merkle_cnt = nullptr);
+                                    int32_t* d_merkle_cnt = nullptr,
+                                    bool write_codes = true);
 
 // 6d. Fused decode A-prep: prequant_row_fp8 + dual Merkle + finalize_a_keys + noisy_quant_a.
 //     Supports m <= 16 (m % 4 == 0) and (m * k) <= 32768 (covers all decode wq_b/wo_b M=4..16 and wq_a M=4).
@@ -282,6 +283,24 @@ void launch_noisy_quant(const int8_t* d_codes, const uint16_t* d_scales,
                         float* d_splitk_partials = nullptr,
                         uint32_t* d_splitk_cnt = nullptr,
                         const float* d_gram_g32 = nullptr);
+
+// 9b. Zero-materialization NoisyQuant for A-side (side == 0) directly from L2-hot row-FP8 activations!
+//     Reads d_row_fp8 (with streaming .cs evict_first hint) + d_ue8m0_row, recomputes block-16 prequant
+//     codes/scales in registers (zero DRAM materialization of d_codes/d_scales), mixes alpha*X + beta*(E@F),
+//     and writes d_prime_out with L2-allocating stores so infer_gemm hits L2 on A'.
+void launch_noisy_quant_from_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_row,
+                                 const float* d_sumsq, const float* d_amax,
+                                 const uint32_t* d_noise_key8,
+                                 const uint8_t* d_f_self,   // k x 32 FP8 E4M3
+                                 const uint8_t* d_f_other,  // k x 32 or [k/64][32][64] FP8 E4M3 (nullable if !d_peel_out)
+                                 uint8_t* d_prime_out,      // rows x k FP8 E4M3
+                                 uint8_t* d_e_out,          // rows x 32 FP8 E4M3 (nullable)
+                                 float* d_inv_alpha_out,    // rows (nullable)
+                                 __nv_bfloat16* d_peel_out, // rows x 64 bf16 (nullable)
+                                 int rows, int k, cudaStream_t st,
+                                 bool f_other_tiled_t = false,
+                                 float* d_splitk_partials = nullptr,
+                                 uint32_t* d_splitk_cnt = nullptr);
 
 // 10. High-throughput SM121 FP8 Mining GEMM (idle mode — NO peel, NO output store!).
 //     Computes A' @ B'^T with Blackwell unit-scale kind::mxf8f6f4 (2x FP8 Tensor Core rate),

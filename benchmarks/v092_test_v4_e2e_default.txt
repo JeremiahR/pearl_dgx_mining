@@ -1,0 +1,101 @@
+
+=== Test 1: GPU Merkle Tree vs Rust pearl-blake3 ===
+  [PASS] size=    1024 bytes (    1 leaves) exact match
+  [PASS] size=    2048 bytes (    2 leaves) exact match
+  [PASS] size=    3072 bytes (    3 leaves) exact match
+  [PASS] size=   13312 bytes (   13 leaves) exact match
+  [PASS] size=   65536 bytes (   64 leaves) exact match
+  [PASS] size= 1048576 bytes ( 1024 leaves) exact match
+  [PASS] size=16777216 bytes (16384 leaves) exact match
+
+=== Test 2 & 3: End-to-End GPU Idle Mine -> Rust verify_plain_proof ===
+  [PASS] GPU DeviceAKeys (HA, seed_A, noise_key_A, jackpot_key) match Rust bit-for-bit!
+  [HIT] GPU found winning tile: row=3 col=1 (m=256 n=256 k=1024)
+  jackpot: 7db9973cc0a6e0fe5dc5a629968e7f451a951637e9d159da88ce8fe85bf0421a
+  [PASS] Rust zk-pow verify_plain_proof SUCCEEDED! (PlainProofV4 base64 len=232804)
+
+=== Test 4: Inference-Fused NoisyGEMM (Peel Accuracy + Consensus Proof) ===
+  [INFO] Inference peeled NoisyGEMM rel L2 error vs FP32 ref = 0.0435 (expected ~0.04-0.06 for FP8+noise)
+  [PASS] Inference-fused NoisyGEMM output accurate AND proof verified by zk-pow!
+
+=== Test 4b: wq_b (8192x1280) Row-FP8 Activation + BM=64 & BM=128 (incl. M%8==4) Accuracy/Proof/Bench ===
+  [PASS] wq_b  44x8192x1280 (BM=64): rel_L2=0.0469, zk-pow VERIFIED, E2E=0.065 ms (14.2 TFLOP/s)
+  [PASS] wq_b  64x8192x1280 (BM=64): rel_L2=0.0441, zk-pow VERIFIED, E2E=0.089 ms (15.2 TFLOP/s)
+  [PASS] wq_b 124x8192x1280 (BM=128): rel_L2=0.0454, zk-pow VERIFIED, E2E=0.076 ms (34.0 TFLOP/s)
+  [PASS] wq_b 256x8192x1280 (BM=128): rel_L2=0.0454, zk-pow VERIFIED, E2E=0.105 ms (51.2 TFLOP/s)
+
+=== Test 4c: Shared FP8 Expert [w1; w3] (576+576=1152 x 5120) Dual-Ptr Prequant + SwiGLU + zk-pow Proof ===
+  [PASS] Dual-pointer L1 FP8 prequant (576+576=1152 x 5120) matches single-buffer ref bit-for-bit!
+  [PASS] sh_w13  64x1152x5120 + SwiGLU+act_quant: rel_L2=0.0662, zk-pow VERIFIED!
+  [PASS] sh_w13 124x1152x5120 + SwiGLU+act_quant: rel_L2=0.0690, zk-pow VERIFIED!
+
+=== Test 4c & 4d: v0.2 Fused Prequant-Merkle + SUM4 + Decode 1-CTA/BM16 + CUDA Graph Capture ===
+  [PASS] fused launch_prequant_row_fp8_merkle 64x1280 bit-exact match
+  [PASS] fused launch_prequant_row_fp8_merkle 64x2048 bit-exact match
+  [PASS] fused launch_prequant_row_fp8_merkle 64x5120 bit-exact match
+  [PASS] DECODE CUDA-GRAPH wq_b M= 4 (8192x1280): rel_L2=0.0442, zk-pow VERIFIED, latency=109.4 us (96 GB/s eff, calls=101)
+  [PASS] DECODE RMSNORM+PDL CUDA-GRAPH wq_b M= 4 (8192x1280): rel_L2=0.0436, zk-pow VERIFIED!
+  [PASS] DECODE CUDA-GRAPH wq_b M= 8 (8192x1280): rel_L2=0.0486, zk-pow VERIFIED, latency=114.2 us (92 GB/s eff, calls=101)
+  [PASS] DECODE RMSNORM+PDL CUDA-GRAPH wq_b M= 8 (8192x1280): rel_L2=0.0432, zk-pow VERIFIED!
+  [PASS] DECODE CUDA-GRAPH wq_b M=12 (8192x1280): rel_L2=0.0466, zk-pow VERIFIED, latency=117.9 us (89 GB/s eff, calls=101)
+  [PASS] DECODE RMSNORM+PDL CUDA-GRAPH wq_b M=12 (8192x1280): rel_L2=0.0456, zk-pow VERIFIED!
+  [PASS] DECODE CUDA-GRAPH wq_b M=16 (8192x1280): rel_L2=0.0443, zk-pow VERIFIED, latency=119.4 us (88 GB/s eff, calls=101)
+  [PASS] DECODE RMSNORM+PDL CUDA-GRAPH wq_b M=16 (8192x1280): rel_L2=0.0440, zk-pow VERIFIED!
+  [PASS] DECODE CUDA-GRAPH wo_b M= 4 (5120x2048): rel_L2=0.0475, zk-pow VERIFIED, latency=88.5 us (118 GB/s eff, calls=101)
+  [PASS] DECODE CUDA-GRAPH wo_b M= 8 (5120x2048): rel_L2=0.0403, zk-pow VERIFIED, latency=86.5 us (121 GB/s eff, calls=101)
+  [PASS] DECODE CUDA-GRAPH wo_b M=12 (5120x2048): rel_L2=0.0489, zk-pow VERIFIED, latency=98.7 us (106 GB/s eff, calls=101)
+  [PASS] DECODE CUDA-GRAPH wo_b M=16 (5120x2048): rel_L2=0.0459, zk-pow VERIFIED, latency=98.3 us (107 GB/s eff, calls=101)
+
+=== Test 6: Wave A PEARL_NOWRITE_A (write_codes=false + noisy_quant_from_fp8) Bit-Exact + Lazy Hit ZK ===
+  [PASS] NOWRITE_A K=1280 across M={32,512,1536,1680,2056,3072}: 0 bit diffs in roots/keys/A'/inv_alpha/peel!
+  [PASS] NOWRITE_A K=2048 across M={32,512,1536,1680,2056,3072}: 0 bit diffs in roots/keys/A'/inv_alpha/peel!
+  [PASS] NOWRITE_A K=5120 across M={32,512,1536,1680,2056,3072}: 0 bit diffs in roots/keys/A'/inv_alpha/peel!
+  [PASS] NOWRITE_A lazy hit reconstruction 512x1280x5120 (hid_a=3) zk-pow VERIFIED!
+
+=== Test 7: Wave A cat4 TOA wq_b split4 (N=32768, K=1280) Bit-Exact BF16 + Lottery + ZK ===
+  [PASS] cat4 split4  512x32768x1280 (NOWRITE_A, hid_a=3): 0 BF16 bit diffs, zk-pow VERIFIED!
+  [PASS] cat4 split4 3072x32768x1280 (NOWRITE_A, hid_a=3): 0 BF16 bit diffs, zk-pow VERIFIED!
+
+=== Test 8: Wave B Decode GEMM (PEARL_DEC_BN32=default) Bit-Exact vs Infer Ref + Lottery + ZK ===
+  [PASS] DECODE wq_b M= 4 (8192x1280, hid_a=0): 0 BF16 bit diffs vs infer_gemm, zk-pow VERIFIED!
+  [PASS] DECODE wq_b M= 8 (8192x1280, hid_a=1): 0 BF16 bit diffs vs infer_gemm, zk-pow VERIFIED!
+  [PASS] DECODE wq_b M=12 (8192x1280, hid_a=1): 0 BF16 bit diffs vs infer_gemm, zk-pow VERIFIED!
+  [PASS] DECODE wq_b M=16 (8192x1280, hid_a=2): 0 BF16 bit diffs vs infer_gemm, zk-pow VERIFIED!
+  [PASS] DECODE wo_b M= 4 (5120x2048, hid_a=0): 0 BF16 bit diffs vs infer_gemm, zk-pow VERIFIED!
+  [PASS] DECODE wo_b M= 8 (5120x2048, hid_a=1): 0 BF16 bit diffs vs infer_gemm, zk-pow VERIFIED!
+  [PASS] DECODE wo_b M=12 (5120x2048, hid_a=2): 0 BF16 bit diffs vs infer_gemm, zk-pow VERIFIED!
+  [PASS] DECODE wo_b M=16 (5120x2048, hid_a=2): 0 BF16 bit diffs vs infer_gemm, zk-pow VERIFIED!
+
+=== Test 5: GB10 Idle Mining Variant & Shape Sweep ===
+  2048x8192 x2048 [128x128x64(8x1)] GEMM+Lot = 0.545 ms -> 126.1 TFLOP/s
+  2048x8192 x2048 [128x256x64(8x2)] GEMM+Lot = 0.627 ms -> 109.6 TFLOP/s
+  2048x8192 x2048 [128x128x128(s2)] GEMM+Lot = 0.581 ms -> 118.4 TFLOP/s
+  2048x8192 x2048 [128x128x64(4x2)] GEMM+Lot = 0.466 ms -> 147.4 TFLOP/s
+  2048x8192 x2048 [128x128x64(2x2)] GEMM+Lot = 0.385 ms -> 178.7 TFLOP/s
+  2048x8192 x2048 [BEST E2E 128x128x64(2x2)] = 0.456 ms -> 150.7 TFLOP/s (4x Sparks: 603.0 TFLOP/s)
+  4096x6144 x2048 [128x128x64(8x1)] GEMM+Lot = 0.811 ms -> 127.1 TFLOP/s
+  4096x6144 x2048 [128x256x64(8x2)] GEMM+Lot = 0.915 ms -> 112.6 TFLOP/s
+  4096x6144 x2048 [128x128x128(s2)] GEMM+Lot = 0.800 ms -> 128.9 TFLOP/s
+  4096x6144 x2048 [128x128x64(4x2)] GEMM+Lot = 0.682 ms -> 151.2 TFLOP/s
+  4096x6144 x2048 [128x128x64(2x2)] GEMM+Lot = 0.530 ms -> 194.5 TFLOP/s
+  4096x6144 x2048 [BEST E2E 128x128x64(2x2)] = 0.663 ms -> 155.4 TFLOP/s (4x Sparks: 621.6 TFLOP/s)
+  2048x12288x2048 [128x128x64(8x1)] GEMM+Lot = 0.820 ms -> 125.6 TFLOP/s
+  2048x12288x2048 [128x256x64(8x2)] GEMM+Lot = 0.901 ms -> 114.4 TFLOP/s
+  2048x12288x2048 [128x128x128(s2)] GEMM+Lot = 0.841 ms -> 122.5 TFLOP/s
+  2048x12288x2048 [128x128x64(4x2)] GEMM+Lot = 0.730 ms -> 141.2 TFLOP/s
+  2048x12288x2048 [128x128x64(2x2)] GEMM+Lot = 0.534 ms -> 193.2 TFLOP/s
+  2048x12288x2048 [BEST E2E 128x128x64(2x2)] = 0.587 ms -> 175.6 TFLOP/s (4x Sparks: 702.3 TFLOP/s)
+  2048x8192 x4096 [128x128x64(8x1)] GEMM+Lot = 1.055 ms -> 130.2 TFLOP/s
+  2048x8192 x4096 [128x256x64(8x2)] GEMM+Lot = 1.139 ms -> 120.7 TFLOP/s
+  2048x8192 x4096 [128x128x128(s2)] GEMM+Lot = 1.038 ms -> 132.4 TFLOP/s
+  2048x8192 x4096 [128x128x64(4x2)] GEMM+Lot = 0.881 ms -> 156.1 TFLOP/s
+  2048x8192 x4096 [128x128x64(2x2)] GEMM+Lot = 0.729 ms -> 188.6 TFLOP/s
+  2048x8192 x4096 [BEST E2E 128x128x64(2x2)] = 0.866 ms -> 158.7 TFLOP/s (4x Sparks: 635.0 TFLOP/s)
+  4096x8192 x4096 [128x128x64(8x1)] GEMM+Lot = 2.044 ms -> 134.5 TFLOP/s
+  4096x8192 x4096 [128x256x64(8x2)] GEMM+Lot = 2.271 ms -> 121.0 TFLOP/s
+  4096x8192 x4096 [128x128x128(s2)] GEMM+Lot = 1.986 ms -> 138.4 TFLOP/s
+  4096x8192 x4096 [128x128x64(4x2)] GEMM+Lot = 1.782 ms -> 154.2 TFLOP/s
+  4096x8192 x4096 [128x128x64(2x2)] GEMM+Lot = 1.403 ms -> 195.9 TFLOP/s
+  4096x8192 x4096 [BEST E2E 128x128x64(2x2)] = 1.643 ms -> 167.3 TFLOP/s (4x Sparks: 669.2 TFLOP/s)
+
+ALL TESTS PASSED!

@@ -128,6 +128,26 @@ __device__ __forceinline__ void load_2d(void* smem_dst, const CUtensorMap* tmap,
 #endif
 }
 
+__device__ __forceinline__ void load_2d_evict_first(void* smem_dst, const CUtensorMap* tmap,
+                                                    int32_t coord_x, int32_t coord_y, uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint32_t dst_addr = smem_ptr_u32(smem_dst);
+  uint32_t bar_addr = smem_ptr_u32(bar);
+  constexpr uint64_t kEvictFirstHint = 0x12F0000000000000ULL;
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+      "[%0], [%1, {%2, %3}], [%4], %5;\n"
+      ::"r"(dst_addr), "l"(tmap), "r"(coord_x), "r"(coord_y), "r"(bar_addr), "l"(kEvictFirstHint)
+      : "memory");
+#else
+  (void)smem_dst;
+  (void)tmap;
+  (void)coord_x;
+  (void)coord_y;
+  (void)bar;
+#endif
+}
+
 __device__ __forceinline__ void cp_async_bulk_commit_group() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");

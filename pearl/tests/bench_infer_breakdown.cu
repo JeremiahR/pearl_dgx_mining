@@ -463,6 +463,132 @@ static StageTimes bench_single_shape(const char* name, int M, int N, int K,
   return r;
 }
 
+struct NowriteCompareResult {
+  double leg_pq_us = 0;
+  double leg_nq_us = 0;
+  double leg_tot_us = 0;
+  double nw_pq_us = 0;
+  double nw_nq_us = 0;
+  double nw_tot_us = 0;
+  bool bit_exact = false;
+};
+
+static NowriteCompareResult bench_nowrite_a_compare(const char* name, int M, int N, int K,
+                                                    const uint8_t parent108[108], const uint32_t* d_ka,
+                                                    const uint8_t target32[32], PingPongWs& ws,
+                                                    int warmup, int iters) {
+  PreparedSliceB B;
+  B.init(N, K, parent108, 1201u + uint32_t(N ^ K), false);
+
+  uint8_t *d_x = nullptr, *d_xs = nullptr;
+  fill_fp8_input(M, K, 2201u + uint32_t(M ^ K), d_x, d_xs);
+  __nv_bfloat16* d_out = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_out, size_t(M) * size_t(N) * 2));
+
+  uint8_t bnd_h[32];
+  pearl_v4_compute_bound(target32, 4, 128, K, bnd_h);
+  uint32_t* d_bnd = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_bnd, 32));
+  CUDA_CHECK(cudaMemcpy(d_bnd, bnd_h, 32, cudaMemcpyHostToDevice));
+
+  const uint8_t hid_a = pearl::select_a_hash_id(M, K, false);
+  const size_t ab = size_t(M) * size_t(K);
+
+  // Bit-exactness check: slot 0 = legacy (write_codes=true + noisyq), slot 1 = Wave A (write_codes=false + noisyq_from_fp8)
+  pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0],
+                                        d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st,
+                                        B.d_seed_b, hid_a, 4, ws.d_ak[0], nullptr, /*write_codes=*/true);
+  pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a, 0,
+                            B.d_f_a, B.d_f_b_t, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                            M, K, ws.st, /*f_other_tiled_t=*/true);
+  pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, nullptr, nullptr, ws.d_ssq[1], ws.d_amax[1],
+                                        d_ka, ws.d_scr[1], ws.d_rac[1], ws.d_ras[1], M, K, ws.st,
+                                        B.d_seed_b, hid_a, 4, ws.d_ak[1], nullptr, /*write_codes=*/false);
+  pearl::launch_noisy_quant_from_fp8(d_x, d_xs, ws.d_ssq[1], ws.d_amax[1], ws.d_ak[1]->noise_key_a,
+                                     B.d_f_a, B.d_f_b_t, ws.d_ap[1], nullptr, ws.d_inva[1], ws.d_apeel[1],
+                                     M, K, ws.st, /*f_other_tiled_t=*/true);
+  CUDA_CHECK(cudaStreamSynchronize(ws.st));
+
+  std::vector<uint8_t> ap0(ab), ap1(ab);
+  std::vector<float> ia0(M), ia1(M);
+  std::vector<uint16_t> p0(size_t(M) * 64), p1(size_t(M) * 64);
+  pearl::DeviceAKeys ak0{}, ak1{};
+  CUDA_CHECK(cudaMemcpy(ap0.data(), ws.d_ap[0], ab, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(ap1.data(), ws.d_ap[1], ab, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(ia0.data(), ws.d_inva[0], size_t(M) * 4, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(ia1.data(), ws.d_inva[1], size_t(M) * 4, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(p0.data(), ws.d_apeel[0], size_t(M) * 64 * 2, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(p1.data(), ws.d_apeel[1], size_t(M) * 64 * 2, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(&ak0, ws.d_ak[0], sizeof(ak0), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(&ak1, ws.d_ak[1], sizeof(ak1), cudaMemcpyDeviceToHost));
+
+  NowriteCompareResult res{};
+  res.bit_exact = (std::memcmp(ap0.data(), ap1.data(), ab) == 0) &&
+                  (std::memcmp(ia0.data(), ia1.data(), size_t(M) * 4) == 0) &&
+                  (std::memcmp(p0.data(), p1.data(), size_t(M) * 64 * 2) == 0) &&
+                  (std::memcmp(ak0.ha, ak1.ha, 32) == 0) &&
+                  (std::memcmp(ak0.jackpot_key, ak1.jackpot_key, 32) == 0);
+
+  if (iters > 0) {
+    res.leg_pq_us = time_us(ws, warmup, iters, [&] {
+      pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0],
+                                            d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st,
+                                            B.d_seed_b, hid_a, 4, ws.d_ak[0], nullptr, /*write_codes=*/true);
+    });
+    res.leg_nq_us = time_us(ws, warmup, iters, [&] {
+      pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a, 0,
+                                B.d_f_a, B.d_f_b_t, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                                M, K, ws.st, /*f_other_tiled_t=*/true);
+    });
+    res.leg_tot_us = time_us(ws, warmup, iters, [&] {
+      pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0],
+                                            d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st,
+                                            B.d_seed_b, hid_a, 4, ws.d_ak[0], nullptr, /*write_codes=*/true);
+      pearl::launch_noisy_quant(ws.d_ac[0], ws.d_as[0], ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a, 0,
+                                B.d_f_a, B.d_f_b_t, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                                M, K, ws.st, /*f_other_tiled_t=*/true);
+      pearl::launch_infer_gemm_sm121(ws.d_ap[0], B.d_b_prime, ws.d_apeel[0], B.d_b_peel, ws.d_inva[0], B.d_inv_alpha_b,
+                                     d_out, M, N, K, ws.d_ak[0], B.d_hb, d_bnd, 1u, 0u, ws.h_hit,
+                                     ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.st);
+    });
+    res.nw_pq_us = time_us(ws, warmup, iters, [&] {
+      pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, nullptr, nullptr, ws.d_ssq[0], ws.d_amax[0],
+                                            d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st,
+                                            B.d_seed_b, hid_a, 4, ws.d_ak[0], nullptr, /*write_codes=*/false);
+    });
+    res.nw_nq_us = time_us(ws, warmup, iters, [&] {
+      pearl::launch_noisy_quant_from_fp8(d_x, d_xs, ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a,
+                                         B.d_f_a, B.d_f_b_t, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                                         M, K, ws.st, /*f_other_tiled_t=*/true);
+    });
+    res.nw_tot_us = time_us(ws, warmup, iters, [&] {
+      pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, nullptr, nullptr, ws.d_ssq[0], ws.d_amax[0],
+                                            d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st,
+                                            B.d_seed_b, hid_a, 4, ws.d_ak[0], nullptr, /*write_codes=*/false);
+      pearl::launch_noisy_quant_from_fp8(d_x, d_xs, ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a,
+                                         B.d_f_a, B.d_f_b_t, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                                         M, K, ws.st, /*f_other_tiled_t=*/true);
+      pearl::launch_infer_gemm_sm121(ws.d_ap[0], B.d_b_prime, ws.d_apeel[0], B.d_b_peel, ws.d_inva[0], B.d_inv_alpha_b,
+                                     d_out, M, N, K, ws.d_ak[0], B.d_hb, d_bnd, 1u, 0u, ws.h_hit,
+                                     ws.d_snap_ac, reinterpret_cast<const int8_t*>(d_x), ws.d_snap_as, ws.d_as[0], ws.st);
+    });
+    const double prep_save = (res.leg_pq_us + res.leg_nq_us) - (res.nw_pq_us + res.nw_nq_us);
+    const double e2e_save = res.leg_tot_us - res.nw_tot_us;
+    std::printf("%-20s %4dx%4dx%4d | leg_prep:%5.1f+%5.1f=%6.1f | nw_prep:%5.1f+%5.1f=%6.1f (%+5.1f) | E2E:%6.1f->%6.1f (%+5.1f, %+4.1f%%) | exact=%s\n",
+                name, M, N, K, res.leg_pq_us, res.leg_nq_us, res.leg_pq_us + res.leg_nq_us,
+                res.nw_pq_us, res.nw_nq_us, res.nw_pq_us + res.nw_nq_us, prep_save,
+                res.leg_tot_us, res.nw_tot_us, e2e_save, 100.0 * e2e_save / std::max(res.leg_tot_us, 1e-6),
+                res.bit_exact ? "PASS" : "FAIL");
+  }
+
+  CUDA_CHECK(cudaFree(d_x));
+  CUDA_CHECK(cudaFree(d_xs));
+  CUDA_CHECK(cudaFree(d_out));
+  CUDA_CHECK(cudaFree(d_bnd));
+  B.destroy();
+  return res;
+}
+
 struct OverlapResult {
   double serial_us = 0;
   double norm_us = 0;
@@ -1261,9 +1387,23 @@ static Split4Result bench_fused_toa_wqb_cat4_split4(const char* name, int M, int
           ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.st);
     });
     res.fused_us = time_us(ws, warmup, iters, run_fused_split4);
-    const double saved = res.unfused_us - res.fused_us;
-    std::printf("%-24s | 4x unf: %7.1f us | cat4:  %7.1f us (pq=%5.1f nq=%5.1f gemm=%5.1f) | save: %+6.1f us (%+5.1f%%) | split4=%s equiv=%s (%.3f)%s\n",
-                name, res.unfused_us, res.fused_us, res.fused_pq_us, res.fused_nq_us, res.fused_gemm_us,
+    const double nw_us = time_us(ws, warmup, iters, [&] {
+      pearl::launch_prequant_row_fp8_merkle(d_x, d_xs, nullptr, nullptr, ws.d_ssq[0], ws.d_amax[0],
+                                            d_ka, ws.d_scr[0], ws.d_rac[0], ws.d_ras[0], M, K, ws.st,
+                                            B_cat4.d_seed_b, pearl::kHashId1024, 4, ws.d_ak[0], nullptr, false);
+      pearl::launch_noisy_quant_from_fp8(d_x, d_xs, ws.d_ssq[0], ws.d_amax[0], ws.d_ak[0]->noise_key_a,
+                                         B_cat4.d_f_a, B_cat4.d_f_b_t, ws.d_ap[0], nullptr, ws.d_inva[0], ws.d_apeel[0],
+                                         M, K, ws.st, true);
+      pearl::launch_infer_gemm_sm121_split4(
+          ws.d_ap[0], B_cat4.d_b_prime, ws.d_apeel[0], B_cat4.d_b_peel,
+          ws.d_inva[0], B_cat4.d_inv_alpha_b, d_f[0], d_f[1], d_f[2], d_f[3],
+          N_slice, N_slice, M, N, K,
+          ws.d_ak[0], B_cat4.d_hb, d_bnd, 10u, 10u, ws.h_hit,
+          ws.d_snap_ac, reinterpret_cast<const int8_t*>(d_x), ws.d_snap_as, ws.d_as[0], ws.st);
+    });
+    const double saved = res.unfused_us - nw_us;
+    std::printf("%-24s | 4x unf: %7.1f us | cat4: %7.1f (nw:%7.1f, pq=%4.1f nq=%4.1f gemm=%6.1f) | save: %+6.1f us (%+5.1f%%) | split4=%s equiv=%s (%.3f)%s\n",
+                name, res.unfused_us, res.fused_us, nw_us, res.fused_pq_us, res.fused_nq_us, res.fused_gemm_us,
                 saved, 100.0 * saved / std::max(res.unfused_us, 1e-6),
                 res.split4_bit_exact ? "PASS" : "FAIL",
                 res.unfused_equiv ? "PASS" : "FAIL",
@@ -1300,10 +1440,11 @@ static void bench_decode_shape(const char* name, int M, int N, int K,
   CUDA_CHECK(cudaMalloc(&d_bnd, 32));
   CUDA_CHECK(cudaMemcpy(d_bnd, bnd_h, 32, cudaMemcpyHostToDevice));
 
+  const uint8_t hid_a = pearl::select_a_hash_id(M, K, /*is_decode=*/true);
   double prep_us = time_us(ws, warmup, iters, [&] {
     pearl::launch_decode_prep_a_fp8(d_x, d_xs, ws.d_ac[0], ws.d_as[0], d_ka, B.d_seed_b, B.d_f_a, B.d_f_b_t,
                                     ws.d_ak[0], ws.d_ap[0], ws.d_inva[0], ws.d_apeel[0], M, K, ws.st,
-                                    true, ws.d_scr[0]);
+                                    true, ws.d_scr[0], ws.d_dec_stats, hid_a);
   });
   double gemm_us = time_us(ws, warmup, iters, [&] {
     pearl::launch_decode_gemm_sm121(ws.d_ap[0], B.d_b_prime, ws.d_apeel[0], B.d_b_peel, ws.d_inva[0], B.d_inv_alpha_b,
@@ -1313,13 +1454,14 @@ static void bench_decode_shape(const char* name, int M, int N, int K,
   double tot_us = time_us(ws, warmup, iters, [&] {
     pearl::launch_decode_prep_a_fp8(d_x, d_xs, ws.d_ac[0], ws.d_as[0], d_ka, B.d_seed_b, B.d_f_a, B.d_f_b_t,
                                     ws.d_ak[0], ws.d_ap[0], ws.d_inva[0], ws.d_apeel[0], M, K, ws.st,
-                                    true, ws.d_scr[0]);
+                                    true, ws.d_scr[0], ws.d_dec_stats, hid_a);
     pearl::launch_decode_gemm_sm121(ws.d_ap[0], B.d_b_prime, ws.d_apeel[0], B.d_b_peel, ws.d_inva[0], B.d_inv_alpha_b,
                                     d_out, M, N, K, ws.d_ak[0], B.d_hb, d_bnd, 0u, ws.h_hit,
                                     ws.d_snap_ac, ws.d_ac[0], ws.d_snap_as, ws.d_as[0], ws.d_dec_stats, ws.st);
   });
-  std::printf("%-20s %4dx%4dx%4d | decode_prep: %6.1f us | decode_gemm: %6.1f us | total: %6.1f us (%4.1f%% prep)\n",
-              name, M, N, K, prep_us, gemm_us, tot_us, 100.0 * prep_us / std::max(tot_us, 1e-6));
+  const double bw_gbs = (double(size_t(N) * size_t(K)) * 1e-9) / (gemm_us * 1e-6);
+  std::printf("%-20s %4dx%4dx%4d | decode_prep: %6.1f us | decode_gemm: %6.1f us (%5.1f GB/s) | total: %6.1f us (%4.1f%% prep)\n",
+              name, M, N, K, prep_us, gemm_us, bw_gbs, tot_us, 100.0 * prep_us / std::max(tot_us, 1e-6));
 
   CUDA_CHECK(cudaFree(d_x));
   CUDA_CHECK(cudaFree(d_xs));
@@ -1396,6 +1538,8 @@ static bool verify_pearl_runtime_e2e(const uint8_t parent108[108], const uint8_t
     cfg.infer_min_m = 32;
     cfg.infer_decode = true;
     cfg.infer_overlap = overlap ? 1 : 0;
+    cfg.nowrite_a = overlap;  // exercise legacy nowrite_a=false vs Wave A nowrite_a=true + prestage!
+    cfg.prestage = overlap;
     cfg.infer_prep_hiprio = false;
 
     pearl::PearlRuntime rt(cfg);
@@ -1477,6 +1621,10 @@ static bool verify_pearl_runtime_e2e(const uint8_t parent108[108], const uint8_t
                                                1280, M, 1792, 5120, st, true);
       ok = ok && b_s2;
 
+      if (overlap) {
+        bool b_pre = rt.prestage_infer_a_fp8(h_cat4, dx1280, dxs1280, M, st);
+        ok = ok && b_pre;
+      }
       bool b_s4 = rt.try_infer_gemm_fp8_split4(h_cat4, M, dx1280, dxs1280,
                                                d_cat4_out[0], d_cat4_out[1], d_cat4_out[2], d_cat4_out[3],
                                                512, st);
@@ -1614,7 +1762,12 @@ int main(int argc, char** argv) {
     auto r3 = bench_pipelined_indep_a("wo_b 3x sum4 (1536)", 1536, 5120, 2048, 3, true, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
     auto r4 = bench_fused_wq_wkv_split2("fused [wq_a;wkv] (512)", 512, 1280, 512, 5120, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
     auto r5 = bench_fused_toa_wqb_cat4_split4("cat4 TOA wq_b (2056)", 2056, 8192, 1280, parent108, proposed76, d_ka, target32, ws, 0, 0, true);
+    auto r_nw0 = bench_nowrite_a_compare("nw wq_a (512)", 512, 1280, 5120, parent108, d_ka, target32, ws, 0, 0);
+    auto r_nw1 = bench_nowrite_a_compare("nw wo_b (1536)", 1536, 5120, 2048, parent108, d_ka, target32, ws, 0, 0);
+    auto r_nw2 = bench_nowrite_a_compare("nw wq_b (1680)", 1680, 8192, 1280, parent108, d_ka, target32, ws, 0, 0);
     bool rt_ok = verify_pearl_runtime_e2e(parent108, proposed76);
+    std::printf("  NOWRITE_A bit-exact (512x5120, 1536x2048, 1680x1280): %s\n",
+                (r_nw0.bit_exact && r_nw1.bit_exact && r_nw2.bit_exact) ? "PASS" : "FAIL");
     std::printf("  wq_a+wkv bit-exact: %s | zk-pow: %s\n", r1.bit_exact ? "PASS" : "FAIL", r1.zk_verified ? "PASS" : "FAIL");
     std::printf("  TOA wq_b 4x bit-exact: %s | zk-pow: %s\n", r2.bit_exact ? "PASS" : "FAIL", r2.zk_verified ? "PASS" : "FAIL");
     std::printf("  wo_b 3x sum4 (Qh=1536) bit-exact: %s | zk-pow: %s\n", r3.bit_exact ? "PASS" : "FAIL", r3.zk_verified ? "PASS" : "FAIL");
@@ -1628,7 +1781,8 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaFree(d_ka));
     return (r1.bit_exact && r1.zk_verified && r2.bit_exact && r2.zk_verified &&
             r3.bit_exact && r3.zk_verified && r4.split2_bit_exact && r4.unfused_equiv && r4.zk_verified &&
-            r5.split4_bit_exact && r5.unfused_equiv && r5.zk_verified && rt_ok) ? 0 : 1;
+            r5.split4_bit_exact && r5.unfused_equiv && r5.zk_verified &&
+            r_nw0.bit_exact && r_nw1.bit_exact && r_nw2.bit_exact && rt_ok) ? 0 : 1;
   }
 
   std::printf("==========================================================================================================================\n");
@@ -1655,6 +1809,20 @@ int main(int argc, char** argv) {
   bench_single_shape("wo_b (M=512)",         512, 5120, 2048, parent108, d_ka, target32, ws, warmup, iters);
 
   std::printf("\n==========================================================================================================================\n");
+  std::printf("Wave A PEARL_NOWRITE_A Comparison: Legacy pq_merkle(write=true)+noisyq vs pq_merkle(write=false)+noisyq_from_fp8\n");
+  std::printf("==========================================================================================================================\n");
+  auto nw_wqa_3k  = bench_nowrite_a_compare("wq_a (Q=3072)",     3072, 1280, 5120, parent108, d_ka, target32, ws, warmup, iters);
+  auto nw_qkv_3k  = bench_nowrite_a_compare("wq_wkv (Q=3072)",   3072, 1792, 5120, parent108, d_ka, target32, ws, warmup, iters);
+  auto nw_wqb_3k  = bench_nowrite_a_compare("TOA wq_b (Q=3072)", 3072, 8192, 1280, parent108, d_ka, target32, ws, warmup, iters);
+  auto nw_wqb_2k  = bench_nowrite_a_compare("TOA wq_b (Q=2056)", 2056, 8192, 1280, parent108, d_ka, target32, ws, warmup, iters);
+  auto nw_wqb_16  = bench_nowrite_a_compare("TOA wq_b (Q=1680)", 1680, 8192, 1280, parent108, d_ka, target32, ws, warmup, iters);
+  auto nw_wob_15  = bench_nowrite_a_compare("wo_b (Qh=1536)",    1536, 5120, 2048, parent108, d_ka, target32, ws, warmup, iters);
+  auto nw_wob_2k  = bench_nowrite_a_compare("wo_b (Q=2056)",     2056, 5120, 2048, parent108, d_ka, target32, ws, warmup, iters);
+  auto nw_wob_3k  = bench_nowrite_a_compare("wo_b (Q=3072)",     3072, 5120, 2048, parent108, d_ka, target32, ws, warmup, iters);
+  auto nw_sh_3k   = bench_nowrite_a_compare("sh13 (Q=3072)",     3072, 1152, 5120, parent108, d_ka, target32, ws, warmup, iters);
+  auto nw_wqa_512 = bench_nowrite_a_compare("wq_a (M=512)",       512, 1280, 5120, parent108, d_ka, target32, ws, warmup, iters);
+
+  std::printf("\n==========================================================================================================================\n");
   std::printf("1-Stream Serial vs 2-Stream Ping-Pong Overlapped Multi-Slice Benchmarks\n");
   std::printf("==========================================================================================================================\n");
   auto ov_qkv_3k = bench_shared_a_batch("wq_a+wkv (3072)", 3072, {1280, 512}, 5120, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
@@ -1679,12 +1847,15 @@ int main(int argc, char** argv) {
   std::printf("==========================================================================================================================\n");
   auto s4_3k = bench_fused_toa_wqb_cat4_split4("cat4 TOA wq_b (3072)", 3072, 8192, 1280, parent108, proposed76, d_ka, target32, ws, warmup, iters, true);
   auto s4_2k = bench_fused_toa_wqb_cat4_split4("cat4 TOA wq_b (2056)", 2056, 8192, 1280, parent108, proposed76, d_ka, target32, ws, warmup, iters, true);
+  auto s4_16 = bench_fused_toa_wqb_cat4_split4("cat4 TOA wq_b (1680)", 1680, 8192, 1280, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
   auto s4_512 = bench_fused_toa_wqb_cat4_split4("cat4 TOA wq_b (512)", 512, 8192, 1280, parent108, proposed76, d_ka, target32, ws, warmup, iters, false);
 
+  const char* bn32_env = std::getenv("PEARL_DEC_BN32");
   std::printf("\n==========================================================================================================================\n");
-  std::printf("Decode Shapes (M = 4, 8, 12)\n");
+  std::printf("Decode Shapes (M = 4, 8, 12, 16; PEARL_DEC_BN32=%s — run with PEARL_DEC_BN32=0 vs 1 for BN=128 vs BN=32)\n",
+              bn32_env ? bn32_env : "default");
   std::printf("==========================================================================================================================\n");
-  for (int m : {4, 8, 12}) {
+  for (int m : {4, 8, 12, 16}) {
     char lbl[32];
     std::snprintf(lbl, sizeof(lbl), "dec wq_b (M=%d)", m);
     bench_decode_shape(lbl, m, 8192, 1280, parent108, d_ka, target32, ws, warmup, iters);
@@ -1707,10 +1878,14 @@ int main(int argc, char** argv) {
   (void)ov_wob4_3k;
 
   bool all_ok = ov_qkv_3k.bit_exact && ov_wqb_3k.bit_exact && ov_wob3_h.bit_exact && ov_wob3_h.zk_verified &&
+                nw_wqa_3k.bit_exact && nw_qkv_3k.bit_exact && nw_wqb_3k.bit_exact && nw_wqb_2k.bit_exact &&
+                nw_wqb_16.bit_exact && nw_wob_15.bit_exact && nw_wob_2k.bit_exact && nw_wob_3k.bit_exact &&
+                nw_sh_3k.bit_exact && nw_wqa_512.bit_exact &&
                 s2_3k.split2_bit_exact && s2_3k.unfused_equiv && s2_3k.zk_verified &&
                 s2_512.split2_bit_exact && s2_512.unfused_equiv && s2_512.zk_verified &&
                 s4_3k.split4_bit_exact && s4_3k.unfused_equiv && s4_3k.zk_verified &&
                 s4_2k.split4_bit_exact && s4_2k.unfused_equiv && s4_2k.zk_verified &&
+                s4_16.split4_bit_exact && s4_16.unfused_equiv &&
                 s4_512.split4_bit_exact && s4_512.unfused_equiv;
   ws.destroy();
   CUDA_CHECK(cudaFree(d_ka));

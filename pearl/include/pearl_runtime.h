@@ -42,15 +42,18 @@ struct RuntimeConfig {
 
   // Inference mining (during DeepSeek-V4.1-Flash prefill & decode dense FP8 GEMMs when cert_version == 4)
   bool infer_mine = true;
-  int infer_min_m = 32;
+  int infer_min_m = 256;
   int infer_layer_stride = 1;
   bool infer_wkv = true;
   bool infer_wqb = true;
   bool infer_toa_wqb = true;
   bool infer_wob = true;
-  bool infer_shared = false;          // shared FP8 expert [w1; w3] (PEARL_INFER_SHARED=1, default 0 until A/B verified)
-  bool fuse_wq_wkv = true;            // fused [wq_a; wkv] cat2 InferLayer (1792x5120, PEARL_FUSE_WQ_WKV, default 1)
-  bool fuse_toa_wqb = true;           // fused 4x TOA wq_b cat4 InferLayer (32768x1280, PEARL_FUSE_TOA_WQB, default 1)
+  bool infer_shared = false;             // shared FP8 expert [w1; w3] (PEARL_INFER_SHARED=1, default 0 until A/B verified)
+  bool infer_shared_shadow_only = false; // mine ONLY background sh(B) on p.cs (PEARL_INFER_SHARED_SHADOW_ONLY=1)
+  bool fuse_wq_wkv = true;               // fused [wq_a; wkv] cat2 InferLayer (1792x5120, PEARL_FUSE_WQ_WKV, default 1)
+  bool fuse_toa_wqb = true;              // fused 4x TOA wq_b cat4 InferLayer (32768x1280, PEARL_FUSE_TOA_WQB, default 1)
+  bool nowrite_a = true;                 // skip d_fa_codes/d_fa_scales DRAM writes on FP8 prefill (PEARL_NOWRITE_A, default 1)
+  bool prestage = true;                  // async comm-shadow A-prep pre-staging on infer_prep_st (PEARL_PRESTAGE, default 1)
   bool infer_decode = true;
   int infer_decode_stride = 2;
   int infer_decode_max_m = 12;        // skip c=4+ batched R>=16 decode to avoid latency dilation
@@ -131,6 +134,12 @@ class PearlRuntime {
                                     int n_total, int k, int n_slice = 8192);
   int register_infer_layer_fp8_cat4(const std::string& name, const uint8_t* d_b_fp8, const uint8_t* d_b_scale,
                                     int n_total, int k, int n_slice = 8192);
+
+  // Async comm-shadow pre-stage of A-prep (prequant+Merkle+noisy_quant) on infer_prep_st after wait_st completes.
+  // When the immediately following try_infer_gemm_fp8* / split4 / pipelined matches (handle, d_x_fp8, d_x_ue8m0, m),
+  // it waits on ev_prestage_ready and jumps straight into launch_infer_gemm_sm121* (0 us prep on critical path!).
+  bool prestage_infer_a_fp8(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
+                            int m, cudaStream_t wait_st);
 
   // Attempt to run a Pearl-mined V4 FP8 inference GEMM for a registered layer.
   // If reuse_prev_a is true and (d_x_bf16, m, k, header) match the immediately preceding call,
@@ -240,6 +249,7 @@ class PearlRuntime {
   int decode_layer_stride() const;
   int decode_max_m() const;
   bool fuse_toa_wqb() const;
+  bool infer_shared_shadow_only() const;
 
   // True if a live V3 or V4 mining job is active.
   bool has_job() const;
