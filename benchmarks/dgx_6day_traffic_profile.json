@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "description": "Anonymized 6-day production token & throughput profile on 4x DGX Spark (spark-1:8888, DeepSeek-V4.1-Flash-1214, Dec 19-25 2026) from sparkDash-pearl telemetry (zero prompt/user content).",
+  "window": "2026-12-19..2026-12-24",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "short_turn_uncached_lt256_req_share": 0.477,
+  "uncached_tokens_ge256_share": 0.91,
+  "assumed_mined_prefill_tok_s": 10000.0,
+  "prl_30d_avg_usd": 1.6094,
+  "usd_per_1m_tf": 0.0819,
+  "days": [
+    {"date": "2026-12-19", "input_tokens": 803446,    "cached_tokens": 312870,    "output_tokens": 8230,    "avg_decode_tok_s": 56.7},
+    {"date": "2026-12-20", "input_tokens": 345145491, "cached_tokens": 336305766, "output_tokens": 2209767, "avg_decode_tok_s": 118.9},
+    {"date": "2026-12-21", "input_tokens": 250491700, "cached_tokens": 222129275, "output_tokens": 2214590, "avg_decode_tok_s": 105.6},
+    {"date": "2026-12-22", "input_tokens": 503938902, "cached_tokens": 495339666, "output_tokens": 2025319, "avg_decode_tok_s": 107.2},
+    {"date": "2026-12-23", "input_tokens": 304110284, "cached_tokens": 296570338, "output_tokens": 1293680, "avg_decode_tok_s": 84.0},
+    {"date": "2026-12-24", "input_tokens": 124851744, "cached_tokens": 99656749,  "output_tokens": 1763733, "avg_decode_tok_s": 89.2}
+  ]
+}
