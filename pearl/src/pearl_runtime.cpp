@@ -1774,8 +1774,8 @@ struct PearlRuntime::Impl {
         PEARL_CUDA_CHECK(cudaMalloc(&d_stg_fbt, stg_max_k * 32ull));
       }
     }
-    size_t target_m = std::max<size_t>(need_m, 12288ull);
-    size_t target_mk = std::max<size_t>(need_mk, 15728640ull);  // 3072*5120 == 12288*1280 == 15 MiB (covers full --prefill-rows 12288 chunks!)
+    size_t target_m = std::max<size_t>(need_m, 16384ull);
+    size_t target_mk = std::max<size_t>(need_mk, 20971520ull);  // 4096*5120 == 16384*1280 == 20 MiB (covers full --prefill-rows 16384 chunks!)
     if (!d_fa_codes[0] || target_m > inf_max_m || target_mk > inf_max_mk) {
       auto freep = [](auto*& p) {
         if (p) { cudaFree(p); p = nullptr; }

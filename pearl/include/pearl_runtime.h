@@ -42,7 +42,7 @@ struct RuntimeConfig {
 
   // Inference mining (during DeepSeek-V4.1-Flash prefill & decode dense FP8 GEMMs when cert_version == 4)
   bool infer_mine = true;
-  int infer_min_m = 256;
+  int infer_min_m = 64;
   int infer_layer_stride = 1;
   bool infer_wkv = true;
   bool infer_wqb = true;

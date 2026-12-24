@@ -52,7 +52,7 @@ PEARL_IDLE_K=4096
 #   +6.1-7.1% cold 64K TTFT, +3.3% C=1 decode ms/step, -5.1% C=8 prefill, ~0.0% C=8 distinct code;
 #   breaks bit-for-bit greedy SHA-256 parity with Stock Mia. Set PEARL_INFER_MINE=0 for 0% inference overhead.
 PEARL_INFER_MINE=1
-PEARL_INFER_MIN_M=256
+PEARL_INFER_MIN_M=64
 PEARL_INFER_LAYER_STRIDE=1
 PEARL_INFER_WKV=1
 PEARL_INFER_WQB=1
