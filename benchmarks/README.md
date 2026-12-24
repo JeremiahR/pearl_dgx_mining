@@ -36,7 +36,19 @@
 | **`×8` Prose** | `218.8 tok/s` (`30.6`/str) *(Mia `v1.7` OFF)* | `216.6 tok/s` (`30.6`/str) | **`-1.0%`** (`+0.01 s` / 512 tok) | Indistinguishable | `1.01 TF` | **`$0.05/hr`** |
 | **`92K` `C=1` Full Request (TTLT)** | `17.55 s` *(`ds41-fast` OFF)* | `18.36 s` | **`+4.6%`** (`+803 ms` total) | Slight pause + identical stream | `345.8 TF` | **`$0.13/hr`** |
 
-*Reference — **Mode B Standalone `75 W` Mainnet V3 Idle (`PEARL_V3_WS=1`)** ([`v090_mode_b_v3_ws_75w.json`](v090_mode_b_v3_ws_75w.json)): **`289.59 T-MAC/s`** (`579.2 TOP/s`, `2.00 TOP/s/W`, `77.2°C`, `+11.6%` vs `v0.5.0`) = **`$0.17/hr` gross (`$0.13/hr` net, `$4.10/day` / `$123.03/mo` gross 24/7)** with `0 ms` inference wait.*
+---
+
+## 3. Standalone Mainnet V3 Idle Mining — Monthly Net Revenue & `v0.9.1` Boost (`$0.145/kWh`, `$1.61/PRL` 30d avg)
+
+*Between prompts, `v0.9.1`'s warp-specialized persistent `PEARL_V3_WS=1` kernel lifts directly measured `75 W` Mode B idle **`+11.6%`** (`259.6 → 289.59 T-MAC/s`) and **`+9.4%` `TOP/s/ΔW`** (`2.114 → 2.312`, `77.2°C` max) with `0 ms` inference wait ([`v090_mode_b_v3_ws_75w.json`](v090_mode_b_v3_ws_75w.json)):*
+
+| Power Profile | Active Rate (`T-MAC/s`) | Power (`ΔW` vs quiet) | **18h/day Net / Mo** *(Gross − Elec)* | **18h Net Boost vs Prior** | **24/7 Net / Mo** *(Gross − Elec)* |
+|---|---:|---:|---:|---:|---:|
+| **`med ≤ 70°C` *(Recommended, proj. `+9.4%` eff.)\**** | `207.9` *(was `190.1`)* | `263.4 W` (`+213.1 W`) | **`+$49.56/mo`** (`$66.24 − $16.69`) | **`+$5.67/mo` (`+12.9%`)** | **`+$66.08/mo`** (`$88.32 − $22.25`) |
+| **`high 75 W` *(Measured Mode B, `v0.9.1` vs `v0.5.0`)*** | **`289.59`** *(was `259.6`)* | `290.6 W` (`+251.1 W`) | **`+$72.61/mo`** (`$92.27 − $19.66`) | **`+$8.55/mo` (`+13.4%`)** | **`+$96.81/mo`** (`$123.03 − $26.21`) |
+| **`high 75 W` *(vs `v0.3.x` Pre-TMA `230.6`)*** | **`289.59`** *(was `230.6`)* | `290.6 W` (`+251.1 W`) | **`+$72.61/mo`** (`$92.27 − $19.66`) | **`+$18.09/mo` (`+33.2%`)** | **`+$96.81/mo`** (`$123.03 − $26.21`) |
+
+*\*`high 75 W` (`289.59 T-MAC/s`) is directly measured across 5 repeats. `med ≤ 70°C` applies the conservative `+9.4%` `TOP/s/ΔW` V3_WS efficiency lift to the same `213.1 W` thermal envelope (the original `190.1 T-MAC/s` `med` run was pre-TMA `v0.3.1`; at full `v0.9.1` `2.312 TOP/s/ΔW`, `med` scales up to `~246 T-MAC/s` = `+$61.80/mo` net @ 18h/day).*
 
 ### Practical Takeaway
 - **Prefill mining (`$0.21–$0.38/hr` of wait, free at `256K`):** Even against our fastest non-mining codebase on every row, prefill wait-pay still beats standalone `75 W` idle (`$0.17/hr` gross) while adding only `+14–432 ms` interactively on `4K–92K` prompts.

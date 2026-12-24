@@ -1856,7 +1856,7 @@ def audit_v070_release(doc_text: str, readme_text: str, v070: Dict[str, Any], au
         auditor.check_regex_float(f"README.md:{ln}", "readme.v070.c8_pf_pct", line, r"c8_prefill_64k_1:\s*\+(\d+\.\d+)%", v070["concurrent"]["c8_prefill_64k_1"]["delta_wall_pct"], auditor.pct_tol, ".1f")
 
 
-def compute_v090_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
+def compute_v090_figures(repo_root: Path = REPO_ROOT, figs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Compute canonical v0.9.0 figures across Mode B V3 WS idle, Pure-Pearl v0.9.0, and ds41-fast Tier A."""
     bdir = repo_root / "benchmarks"
     mb = load_json_strict(bdir / "v090_mode_b_v3_ws_75w.json")
@@ -1979,15 +1979,43 @@ def compute_v090_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
     best92_ttft = min(base92["ttft_ms"], aioff92["ttft_ms"])
     best92_ttlt = min(base92["ttlt_ms"], aioff92["ttlt_ms"])
     best92_ms = min(base92["ms_step"], aioff92["ms_step"])
+    v9_tmac = require_median(mb, "tmac_s", "v090.mode_b", allow_zero=False)
+    v9_w = require_median(mb, "cluster_w", "v090.mode_b", allow_zero=False)
+    v9_dw = v9_w - float(mb["quiet_base_w"])
+    v9_topsdw = require_median(mb, "tops_per_dw", "v090.mode_b", allow_zero=False)
+    usd_mo_per_tmac = prl_day_per_tmac * price_usd * 30.0
+    kwh = DEFAULT_KWH_RATE
+    base_figs = figs if figs is not None else compute_all_figures(repo_root=repo_root)
+    mb_v5 = base_figs["goal10"]["mode_b"]["tma1"]
+    v5_tmac = float(mb_v5["tmac_s"])
+    v5_dw = float(base_figs["econ"]["idle_18h"]["high_75w"]["delta_w"])
+    v5_topsdw = float(mb_v5["tops_per_dw"])
+    eff_dw_gain = v9_topsdw / v5_topsdw
+    med_p = base_figs["econ"]["idle_18h"]["med"]
+    med_tmac_old = float(med_p["active_tmac_s"])
+    med_dw = float(med_p["delta_w"])
+    med_tmac_new = med_tmac_old * eff_dw_gain
+    high_net_18 = v9_tmac * 0.75 * usd_mo_per_tmac - (v9_dw / 1000.0) * 18.0 * 30.0 * kwh
+    high_net_24 = v9_tmac * usd_mo_per_tmac - (v9_dw / 1000.0) * 24.0 * 30.0 * kwh
+    v5_high_net_18 = v5_tmac * 0.75 * usd_mo_per_tmac - (v5_dw / 1000.0) * 18.0 * 30.0 * kwh
+    med_net_old_18 = med_tmac_old * 0.75 * usd_mo_per_tmac - (med_dw / 1000.0) * 18.0 * 30.0 * kwh
+    med_net_18 = med_tmac_new * 0.75 * usd_mo_per_tmac - (med_dw / 1000.0) * 18.0 * 30.0 * kwh
+    med_net_24 = med_tmac_new * usd_mo_per_tmac - (med_dw / 1000.0) * 24.0 * 30.0 * kwh
     return {
         "usd_per_tf": usd_per_tf,
         "mode_b": {
-            "tmac_s": require_median(mb, "tmac_s", "v090.mode_b", allow_zero=False),
+            "tmac_s": v9_tmac,
             "tops_s": require_median(mb, "tops_s", "v090.mode_b", allow_zero=False),
-            "cluster_w": require_median(mb, "cluster_w", "v090.mode_b", allow_zero=False),
+            "cluster_w": v9_w,
             "max_temp_c": require_median(mb, "max_temp_c", "v090.mode_b", allow_zero=False),
             "tops_per_w": require_median(mb, "tops_per_w", "v090.mode_b", allow_zero=False),
-            "gross_usd_hr": (require_median(mb, "tmac_s", "v090.mode_b", allow_zero=False) * prl_day_per_tmac * price_usd) / 24.0,
+            "gross_usd_hr": (v9_tmac * prl_day_per_tmac * price_usd) / 24.0,
+            "med_net_18h": med_net_18,
+            "med_boost_18h": med_net_18 - med_net_old_18,
+            "med_net_24h": med_net_24,
+            "high_net_18h": high_net_18,
+            "high_boost_v5_18h": high_net_18 - v5_high_net_18,
+            "high_net_24h": high_net_24,
         },
         "c1_92k": {
             "base_ttft": base92["ttft_ms"],
@@ -2115,6 +2143,21 @@ def audit_v091_waitpay_tables(label: str, doc_text: str, v090: Dict[str, Any], a
                 auditor.check_regex_float(f"{label}:{ln}", f"v091.dec.x{cn}.pct", cols[3], r"([+-]\d+\.\d+)%", exp["best_delta_pct"], 0.15, ".1f")
                 auditor.check_regex_float(f"{label}:{ln}", f"v091.dec.x{cn}.tf", cols[5], r"(\d+\.\d+)\s*TF", exp["aion_tf"], 0.02, ".2f")
 
+    # Verify Section 3 Standalone Mainnet V3 Idle Monthly Net Boost table
+    mb = v090["mode_b"]
+    idle_rows = _parse_table_rows(lines, "18h Net Boost vs Prior")
+    for ln, cols in idle_rows:
+        lbl = _clean_md(cols[0])
+        if "med ≤ 70°C" in lbl:
+            auditor.check_regex_float(f"{label}:{ln}", "v091.idle.med.net18", cols[3], r"\+\$(\d+\.\d+)/mo", mb["med_net_18h"], 0.05, ".2f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.idle.med.boost18", cols[4], r"\+\$(\d+\.\d+)/mo", mb["med_boost_18h"], 0.05, ".2f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.idle.med.net24", cols[5], r"\+\$(\d+\.\d+)/mo", mb["med_net_24h"], 0.05, ".2f")
+        elif "v0.9.1 vs v0.5.0" in lbl:
+            auditor.check_regex_float(f"{label}:{ln}", "v091.idle.high.tmac", cols[1], r"(\d+\.\d+)", mb["tmac_s"], 0.1, ".2f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.idle.high.net18", cols[3], r"\+\$(\d+\.\d+)/mo", mb["high_net_18h"], 0.05, ".2f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.idle.high.boost18", cols[4], r"\+\$(\d+\.\d+)/mo", mb["high_boost_v5_18h"], 0.05, ".2f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.idle.high.net24", cols[5], r"\+\$(\d+\.\d+)/mo", mb["high_net_24h"], 0.05, ".2f")
+
 
 def audit_changelog_and_v060(repo_root: Path, auditor: _Auditor) -> None:
     cl_path = repo_root / "CHANGELOG.md"
@@ -2162,7 +2205,7 @@ def audit_repo(
         figs["v080"] = v080
         audit_v080_release(v080_path.read_text(encoding="utf-8"), readme_text, v080, auditor)
     if v090_path.exists():
-        v090 = compute_v090_figures(repo_root=repo_root)
+        v090 = compute_v090_figures(repo_root=repo_root, figs=figs)
         figs["v090"] = v090
         audit_v090_release(v090_path.read_text(encoding="utf-8"), readme_text, v090, auditor)
         audit_v091_waitpay_tables("README.md", readme_text, v090, auditor)
