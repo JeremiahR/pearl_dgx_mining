@@ -2080,7 +2080,7 @@ def audit_v091_waitpay_tables(label: str, doc_text: str, v090: Dict[str, Any], a
                 j += 1
     for ln, cols in rows:
         lbl = _clean_md(cols[0])
-        m_ctx = re.match(r"^(4K|8K|16K|32K|64K|128K|256K)\s+Cold Prefill$", lbl)
+        m_ctx = re.match(r"^(4K|8K|16K|32K|64K|128K|256K)\s+Cold Prefill\b", lbl)
         if m_ctx:
             ctx = m_ctx.group(1).lower()
             exp = v090["prefill"][ctx]
