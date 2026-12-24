@@ -7,6 +7,20 @@ For standalone shareable release pages with embedded charts and interpretation g
 
 ---
 
+## [0.9.2] — 2026-12-25
+
+### Added & Improved — Wave A+B Zero-Materialization Prefill Prep, Mia `v1.9.1` Rebase, Prefill-Only Default (`PEARL_DECODE_MINE=0`) & Vision Watchdog Self-Healing ([`docs/releases/v0.9.2.md`](docs/releases/v0.9.2.md))
+- **`[PEARL]` Zero-DRAM-Materialization Prefill Prep & L2 Cache Policy (`pearl/`):**
+  - Added `write_codes = false` on `launch_prequant_row_fp8_merkle` and `launch_noisy_quant_from_fp8` (shape-gated at `M*K >= 8 MiB` via `PEARL_NOWRITE_MIN_BYTES`, L2-allocating `A'` stores, race-free lazy hit reconstruction via `kNonceRawFp8Bit` + `d_p_bcodes`), cutting `K=5120` prep **-39% to -40%** (`+13% to +16%` E2E).
+  - Extended `self_close` Merkle closure to `la_red <= 1024` (`__noinline__ merkle_close_1tree_cta` + `S_LEAVES` warp overlap), collapsing `K=5120` & `TOA wq_b` from 3 launches → 1.
+  - Fixed Bug A (`run_local_wqb` BF16 → FP8 in `scripts/patch_ds41f.py`), Bug B (mid-M `BK=128` `NoisyQuant` `-27% to -42%`), and Bug C (`cat4` `SPLIT_MODE=2` zero-div/zero-spill epilogue + quad-lane BLAKE3 lottery, flipping `cat4` from `-7.0%` slower to **`+14.1%` to `+32.7%` faster** than 4× unfused).
+  - Added async `prestage_infer_a_fp8` comm-shadow hiding, `least_prio` `prep_st`, `100 ms` gateway poll, `PEARL_INFER_MIN_M=256`, and **`PEARL_DECODE_MINE=0` default** (`0.00 ms` decode bypass keeping **96%** of inference PoUW TF).
+  - Verified **100% Plonky2 ZK bit-exact** (`test_pearl_v4_e2e` + `test_pearl_v3_e2e` PASS): `92K` TTFT **`6.97 s` (`+3.45%` vs Mia v1.9.1 OFF, `-1.09 s` / `+15.6%` vs `v0.9.1` ON)**, `92K` Full Turn **`+1.47%` (`$0.39/hr` of wait)**, `C=8` Mixed **`+0.27%`**, real 346M-token DGX lifetime overhead **`+0.11%` (`+21 s`, `$0.40/hr` of wait)**, and exclusive 4× V4 idle **`702.3 TFLOP/s` (`+5.9%`)**.
+- **`[AI]+[OPS]` Mia `v1.9.1` (`42bba0e`) Rebase + Vision Encoder CUDA Self-Healing:**
+  - Rebased Pearl V4 & `ds41-fast` Tier A onto Mia `v1.9.1` (paired 2-chunk prefill, `PREFILL_ROWS=16384`, 64-key FP4 `sparse_attn_p64`, `dsfront` DSML/tool smoothness) and added framed 1×1 PNG CUDA vision health probing + rootless `MADV_HUGEPAGE` compaction self-healing in `pearl-watchdog`.
+
+---
+
 ## [0.9.1] — 2026-12-24
 
 ### Added & Improved — Prominent Headline Benchmarks & Wait-Pay Tables ([`docs/releases/v0.9.1.md`](docs/releases/v0.9.1.md), [`benchmarks/README.md`](benchmarks/README.md))
