@@ -1904,14 +1904,20 @@ def compute_v090_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
         b_ttft = require_pos_float(a, "ttft_ms", f"v090.pf.{ctx}.base_ttft")
         p_tps = require_pos_float(b, "prefill_tok_s", f"v090.pf.{ctx}.p")
         aio_tps = require_pos_float(c, "prefill_tok_s", f"v090.pf.{ctx}.aioff")
+        aio_ttft = require_pos_float(c, "ttft_ms", f"v090.pf.{ctx}.aioff_ttft")
         ain_tps = require_pos_float(d, "prefill_tok_s", f"v090.pf.{ctx}.aion")
         ain_ttft = require_pos_float(d, "ttft_ms", f"v090.pf.{ctx}.aion_ttft")
         ain_tf = require_pos_float(d, "cluster_tf_per_req", f"v090.pf.{ctx}.aion_tf")
+        best_tps, best_ttft = (aio_tps, aio_ttft) if aio_tps >= b_tps else (b_tps, b_ttft)
         dt_ms = ain_ttft - b_ttft
+        best_dt_ms = ain_ttft - best_ttft
         usd_hr = (ain_tf * usd_per_tf) / (dt_ms / 1000.0 / 3600.0) if dt_ms > 0 else 0.0
+        best_usd_hr = (ain_tf * usd_per_tf) / (best_dt_ms / 1000.0 / 3600.0) if best_dt_ms > 0 else 0.0
         prefill[ctx] = {
             "base_tps": b_tps,
             "base_ttft_ms": b_ttft,
+            "best_tps": best_tps,
+            "best_ttft_ms": best_ttft,
             "p_tps": p_tps,
             "p_delta_pct": (p_tps / b_tps - 1.0) * 100.0,
             "aioff_tps": aio_tps,
@@ -1922,6 +1928,28 @@ def compute_v090_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
             "aion_delta_pct": (ain_tps / b_tps - 1.0) * 100.0,
             "aion_tf": ain_tf,
             "aion_usd_hr": usd_hr,
+            "best_delta_ms": best_dt_ms,
+            "best_delta_pct": (ain_tps / best_tps - 1.0) * 100.0,
+            "best_usd_hr": best_usd_hr,
+        }
+
+    decode: Dict[int, Dict[str, float]] = {}
+    for a, c, d in zip(
+        require_list(sd_base, "decode", "v090.sd_base.dec"),
+        require_list(sd_ai_off, "decode", "v090.sd_ai_off.dec"),
+        require_list(sd_ai_on, "decode", "v090.sd_ai_on.dec"),
+    ):
+        conc_n = require_int(a, "concurrency", "v090.dec")
+        b_agg = require_pos_float(a, "aggregate_tok_s", f"v090.dec.x{conc_n}.base")
+        aio_agg = require_pos_float(c, "aggregate_tok_s", f"v090.dec.x{conc_n}.aioff")
+        ain_agg = require_pos_float(d, "aggregate_tok_s", f"v090.dec.x{conc_n}.aion")
+        ain_tf = require_pos_float(d, "cluster_tf", f"v090.dec.x{conc_n}.tf")
+        best_agg = aio_agg if aio_agg >= b_agg else b_agg
+        decode[conc_n] = {
+            "best_agg": best_agg,
+            "aion_agg": ain_agg,
+            "best_delta_pct": (ain_agg / best_agg - 1.0) * 100.0,
+            "aion_tf": ain_tf,
         }
 
     conc: Dict[str, Dict[str, float]] = {}
@@ -1930,24 +1958,27 @@ def compute_v090_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
         pw = require_median(c_p["concurrent"][wk], "wall_s", f"v090.p.{wk}", allow_zero=False)
         aow = require_median(c_ai_off["concurrent"][wk], "wall_s", f"v090.aioff.{wk}", allow_zero=False)
         anw = require_median(c_ai_on["concurrent"][wk], "wall_s", f"v090.aion.{wk}", allow_zero=False)
+        best_w = min(bw, aow)
+        tf_tot = require_median(c_ai_on["concurrent"][wk], "cluster_tf_total", f"v090.aion.{wk}", allow_zero=True)
         conc[wk] = {
             "base_wall": bw,
+            "best_wall": best_w,
             "p_wall": pw,
             "p_delta_pct": (pw / bw - 1.0) * 100.0,
             "aioff_wall": aow,
             "aioff_delta_pct": (aow / bw - 1.0) * 100.0,
             "aion_wall": anw,
             "aion_delta_pct": (anw / bw - 1.0) * 100.0,
+            "best_delta_pct": (anw / best_w - 1.0) * 100.0,
             "aion_tfs": require_median(c_ai_on["concurrent"][wk], "useful_fp8_tfs_4x", f"v090.aion.{wk}", allow_zero=True),
-            "aion_tf_total": require_median(c_ai_on["concurrent"][wk], "cluster_tf_total", f"v090.aion.{wk}", allow_zero=True),
-            "aion_usd_hr": (
-                (require_median(c_ai_on["concurrent"][wk], "cluster_tf_total", f"v090.aion.{wk}", allow_zero=True) * usd_per_tf)
-                / ((anw - bw) / 3600.0)
-                if anw > bw
-                else 0.0
-            ),
+            "aion_tf_total": tf_tot,
+            "aion_usd_hr": (tf_tot * usd_per_tf) / ((anw - bw) / 3600.0) if anw > bw else 0.0,
+            "best_usd_hr": (tf_tot * usd_per_tf) / ((anw - best_w) / 3600.0) if anw > best_w else 0.0,
         }
 
+    best92_ttft = min(base92["ttft_ms"], aioff92["ttft_ms"])
+    best92_ttlt = min(base92["ttlt_ms"], aioff92["ttlt_ms"])
+    best92_ms = min(base92["ms_step"], aioff92["ms_step"])
     return {
         "usd_per_tf": usd_per_tf,
         "mode_b": {
@@ -1966,14 +1997,18 @@ def compute_v090_figures(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
             "aioff_ttft_pct": (aioff92["ttft_ms"] / base92["ttft_ms"] - 1.0) * 100.0,
             "aion_ttft": aion92["ttft_ms"],
             "aion_ttft_pct": (aion92["ttft_ms"] / base92["ttft_ms"] - 1.0) * 100.0,
-            "aion_ttft_usd_hr": (aion92["tf_total"] * usd_per_tf) / ((aion92["ttft_ms"] - base92["ttft_ms"]) / 1000.0 / 3600.0),
+            "best_ttft_pct": (aion92["ttft_ms"] / best92_ttft - 1.0) * 100.0,
+            "best_ttft_usd_hr": (aion92["tf_total"] * usd_per_tf) / ((aion92["ttft_ms"] - best92_ttft) / 1000.0 / 3600.0),
             "aion_ttlt": aion92["ttlt_ms"],
             "aion_ttlt_pct": (aion92["ttlt_ms"] / base92["ttlt_ms"] - 1.0) * 100.0,
-            "aion_ttlt_usd_hr": (aion92["tf_total"] * usd_per_tf) / ((aion92["ttlt_ms"] - base92["ttlt_ms"]) / 1000.0 / 3600.0),
+            "best_ttlt_pct": (aion92["ttlt_ms"] / best92_ttlt - 1.0) * 100.0,
+            "best_ttlt_usd_hr": (aion92["tf_total"] * usd_per_tf) / ((aion92["ttlt_ms"] - best92_ttlt) / 1000.0 / 3600.0),
+            "best_ms_step_pct": (aion92["ms_step"] / best92_ms - 1.0) * 100.0,
             "aion_tf": aion92["tf_total"],
             "greedy_sha": base92["shas"][0][:16],
         },
         "prefill": prefill,
+        "decode": decode,
         "concurrent": conc,
     }
 
@@ -2029,40 +2064,56 @@ def audit_v090_release(doc_text: str, readme_text: str, v090: Dict[str, Any], au
         ln, line = _find_line(rlines, "Latest Release — [`v0.9.0`]")
     if line:
         auditor.check_regex_float(f"README.md:{ln}", "readme.v090.mode_b_tmac", line, r"(\d+\.\d+)\s*T-MAC/s", mb["tmac_s"], 0.1, ".2f")
-        auditor.check_regex_float(f"README.md:{ln}", "readme.v090.92k_ttft_pct", line, r"92K TTFT \+(\d+\.\d+)%", g["aion_ttft_pct"], 0.05, ".2f")
-        auditor.check_regex_float(f"README.md:{ln}", "readme.v090.256k_pct", line, r"256K ([+-]\d+\.\d+)%", v090["prefill"]["256k"]["aion_delta_pct"], 0.1, ".2f")
+        auditor.check_regex_float(f"README.md:{ln}", "readme.v090.92k_ttft_best_pct", line, r"92K TTFT \+(\d+\.\d+)%", g["best_ttft_pct"], 0.05, ".2f")
+        auditor.check_regex_float(f"README.md:{ln}", "readme.v090.256k_pct", line, r"([+-]\d+\.\d+)% at 256K", v090["prefill"]["256k"]["best_delta_pct"], 0.1, ".2f")
 
 
 def audit_v091_waitpay_tables(label: str, doc_text: str, v090: Dict[str, Any], auditor: _Auditor) -> None:
-    """Verify every %, TF, and $/hr of wait cell in the prominent v0.9.1 Prefill/Decode tables."""
+    """Verify every %, TF, and $/hr of wait cell vs. fastest non-mining codebase per row (both Prefill & Decode tables)."""
     lines = doc_text.splitlines()
-    rows = _parse_table_rows(lines, "Revenue / Hr of Wait")
+    rows: List[Tuple[int, List[str]]] = []
+    for idx, line in enumerate(lines):
+        if line.lstrip().startswith("|") and "Revenue / Hr of Wait" in line:
+            j = idx + 2
+            while j < len(lines) and lines[j].lstrip().startswith("|"):
+                rows.append((j + 1, [p.strip() for p in lines[j].strip().strip("|").split("|")]))
+                j += 1
     for ln, cols in rows:
         lbl = _clean_md(cols[0])
         m_ctx = re.match(r"^(4K|8K|16K|32K|64K|128K|256K)\s+Cold Prefill$", lbl)
         if m_ctx:
             ctx = m_ctx.group(1).lower()
             exp = v090["prefill"][ctx]
-            auditor.check_regex_float(f"{label}:{ln}", f"v091.{ctx}.pct", cols[3], r"([+-]\d+\.\d+)%", exp["aion_delta_pct"], 0.15, ".1f")
+            auditor.check_regex_float(f"{label}:{ln}", f"v091.{ctx}.pct", cols[3], r"([+-]\d+\.\d+)%", exp["best_delta_pct"], 0.15, ".1f")
             auditor.check_regex_float(f"{label}:{ln}", f"v091.{ctx}.tf", cols[5], r"([\d,]+\.\d+)\s*TF", exp["aion_tf"], 0.2, ".1f")
-            if exp["aion_usd_hr"] > 0:
-                auditor.check_regex_float(f"{label}:{ln}", f"v091.{ctx}.usd_hr", cols[6], r"\$(\d+\.\d+)/hr", exp["aion_usd_hr"], 0.02, ".2f")
+            if exp["best_usd_hr"] > 0:
+                auditor.check_regex_float(f"{label}:{ln}", f"v091.{ctx}.usd_hr", cols[6], r"\$(\d+\.\d+)/hr", exp["best_usd_hr"], 0.02, ".2f")
         elif "92K Frozen Code (TTFT)" in lbl:
             g = v090["c1_92k"]
-            auditor.check_regex_float(f"{label}:{ln}", "v091.92k_ttft.pct", cols[3], r"\+(\d+\.\d+)%", g["aion_ttft_pct"], 0.15, ".1f")
-            auditor.check_regex_float(f"{label}:{ln}", "v091.92k_ttft.usd_hr", cols[6], r"\$(\d+\.\d+)/hr", g["aion_ttft_usd_hr"], 0.02, ".2f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.92k_ttft.pct", cols[3], r"\+(\d+\.\d+)%", g["best_ttft_pct"], 0.15, ".1f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.92k_ttft.usd_hr", cols[6], r"\$(\d+\.\d+)/hr", g["best_ttft_usd_hr"], 0.02, ".2f")
         elif "C=8 64K Prefill Burst" in lbl:
             w = v090["concurrent"]["c8_prefill_64k_1"]
-            auditor.check_regex_float(f"{label}:{ln}", "v091.c8_pf.pct", cols[3], r"\+(\d+\.\d+)%", w["aion_delta_pct"], 0.15, ".1f")
-            auditor.check_regex_float(f"{label}:{ln}", "v091.c8_pf.usd_hr", cols[6], r"\$(\d+\.\d+)/hr", w["aion_usd_hr"], 0.02, ".2f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.c8_pf.pct", cols[3], r"\+(\d+\.\d+)%", w["best_delta_pct"], 0.15, ".1f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.c8_pf.usd_hr", cols[6], r"\$(\d+\.\d+)/hr", w["best_usd_hr"], 0.02, ".2f")
         elif "C=8 Mixed (16K+512)" in lbl:
             w = v090["concurrent"]["c8_mixed_16k_512"]
-            auditor.check_regex_float(f"{label}:{ln}", "v091.c8_mix.pct", cols[3], r"\+(\d+\.\d+)%", w["aion_delta_pct"], 0.15, ".1f")
-            auditor.check_regex_float(f"{label}:{ln}", "v091.c8_mix.usd_hr", cols[6], r"\$(\d+\.\d+)/hr", w["aion_usd_hr"], 0.02, ".2f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.c8_mix.pct", cols[3], r"\+(\d+\.\d+)%", w["best_delta_pct"], 0.15, ".1f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.c8_mix.usd_hr", cols[6], r"\$(\d+\.\d+)/hr", w["best_usd_hr"], 0.02, ".2f")
+        elif "92K C=1 Decode" in lbl:
+            g = v090["c1_92k"]
+            auditor.check_regex_float(f"{label}:{ln}", "v091.92k_dec.pct", cols[3], r"\+(\d+\.\d+)%", g["best_ms_step_pct"], 0.15, ".1f")
         elif "92K C=1 Full Request (TTLT)" in lbl:
             g = v090["c1_92k"]
-            auditor.check_regex_float(f"{label}:{ln}", "v091.92k_ttlt.pct", cols[3], r"\+(\d+\.\d+)%", g["aion_ttlt_pct"], 0.15, ".1f")
-            auditor.check_regex_float(f"{label}:{ln}", "v091.92k_ttlt.usd_hr", cols[6], r"\$(\d+\.\d+)/hr", g["aion_ttlt_usd_hr"], 0.02, ".2f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.92k_ttlt.pct", cols[3], r"\+(\d+\.\d+)%", g["best_ttlt_pct"], 0.15, ".1f")
+            auditor.check_regex_float(f"{label}:{ln}", "v091.92k_ttlt.usd_hr", cols[6], r"\$(\d+\.\d+)/hr", g["best_ttlt_usd_hr"], 0.02, ".2f")
+        else:
+            m_dec = re.match(r"^×(\d+)\s+Prose", lbl)
+            if m_dec:
+                cn = int(m_dec.group(1))
+                exp = v090["decode"][cn]
+                auditor.check_regex_float(f"{label}:{ln}", f"v091.dec.x{cn}.pct", cols[3], r"([+-]\d+\.\d+)%", exp["best_delta_pct"], 0.15, ".1f")
+                auditor.check_regex_float(f"{label}:{ln}", f"v091.dec.x{cn}.tf", cols[5], r"(\d+\.\d+)\s*TF", exp["aion_tf"], 0.02, ".2f")
 
 
 def audit_changelog_and_v060(repo_root: Path, auditor: _Auditor) -> None:
