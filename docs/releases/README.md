@@ -15,10 +15,11 @@ Every release page includes a **Plain-English Guide**, committed benchmark JSONs
 
 ---
 
-## Release Progression (`v0.1.0` → `v0.9.0`)
+## Release Progression (`v0.1.0` → `v0.9.1`)
 
 | Release | Scope | Headline Milestone | Historical / Verified AI Metric | Useful FP8 (`testnet2`) | Live Idle (`mainnet`) / Power | Dedicated Page |
 |---|:---:|---|---:|---:|---:|---|
+| **[`v0.9.1`](v0.9.1.md)** | `[DOCS]+[AUDIT]` | **Prominent Top-of-Repo & `benchmarks/README.md` Tables: Meaningful Prefill/Decode Overhead, User Perception & `$/hr` of Wait (Excludes Unmined `c8_distinct_code`)** | `4K–128K: -2.9% to -4.0%` (`$0.24–$0.38/hr`), `256K: +0.0%` (free), `92K dec: +3.8%` (`$0.0005/hr`) | Same engine as `v0.9.0` | **`289.59 T-MAC/s`** (`$0.17/hr` gross idle) | [Read `v0.9.1` →](v0.9.1.md) |
 | **[`v0.9.0`](v0.9.0.md)** | `[PEARL]+[AI]+[OPS]` | **Upstream Pearl `miner-optimizations` SM121 Port (`289.6 T-MAC/s` 75W Idle) + `ds41-fast` Tier A Synergy (Cuts Prefill Overhead in Half) & `sparkDash` Cost Compare TEE + Mining Revenue** | `92K TTFT: +4.48%` (`-59%` wait vs Pure-Pearl), `4K–128K: -2.9% to -4.0%`, `256K: +0.03%`, `c8_pf: +5.65%` (`-8.5%` medTTFT), `c8_code: -0.14%` | **`977.7 TF`** @ 256K (`45.35 TF/s` `C=8` pf) | **`289.59 T-MAC/s`** 75W V3 (`+11.6%`, `2.00 TOP/s/W`) · **`663 TF/s`** 4× V4 | [Read `v0.9.0` →](v0.9.0.md) |
 | **[`v0.8.0`](v0.8.0.md)** | `[PEARL]` | **Upstream Pearl `simplify-miner` SM121 Silicon Port: Quad-Lane BLAKE3 (`-19% to -26%` Decode Prep), Packed `f32x2` NoisyQuant, `redux.sync` Prequant & Persistent WS V3/V4 Idle** | `92K TTFT: +7.7%` (`-24.5%` wait vs `v0.7.0`), `c8_pf: +6.2%`, `c8_mix: +3.5%`, `×4: -1.2%`, `×8: -1.9%` | **`1,052.3 TF`** @ 256K (`689.8 TF` `c8_mix`) | **`98.68 T-MAC/s`** V3 GEMM (`+12.3%`) · **`634 TF/s`** 4× V4 E2E | [Read `v0.8.0` →](v0.8.0.md) |
 | **[`v0.7.0`](v0.7.0.md)** | `[PEARL]+[OPS]` | **Single-Binary `sm_121a` Prefill/Decode Alpha (`TOA wq_b` `cat4`, `.cs` Epilogue, `DSGB10_L2PF` Redirect), Live `sparkDash` Toggle, 4-Rank Watchdog & `spark-1` RAM Rescue** | `92K ms/step: +0.71%`, `128K: -5.5%` (`-50%` wait vs `v0.6.0`), `256K: -4.3%`, `×8: -1.9%`, `×16: +0.0%` | **`991.2 TF`** @ 256K (`45.3 TF/s` `C=8` pf) | **`0 B` spills** (`73.5 T-MAC/s` V3 E2E, `10.0 GiB/rank` KV unlocked) | [Read `v0.7.0` →](v0.7.0.md) |

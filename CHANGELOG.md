@@ -7,6 +7,16 @@ For standalone shareable release pages with embedded charts and interpretation g
 
 ---
 
+## [0.9.1] — 2026-12-24
+
+### Added & Improved — Prominent Headline Benchmarks & Wait-Pay Tables ([`docs/releases/v0.9.1.md`](docs/releases/v0.9.1.md), [`benchmarks/README.md`](benchmarks/README.md))
+- **`[DOCS]+[AUDIT]` Top-of-Repo & `benchmarks/` Headline Tables (`README.md`, `benchmarks/README.md`, `scripts/verify_repo_figures.py`):**
+  - Promoted the `v0.9.x` **Prefill & Decode Overhead (`%`, `ms`/`s`), User Perception, and Revenue per Hour of Wait (`$/hr`)** tables right near the top of `README.md` and as the landing page of `benchmarks/README.md`.
+  - Excluded unmined `c8_distinct_code` (`~0.0 TF` skipped at `R > 12`) from headline reporting so every row reflects active Pearl mining.
+  - Added automated `verify_repo_figures.py` verification across every cell (`%`, `ms`/`s`, `TF`, `$/hr of wait`) in both `README.md` and `benchmarks/README.md`.
+
+---
+
 ## [0.9.0] — 2026-12-24
 
 ### Added & Improved — Upstream Pearl `miner-optimizations` SM121 Port (`289.6 T-MAC/s` 75 W Idle) + `ds41-fast` Tier A Synergy & `sparkDash` Cost Compare TEE + Mining Revenue ([`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md))

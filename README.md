@@ -2,8 +2,8 @@
 
 **Mine Pearl at home on your 4× NVIDIA DGX Spark AI cluster — turning idle GPU hours into live `mainnet` V3 shares and fusing Blackwell `sm_121a` V4 FP8 Proof-of-Useful-Work (PoUW) directly into [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) TP=4 inference.**
 
-[![Version](https://img.shields.io/badge/Release-v0.9.0-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.9.0)
-[![Release Pages](https://img.shields.io/badge/Release%20Pages-v0.1.0%20%E2%86%92%20v0.9.0-34d399?style=flat-square)](docs/releases/README.md)
+[![Version](https://img.shields.io/badge/Release-v0.9.1-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.9.1)
+[![Release Pages](https://img.shields.io/badge/Release%20Pages-v0.1.0%20%E2%86%92%20v0.9.1-34d399?style=flat-square)](docs/releases/README.md)
 [![Changelog](https://img.shields.io/badge/Changelog-CHANGELOG.md-38bdf8?style=flat-square)](CHANGELOG.md)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash--1214-ffd21e?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 [![Hardware](https://img.shields.io/badge/GPU-4x%20NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76b900?style=flat-square&logo=nvidia&logoColor=white)](#verified-benchmarks--methodology)
@@ -18,7 +18,42 @@ If you already run a 4× NVIDIA DGX Spark desk cluster for local coding and chat
 - **Measured inference mining cost (single binary, toggleable at runtime):** Multi-agent coding (`×2..×16`) is **`1.4%–3.2%` slower** than Stock Mia `v1.7`, single-stream `C=1` Prose decode drops from **`87.6 → 81.8 tok/s` (`-6.6%`, `+12 ms` TTFT)**, `4K–8K` prompts add **`+0.07 s`**, and `64K–256K` cold prompts add **`+1.05 s` to `+1.92 s`**. The patched engine adds **`0.0%` binary overhead** vs Stock Mia when toggled off (`PEARL_ENABLE=0`, 10/10 bit-exact SHA-256).
 - **Cluster upgrades over vanilla Stock Mia `v1.7` (even with mining OFF):** Bundles upstream **Mia `v1.7` (`TP=4 lossless v19`)** with uniform `2190 MHz` clocks (**`-24%` cluster power**), **`2.13×` smaller cold NVMe session spills (`E8-3bit`)**, **Tailscale SSH `LimitMEMLOCK=infinity` auto-fix**, a **native zero-dependency Rust [`pearl-watchdog`](pearl-watchdog/)** thermal/OOM daemon (`low ≤62°C`, `med ≤70°C`, `high ≤78°C`), and bundled [`sparkDash`](patches/sparkdash-pearl/) live slider + auto-refreshed 30-day average `PRL` profit dashboard. *(Note: `v0.5.0` with inference mining ON does **not** beat Stock Mia `v1.7` on raw tok/s or prefill speed — use Path 1 `PEARL_INFER_MINE=0` for zero speed loss + live `mainnet` idle mining.)*
 
-> **Latest Release — [`v0.9.0`](docs/releases/v0.9.0.md) (`[PEARL]` `miner-optimizations` `289.6 T-MAC/s` 75W Idle + `[AI]` `ds41-fast` Tier A Synergy & `[OPS]` Cost Compare TEE + Mining Revenue):** Ports upstream `pearl-research-labs/pearl` (`origin/miner-optimizations@14db064a`, PR `#597`/`#598`), lifting 4-Spark `75 W` `mainnet` V3 idle (`PEARL_V3_WS=1`) to **`289.59 T-MAC/s` (`579.2 TOP/s`, `2.00 TOP/s/W`, `+11.6%` vs `v0.5.0`, `77.2°C`, Plonky2 ZK PASS)** and V4 idle to **`663.0 TFLOP/s` 4× E2E**, eliminating `v0.8.0`'s `4K–32K` B-prep stall via decoupled staging, and cutting `decode_prep` another `-12% to -16%`. Paired with our cleanly separated 15-file **`[AI]` `knapcio/ds41-fast` (`v0.17.0`) Tier A patch** ([`patches/ds41-fast-tier-a.patch`](patches/ds41-fast-tier-a.patch), **3/3 greedy SHA-256 bit-exact parity** vs Stock Mia `v1.7` OFF), Pearl-ON cold prefill overhead is **cut in half** across every context (full TF mined on every row): **`4K -2.87%`**, **`64K -3.77%` (`274.6 TF`)**, **`128K -3.99%` (`480.4 TF`)**, **`256K +0.03%` (`977.7 TF`)**, frozen **`92K` TTFT `+4.48%`** (`-491 ms` vs Pure-Pearl's `+10.84%`, `345.8 TF`), **`92K` TTLT `+3.64%`**, **`c8_prefill_64k_1 +5.65%`** (`45.35 TF/s`, medTTFT `-8.5%` faster than Stock Mia OFF), and **`c8_distinct_code -0.14%`**. Also upgrades `sparkDash` **Cost Compare** to default **Auto — Best TEE** attribution + live **Pearl Mining Revenue So Far** (`paid + unpaid @ 30d avg`). Full strictly-attributed tables in [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md).
+> **Latest Release — [`v0.9.1`](docs/releases/v0.9.1.md) / [`v0.9.0`](docs/releases/v0.9.0.md) (`[PEARL]` `miner-optimizations` `289.59 T-MAC/s` 75W Idle + `[AI]` `ds41-fast` Tier A Synergy & `[OPS]` Cost Compare TEE + Mining Revenue):** Ports upstream `pearl-research-labs/pearl` (`origin/miner-optimizations@14db064a`, PR `#597`/`#598`), lifting 4-Spark `75 W` `mainnet` V3 idle (`PEARL_V3_WS=1`) to **`289.59 T-MAC/s` (`579.2 TOP/s`, `2.00 TOP/s/W`, `+11.6%` vs `v0.5.0`, `77.2°C`, Plonky2 ZK PASS)** and V4 idle to **`663.0 TFLOP/s` 4× E2E**. Paired with our cleanly separated 15-file **`[AI]` `knapcio/ds41-fast` (`v0.17.0`) Tier A patch** ([`patches/ds41-fast-tier-a.patch`](patches/ds41-fast-tier-a.patch), **3/3 greedy SHA-256 bit-exact parity** vs Stock Mia `v1.7` OFF), Pearl-ON cold prefill overhead is **cut in half** across every context: **`4K -2.87%`**, **`64K -3.77%` (`274.6 TF`)**, **`128K -3.99%` (`480.4 TF`)**, **`256K +0.03%` (`977.7 TF`)**, frozen **`92K` TTFT `+4.48%`** (`+346 ms`, `345.8 TF`), **`92K` TTLT `+3.64%`**, and **`c8_prefill_64k_1 +5.65%`** (`45.35 TF/s`, medTTFT `-8.5%` faster than Stock Mia OFF). Also upgrades `sparkDash` **Cost Compare** to default **Auto — Best TEE** attribution + live **Pearl Mining Revenue So Far** (`paid + unpaid @ 30d avg`). Full strictly-attributed tables in [`benchmarks/README.md`](benchmarks/README.md) & [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md).
+
+---
+
+## Latest Benchmarks (`v0.9.1` Live): Overhead, User Perception & Revenue per Hour of Wait
+
+*Live `v0.9.0`/`v0.9.1` (`[PEARL]` `miner-optimizations` + `[AI]` `ds41-fast` Tier A ON, `495e2c1e98201529`) vs. Stock Mia `v1.7` OFF on our 4× DGX Spark switchless ring (`2190 MHz`, `idle = 0%`, `reused = 0`), priced at the **30-day average `$1.61/PRL`** (`$0.0819 / 1M TF`, `105.09 E-MAC/s`, mainnet-equivalent for V4). Excludes unmined `c8_distinct_code`; see [`benchmarks/README.md`](benchmarks/README.md) and [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md) for Pure-`[PEARL]` vs `[AI]` attribution & raw JSONs.*
+
+### Prefill (Where 99.8% of Inference Mining Revenue Comes From)
+
+| Workload | Stock Mia `v1.7` OFF | `v0.9.1` Live (Pearl ON) | Overhead (`%` & Time) | User Perception | Mined (`TF`) | **Revenue / Hr of Wait** |
+|---|---:|---:|---:|---|---:|---:|
+| **`4K` Cold Prefill** | `12,103 ptok/s` (`438 ms`) | `11,755 ptok/s` (`450 ms`) | **`-2.9%`** (`+12.6 ms`) | Imperceptible | `16.1 TF` | **`$0.38/hr`** |
+| **`8K` Cold Prefill** | `12,877 ptok/s` (`736 ms`) | `12,432 ptok/s` (`761 ms`) | **`-3.5%`** (`+24.9 ms`) | Imperceptible | `20.4 TF` | **`$0.24/hr`** |
+| **`16K` Cold Prefill** | `12,839 ptok/s` (`1.38 s`) | `12,336 ptok/s` (`1.43 s`) | **`-3.9%`** (`+54.4 ms`) | Imperceptible | `50.9 TF` | **`$0.28/hr`** |
+| **`32K` Cold Prefill** | `13,009 ptok/s` (`2.62 s`) | `12,536 ptok/s` (`2.72 s`) | **`-3.6%`** (`+98.2 ms`) | Imperceptible | `117.0 TF` | **`$0.35/hr`** |
+| **`64K` Cold Prefill** | `12,018 ptok/s` (`5.55 s`) | `11,565 ptok/s` (`5.77 s`) | **`-3.8%`** (`+216 ms`) | Barely noticeable | `274.6 TF` | **`$0.38/hr`** |
+| **`92K` Frozen Code (TTFT)** | `7.71 s` | `8.06 s` | **`+4.5%`** (`+346 ms`) | Slight beat before reply | `345.8 TF` | **`$0.30/hr`** |
+| **`128K` Cold Prefill** | `11,511 ptok/s` (`11.49 s`) | `11,052 ptok/s` (`11.96 s`) | **`-4.0%`** (`+476 ms`) | Half-second extra pause | `480.4 TF` | **`$0.30/hr`** |
+| **`256K` Cold Prefill** | `11,088 ptok/s` (`23.74 s`) | `11,091 ptok/s` (`23.74 s`) | **`+0.0%`** (`-5.2 ms`) | Identical (`0 ms` extra wait) | `977.7 TF` | **Free (`0 ms` wait)** |
+| **`C=8` `64K` Prefill Burst** | `12,872 ptok/s` (`57.64 s` wall) | `12,183 ptok/s` (`60.89 s` wall) | **`+5.7%` wall** (`+3.26 s`), **`-8.5%` med TTFT** (`-3.2 s`) | Faster median start; `+3.3 s` tail | `2,761.6 TF` (`45.4 TF/s`) | **`$0.25/hr`** |
+| **`C=8` Mixed (`16K+512`)** | `76.59 s` (`53.5 tok/s`) | `83.11 s` (`49.3 tok/s`) | **`+8.5%` wall** (`+6.52 s`) | Noticeable on saturated batch | `689.2 TF` (`8.3 TF/s`) | **`$0.03/hr`** |
+
+### Decode (Where Latency Exists, Revenue Is Near-Zero)
+
+| Workload | Stock Mia `v1.7` OFF | `v0.9.1` Live (Pearl ON) | Overhead (`%` & Time) | User Perception | Mined (`TF`) | **Revenue / Hr of Wait** |
+|---|---:|---:|---:|---|---:|---:|
+| **`92K` `C=1` Decode (1,024 tok)** | `102.0` norm (`27.64 ms/step`) | `98.3` norm (`28.70 ms/step`) | **`+3.8%` step** (`+299 ms` / 1k tok) | Indistinguishable (`~100 tok/s`) | `0.55 TF` | **`$0.0005/hr`** |
+| **`×1` Prose (`temp=1.0`)** | `84.6 tok/s` (`129 ms` TTFT) | `86.7 tok/s` (`130 ms` TTFT) | **`+2.4%`** (`-0.14 s` / 512 tok) | Indistinguishable | `0.24 TF` | **Free (`<0 ms`)** |
+| **`×2` Prose** | `121.0 tok/s` (`63.6`/str) | `119.0 tok/s` (`61.0`/str) | **`-1.7%`** (`+0.34 s` / 512 tok) | Indistinguishable | `0.44 TF` | **`$0.0004/hr`** |
+| **`×4` Prose** | `172.9 tok/s` (`46.6`/str) | `166.5 tok/s` (`44.8`/str) | **`-3.7%`** (`+0.46 s` / 512 tok) | Indistinguishable | `0.74 TF` | **`$0.0005/hr`** |
+| **`×8` Prose** | `218.8 tok/s` (`30.6`/str) | `216.6 tok/s` (`30.6`/str) | **`-1.0%`** (`+0.01 s` / 512 tok) | Indistinguishable | `1.01 TF` | **`$0.05/hr`** |
+| **`×16` Prose** | `264.0 tok/s` (`19.3`/str) | `262.3 tok/s` (`19.1`/str) | **`-0.6%`** (`+0.25 s` / 512 tok) | Indistinguishable | `0.24 TF` | **`$0.0003/hr`** |
+| **`92K` `C=1` Full Request (TTLT)** | `17.71 s` | `18.36 s` | **`+3.6%`** (`+645 ms` total) | Barely noticeable | `345.8 TF` | **`$0.16/hr`** |
+
+*Reference — **Standalone `75 W` Mainnet V3 Idle (`PEARL_V3_WS=1`)**: **`289.59 T-MAC/s`** (`579.2 TOP/s`, `2.00 TOP/s/W`, `+11.6%` vs `v0.5.0`) earns **`$0.17/hr` gross (`$0.13/hr` net, `$4.10/day` / `$123.03/mo` gross 24/7)** with `0 ms` inference wait. Setting `PEARL_DECODE_MINE=0` keeps **99.8% of inference TF revenue** while lifting full `92K` wait-pay from **`$0.16/hr` → `~$0.30/hr`**.*
 
 ---
 
@@ -535,11 +570,12 @@ python3 scripts/bench_economic_crossover.py --help
 
 ---
 
-## Release History (`v0.1.0` → `v0.9.0`)
+## Release History (`v0.1.0` → `v0.9.1`)
 
 Full shareable release notes with charts and traces live in the **[Release Hub (`docs/releases/README.md`)](docs/releases/README.md)** and **[`CHANGELOG.md`](CHANGELOG.md)**:
 
-- **[`v0.9.0`](docs/releases/v0.9.0.md)** — **Upstream Pearl `miner-optimizations` SM121 Port (`289.59 T-MAC/s` 75W V3 Idle `+11.6%`, `663 TF/s` 4× V4) + `ds41-fast` Tier A Synergy (`patches/ds41-fast-tier-a.patch`, 3/3 greedy SHA parity, cuts Pearl-ON prefill overhead in half: `92K +4.48%`, `4K–128K -2.9% to -4.0%`, `256K +0.03%`, `c8_prefill +5.65%` / `-8.5%` medTTFT, `c8_distinct_code -0.14%`) & `sparkDash` Cost Compare Auto-Best-TEE + Live Pearl Mining Revenue.**
+- **[`v0.9.1`](docs/releases/v0.9.1.md)** — **Prominent Headline Benchmarks & Wait-Pay Tables (`README.md`, `benchmarks/README.md`):** Adds top-of-repo prefill/decode overhead, plain-English user perception, and `$/hr` revenue-per-hour-of-wait tables (excluding unmined `c8_distinct_code`), mechanically audited in `verify_repo_figures.py`.
+- **[`v0.9.0`](docs/releases/v0.9.0.md)** — **Upstream Pearl `miner-optimizations` SM121 Port (`289.59 T-MAC/s` 75W V3 Idle `+11.6%`, `663 TF/s` 4× V4) + `ds41-fast` Tier A Synergy (`patches/ds41-fast-tier-a.patch`, 3/3 greedy SHA parity, cuts Pearl-ON prefill overhead in half: `92K +4.48%`, `4K–128K -2.9% to -4.0%`, `256K +0.03%`, `c8_prefill +5.65%` / `-8.5%` medTTFT) & `sparkDash` Cost Compare Auto-Best-TEE + Live Pearl Mining Revenue.**
 - **[`v0.8.0`](docs/releases/v0.8.0.md)** — **Upstream Pearl `simplify-miner` SM121 Silicon Port:** Quad-lane cooperative BLAKE3 (`prmt.b32` + `LEA.HI` + `LOP3`, `-19% to -26%` decode prep), packed `f32x2` NoisyQuant + `max.bf16x2`/`redux.sync` prequant (**`92K` TTFT `+7.7%` `-24.5%` wait vs `v0.7.0`**, **`c8_prefill +6.2%`**, **`c8_mixed +3.5%`**, **`×4 -1.2%` / `×8 -1.9%`**), and 384-thread persistent `setmaxnreg` V3/V4 idle kernels (**`98.68 T-MAC/s` V3 GEMM `+12.3%`**, **`198.5 TF/s` V4 GEMM `+9.7%`**, Plonky2 ZK PASS).
 - **[`v0.7.0`](docs/releases/v0.7.0.md)** — **Single-Binary `sm_121a` Prefill/Decode Alpha, Live `sparkDash` Toggle & Cluster Memory Rescue:** Fused `TOA wq_b` `cat4 split4` (`180 → 130` layers, `-252 µs`), streaming `.cs` epilogue, `DSGB10_L2PF` decode L2 redirect (**`92K` `ms/step` `+0.71%`**, `128K` prefill wait cut in half to `-5.5%`, `256K -4.3%`, `×4/×8/×16` `-1.6% / -1.9% / +0.0%`, `c8_prefill +6.6%` @ `45.3 TF/s`), live zero-restart `sparkDash` Inference Mining ON/OFF button, 4-rank Rust `pearl-watchdog` telemetry (`25/25` tests), `spark-1` RAM rescue (`10.00 GiB/rank` KV), two-tier `B-prep`, and `kCmdMineIdle` ring barrier.
 - **[`v0.6.0`](docs/releases/v0.6.0.md)** — **Blackwell `sm_121a` Pure-`[PEARL]` Silicon Pass & Tested Figure Verification:** Fused `[wq_a; wkv]` `cat2 split2` (`-25.9%`), `BM=64` TMA + coalesced `STG.E.128` epilogue, `K=5120` roofline A-prep/Merkle, PDL Multi-CTA split-K decode prep (`-18% to -31%`), lock-free 4-slot RCU dispatch + zero-interference `B-prep`, `0 B` spills across all V3/V4 kernels (**`-29% to -46%` cold prefill wait**, **`+2.24%` `92K` `ms/step`**), and repo-wide figure verification (`526/526` checks, `67/67` Python tests, `9/9` `sparkDash` tests).
