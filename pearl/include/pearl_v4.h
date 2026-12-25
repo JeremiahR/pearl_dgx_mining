@@ -54,6 +54,32 @@ __host__ __device__ inline int leaf_bytes_from_hash_id(uint8_t hash_id) {
   }
 }
 
+// Env toggle for v0.10.0 low-M finer leaf sizing (default ON = 1):
+// uses 256B leaves up to 256 KiB (e.g. M=128 K=1280/2048) and 512B up to 640 KiB (M=128 K=5120)
+// so small-M prefill saturates all 48 SMs (32-64 CTAs) with shorter serial BLAKE3 chains.
+inline bool lowm_fine_leaf_env_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_LOWM_FINE_LEAF")) {
+      return std::atoi(v) != 0;
+    }
+    return true;
+  }();
+  return on;
+}
+
+// Env toggle for V4 idle zero-materialization A-codes (default ON = 1):
+// eliminates 16 MB DRAM write + 16 MB DRAM read per idle iteration by regenerating
+// exact bit-identical seed-generated int8 codes in registers inside idle NoisyQuant.
+inline bool nowrite_idle_a_env_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_NOWRITE_IDLE_A")) {
+      return std::atoi(v) != 0;
+    }
+    return true;
+  }();
+  return on;
+}
+
 // Adaptive Cert-V4 A-tree leaf size selection (matches upstream vllm-miner _LEAF_PLANS):
 // smaller leaves unlock full warp/CTA occupancy and cut serial BLAKE3 chain depth by 2-4x on decode & small prefill.
 inline uint8_t select_a_hash_id(int m, int k, bool is_decode = false) {
@@ -64,7 +90,12 @@ inline uint8_t select_a_hash_id(int m, int k, bool is_decode = false) {
     if (bytes <= 32768) return kHashId512;   // e.g. wq_b M=12/16, wo_b M=12/16
     return kHashId1024;
   }
-  if (bytes <= 65536)  return kHashId128;
+  if (bytes <= 65536) return kHashId128;
+  if (lowm_fine_leaf_env_enabled()) {
+    if (bytes <= 262144) return kHashId256;  // M=128 K=1280 (160 KB) & K=2048 (256 KB) -> 32-64 CTAs
+    if (bytes <= 655360) return kHashId512;  // M=128 K=5120 (640 KB) & M=256 K=1280/2048 -> 32-64 CTAs
+    return kHashId1024;
+  }
   if (bytes <= 131072) return kHashId256;
   if (bytes <= 524288) return kHashId512;
   return kHashId1024;
@@ -332,6 +363,19 @@ void launch_noisy_quant_from_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m
                                  float* d_splitk_partials = nullptr,
                                  uint32_t* d_splitk_cnt = nullptr,
                                  int mxfp8_peel_mode = -1);  // -1=env(PEARL_MXFP8_PEEL), 0=BF16, 1=MXFP8
+
+// 9c. Zero-materialization V4 idle NoisyQuant (side == 0, unit scales, no peel):
+//     Regenerates exact bit-identical centered triangular int8 codes in registers from `seed`
+//     (matching launch_fill_idle_a / launch_fill_idle_a_merkle with d_a_codes == nullptr),
+//     eliminating 16 MB DRAM write + 16 MB DRAM read per idle iteration (~128 us/iter).
+void launch_noisy_quant_idle_from_seed(uint64_t seed,
+                                       const float* d_sumsq, const float* d_amax,
+                                       const uint32_t* d_noise_key8,
+                                       const uint8_t* d_f_self,  // k x 32 FP8 E4M3
+                                       uint8_t* d_prime_out,     // rows x k FP8 E4M3
+                                       int rows, int k, cudaStream_t st,
+                                       uint8_t* d_e_out = nullptr,
+                                       float* d_inv_alpha_out = nullptr);
 
 // 10. High-throughput SM121 FP8 Mining GEMM (idle mode — NO peel, NO output store!).
 //     Computes A' @ B'^T with Blackwell unit-scale kind::mxf8f6f4 (2x FP8 Tensor Core rate),

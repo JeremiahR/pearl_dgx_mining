@@ -70,29 +70,46 @@ __device__ __forceinline__ int swizzle_b64(int row, int c16) {
   return (row << 6) | ((c16 ^ (row & 3)) << 4);
 }
 
+__device__ __forceinline__ uint32_t v3_pack4_i7(uint32_t w) {
+  return ((w & 0x7F7F7F7Fu) + 0x40404040u) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ uint4 v3_gen_i8_u4(uint64_t seed, size_t vec_idx) {
+  uint64_t z0 = seed + vec_idx * 0x9E3779B97F4A7C15ull;
+  z0 = (z0 ^ (z0 >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z0 = (z0 ^ (z0 >> 27)) * 0x94D049BB133111EBull;
+  z0 = z0 ^ (z0 >> 31);
+  uint64_t z1 = z0 + 0x9E3779B97F4A7C15ull;
+  z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z1 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EBull;
+  z1 = z1 ^ (z1 >> 31);
+  uint4 out;
+  out.x = v3_pack4_i7(uint32_t(z0));
+  out.y = v3_pack4_i7(uint32_t(z0 >> 32));
+  out.z = v3_pack4_i7(uint32_t(z1));
+  out.w = v3_pack4_i7(uint32_t(z1 >> 32));
+  return out;
+}
+
 // Fast SWAR splitmix64 -> 16 int8 values in [-64, 63] (strictly inside [-64, 64] IRANGE7P1).
 __global__ void k_v3_fill_i8(uint4* __restrict__ dst, size_t n_vec16, uint64_t seed) {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = idx; i < n_vec16; i += stride) {
-    uint64_t z0 = seed + i * 0x9E3779B97F4A7C15ull;
-    z0 = (z0 ^ (z0 >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z0 = (z0 ^ (z0 >> 27)) * 0x94D049BB133111EBull;
-    z0 = z0 ^ (z0 >> 31);
-    uint64_t z1 = z0 + 0x9E3779B97F4A7C15ull;
-    z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z1 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EBull;
-    z1 = z1 ^ (z1 >> 31);
+    dst[i] = v3_gen_i8_u4(seed, i);
+  }
+}
 
-    auto pack4 = [](uint32_t w) -> uint32_t {
-      return ((w & 0x7F7F7F7Fu) + 0x40404040u) ^ 0x80808080u;
-    };
-    uint4 out;
-    out.x = pack4(uint32_t(z0));
-    out.y = pack4(uint32_t(z0 >> 32));
-    out.z = pack4(uint32_t(z1));
-    out.w = pack4(uint32_t(z1 >> 32));
-    dst[i] = out;
+// Conditional on-GPU hit materializer for PEARL_V3_NOWRITE_IDLE_A=1:
+//   - On 99.999999% miss iterations (d_hit->found == 0): 1 cached read + instant return (~2 us, 0 DRAM writes!).
+//   - On hit (d_hit->found != 0): materializes exact deterministic int8 codes into d_ia_codes before host DtoH copy!
+__global__ void k_v3_fill_i8_if_hit(uint4* __restrict__ dst, size_t n_vec16, uint64_t seed,
+                                    const V3HitRecord* __restrict__ d_hit) {
+  if (d_hit == nullptr || d_hit->found == 0u) return;
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = idx; i < n_vec16; i += stride) {
+    dst[i] = v3_gen_i8_u4(seed, i);
   }
 }
 
@@ -117,26 +134,6 @@ __global__ void k_v3_fill_i8_merkle_leaves(uint4* __restrict__ dst_u4, size_t nu
 #pragma unroll
   for (int i = 0; i < 8; ++i) cv[i] = sKey[i];
 
-  auto pack4 = [](uint32_t w) -> uint32_t {
-    return ((w & 0x7F7F7F7Fu) + 0x40404040u) ^ 0x80808080u;
-  };
-  auto gen_u4 = [&](size_t vec_idx) -> uint4 {
-    uint64_t z0 = seed + vec_idx * 0x9E3779B97F4A7C15ull;
-    z0 = (z0 ^ (z0 >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z0 = (z0 ^ (z0 >> 27)) * 0x94D049BB133111EBull;
-    z0 = z0 ^ (z0 >> 31);
-    uint64_t z1 = z0 + 0x9E3779B97F4A7C15ull;
-    z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z1 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EBull;
-    z1 = z1 ^ (z1 >> 31);
-    uint4 out;
-    out.x = pack4(uint32_t(z0));
-    out.y = pack4(uint32_t(z0 >> 32));
-    out.z = pack4(uint32_t(z1));
-    out.w = pack4(uint32_t(z1 >> 32));
-    return out;
-  };
-
   const int grp = tid >> 3;    // 0..15 (16 groups of 8 threads)
   const int lane8 = tid & 7;   // 0..7  (8 x 16B = 128B exact cache line!)
 
@@ -144,14 +141,14 @@ __global__ void k_v3_fill_i8_merkle_leaves(uint4* __restrict__ dst_u4, size_t nu
   for (int ch = 0; ch < 8; ++ch) {
     if (active) {
       size_t vbase = leaf * 64ull + (size_t)ch * 8ull;
-      uint4 v0 = gen_u4(vbase + 0);
-      uint4 v1 = gen_u4(vbase + 1);
-      uint4 v2 = gen_u4(vbase + 2);
-      uint4 v3 = gen_u4(vbase + 3);
-      uint4 v4 = gen_u4(vbase + 4);
-      uint4 v5 = gen_u4(vbase + 5);
-      uint4 v6 = gen_u4(vbase + 6);
-      uint4 v7 = gen_u4(vbase + 7);
+      uint4 v0 = v3_gen_i8_u4(seed, vbase + 0);
+      uint4 v1 = v3_gen_i8_u4(seed, vbase + 1);
+      uint4 v2 = v3_gen_i8_u4(seed, vbase + 2);
+      uint4 v3 = v3_gen_i8_u4(seed, vbase + 3);
+      uint4 v4 = v3_gen_i8_u4(seed, vbase + 4);
+      uint4 v5 = v3_gen_i8_u4(seed, vbase + 5);
+      uint4 v6 = v3_gen_i8_u4(seed, vbase + 6);
+      uint4 v7 = v3_gen_i8_u4(seed, vbase + 7);
       sBuf[tid * 8 + 0] = v0;
       sBuf[tid * 8 + 1] = v1;
       sBuf[tid * 8 + 2] = v2;
@@ -192,6 +189,54 @@ __global__ void k_v3_fill_i8_merkle_leaves(uint4* __restrict__ dst_u4, size_t nu
 #pragma unroll
     for (int i = 0; i < 8; ++i) dst[i] = cv[i];
   }
+}
+
+// PEARL_V3_NOWRITE_IDLE_A=1 variant: computes bit-identical 1024-byte keyed BLAKE3 Merkle leaves directly
+// from the 8-byte SWAR seed in registers with ZERO DRAM writes to d_ia_codes, 32 B SMEM, and ZERO loop barriers!
+__global__ void k_v3_fill_i8_merkle_leaves_nowrite(size_t num_leaves, uint64_t seed,
+                                                   const uint32_t* __restrict__ d_key8,
+                                                   uint32_t* __restrict__ out_cvs) {
+  __shared__ uint32_t sKey[8];
+  const int tid = threadIdx.x;
+  if (tid < 8) sKey[tid] = d_key8[tid];
+  __syncthreads();
+
+  const size_t leaf = (size_t)blockIdx.x * 128ull + (size_t)tid;
+  if (leaf >= num_leaves) return;
+  const bool single_leaf = (num_leaves == 1ull);
+
+  uint32_t cv[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) cv[i] = sKey[i];
+
+#pragma unroll 1
+  for (int ch = 0; ch < 8; ++ch) {
+    size_t vbase = leaf * 64ull + (size_t)ch * 8ull;
+    uint4 v0 = v3_gen_i8_u4(seed, vbase + 0);
+    uint4 v1 = v3_gen_i8_u4(seed, vbase + 1);
+    uint4 v2 = v3_gen_i8_u4(seed, vbase + 2);
+    uint4 v3 = v3_gen_i8_u4(seed, vbase + 3);
+    uint4 v4 = v3_gen_i8_u4(seed, vbase + 4);
+    uint4 v5 = v3_gen_i8_u4(seed, vbase + 5);
+    uint4 v6 = v3_gen_i8_u4(seed, vbase + 6);
+    uint4 v7 = v3_gen_i8_u4(seed, vbase + 7);
+
+    uint32_t m0[16] = {
+        v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
+        v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w};
+    uint32_t f0 = B3F_KEYED_HASH | ((ch == 0) ? B3F_CHUNK_START : 0u);
+    blake3_compress(cv, m0, (uint64_t)leaf, 64u, f0, cv);
+
+    uint32_t m1[16] = {
+        v4.x, v4.y, v4.z, v4.w, v5.x, v5.y, v5.z, v5.w,
+        v6.x, v6.y, v6.z, v6.w, v7.x, v7.y, v7.z, v7.w};
+    uint32_t f1 = B3F_KEYED_HASH | ((ch == 7) ? (B3F_CHUNK_END | (single_leaf ? B3F_ROOT : 0u)) : 0u);
+    blake3_compress(cv, m1, (uint64_t)leaf, 64u, f1, cv);
+  }
+
+  uint32_t* dst = out_cvs + leaf * 8ull;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) dst[i] = cv[i];
 }
 
 __global__ void k_v3_derive_a_seed(const uint32_t* __restrict__ d_raw_hash_a,
@@ -259,10 +304,13 @@ __global__ void k_v3_gen_perm(const uint32_t* __restrict__ d_noise_seed,
 
 // 16 rows/CTA: amortizes the 8 KB s_perm DRAM->SMEM load 4x vs 4-row CTA and keeps
 // 64 threads (2 full warps) active in parallel for row-noise BLAKE3 generation!
+// When GEN_FROM_SEED == true (PEARL_V3_NOWRITE_IDLE_A=1), regenerates the exact SWAR int8 codes
+// directly in registers from a_seed instead of reading 16 MB src from DRAM!
+template <bool GEN_FROM_SEED = false>
 __global__ void k_v3_noise_add_16rows(const int8_t* __restrict__ src, int8_t* __restrict__ dst,
                                       const uint16_t* __restrict__ perm,
                                       const uint32_t* __restrict__ d_noise_seed,
-                                      int rows, int k, bool is_a) {
+                                      int rows, int k, bool is_a, uint64_t a_seed = 0ull) {
   int row0 = blockIdx.x * 16;
   if (row0 >= rows) return;
 
@@ -319,9 +367,14 @@ __global__ void k_v3_noise_add_16rows(const int8_t* __restrict__ src, int8_t* __
       int row = row0 + r;
       if (row >= rows) break;
       const int8_t* el_r = s_el + r * 128;
-      const uint4* src4 = reinterpret_cast<const uint4*>(src + (size_t)row * k);
       uint4* dst4 = reinterpret_cast<uint4*>(dst + (size_t)row * k);
-      uint4 sv = src4[v];
+      uint4 sv;
+      if constexpr (GEN_FROM_SEED) {
+        sv = v3_gen_i8_u4(a_seed, (size_t)row * (size_t)n_vec + (size_t)v);
+      } else {
+        const uint4* src4 = reinterpret_cast<const uint4*>(src + (size_t)row * k);
+        sv = src4[v];
+      }
       uint32_t words[4] = {sv.x, sv.y, sv.z, sv.w};
       uint32_t outw[4];
 #pragma unroll
@@ -890,7 +943,135 @@ struct alignas(64) V3WsMeta {
 };
 static_assert(sizeof(V3WsMeta) <= 512, "V3WsMeta must fit within 512B budget");
 
-template <int STAGES = 3, int GROUP_N = 8>
+inline bool v3_nowrite_idle_a_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_V3_NOWRITE_IDLE_A")) {
+      return std::atoi(v) != 0;
+    }
+    return true;
+  }();
+  return on;
+}
+
+inline int v3_idle_group_n() {
+  static const int g = []() -> int {
+    if (const char* v = std::getenv("PEARL_IDLE_GROUP_N")) {
+      int x = std::atoi(v);
+      if (x == 2 || x == 4 || x == 8 || x == 16) return x;
+    }
+    return 4;
+  }();
+  return g;
+}
+
+// Lock-free thread_local 2-way TMA 2D U8 SWIZZLE_64B cache with CU_TENSOR_MAP_L2_PROMOTION_L2_256B.
+inline bool v3_get_tmap_2d_u8_sw64_l2_256(const void* ptr, int rows, int cols,
+                                          uint32_t box_k, uint32_t box_rows,
+                                          CUtensorMap& out) {
+  if (ptr == nullptr || rows <= 0 || cols <= 0) return false;
+  if ((reinterpret_cast<uintptr_t>(ptr) & 15u) != 0u) return false;
+  if (box_k != 64u || box_rows == 0u || box_rows > 256u) return false;
+  if (cols < 64 || (cols & 63) != 0) return false;
+
+  struct Slot {
+    const void* ptr;
+    int rows;
+    int cols;
+    uint32_t box_k;
+    uint32_t box_rows;
+    CUtensorMap tm;
+  };
+  struct Set {
+    Slot ways[2];
+    uint8_t valid_mask;
+    uint8_t rr;
+  };
+  static constexpr size_t kNumSets = 256;
+  thread_local Set cache[kNumSets] = {};
+
+  size_t h = reinterpret_cast<uintptr_t>(ptr) >> 4;
+  h ^= static_cast<size_t>(rows) * 0x9E3779B97F4A7C15ull;
+  h ^= (static_cast<size_t>(cols) << 17) ^ (static_cast<size_t>(box_k) << 3);
+  h ^= static_cast<size_t>(box_rows) * 2654435761u;
+  h ^= (h >> 16);
+  Set& set = cache[h & (kNumSets - 1)];
+
+  for (int w = 0; w < 2; ++w) {
+    if ((set.valid_mask & (1u << w)) &&
+        set.ways[w].ptr == ptr && set.ways[w].rows == rows && set.ways[w].cols == cols &&
+        set.ways[w].box_k == box_k && set.ways[w].box_rows == box_rows) {
+      out = set.ways[w].tm;
+      return true;
+    }
+  }
+
+  tma::EncodeTiledFn encode_fn = tma::resolve_encode_tiled_fn();
+  if (!encode_fn) return false;
+
+  const cuuint64_t gdim[2] = {static_cast<cuuint64_t>(cols), static_cast<cuuint64_t>(rows)};
+  const cuuint64_t gstride[1] = {static_cast<cuuint64_t>(cols)};
+  const cuuint32_t bdim[2] = {static_cast<cuuint32_t>(box_k), static_cast<cuuint32_t>(box_rows)};
+  const cuuint32_t estrides[2] = {1u, 1u};
+
+  CUtensorMap tm{};
+  CUresult rc = encode_fn(
+      &tm,
+      CU_TENSOR_MAP_DATA_TYPE_UINT8,
+      2u,
+      const_cast<void*>(ptr),
+      gdim,
+      gstride,
+      bdim,
+      estrides,
+      CU_TENSOR_MAP_INTERLEAVE_NONE,
+      CU_TENSOR_MAP_SWIZZLE_64B,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (rc != CUDA_SUCCESS) return false;
+
+  int dst_w = (set.valid_mask == 0u) ? 0 : ((set.valid_mask == 1u) ? 1 : int(set.rr & 1u));
+  if (set.valid_mask == 3u) set.rr ^= 1u;
+  set.ways[dst_w] = Slot{ptr, rows, cols, box_k, box_rows, tm};
+  set.valid_mask |= uint8_t(1u << dst_w);
+  out = tm;
+  return true;
+}
+
+// Host-side buffer state tracker for transparent PEARL_V3_NOWRITE_IDLE_A=1:
+// Distinguishes static B (is_a=false, always written for host DtoH) from ping-pong idle A buffers
+// (is_a=true, DRAM write/read skipped after first call, auto-materialized on GPU on hits).
+struct V3CodeBufState {
+  uint64_t seed = 0;
+  int rows = 0;
+  int k = 0;
+  bool is_known_a = false;
+  bool written = true;
+};
+
+struct V3NoisedBufState {
+  int8_t* raw_src = nullptr;
+  uint64_t seed = 0;
+  int rows = 0;
+  int k = 0;
+  bool needs_hit_materialize = false;
+};
+
+inline std::mutex& v3_nowrite_mu() {
+  static std::mutex mu;
+  return mu;
+}
+
+inline std::unordered_map<const void*, V3CodeBufState>& v3_code_buf_map() {
+  static std::unordered_map<const void*, V3CodeBufState> mp;
+  return mp;
+}
+
+inline std::unordered_map<const void*, V3NoisedBufState>& v3_noised_buf_map() {
+  static std::unordered_map<const void*, V3NoisedBufState> mp;
+  return mp;
+}
+
+template <int STAGES = 3, int GROUP_N = 4>
 __global__ __launch_bounds__(384, 1) void k_v3_mine_ws_tma(
     const __grid_constant__ CUtensorMap tmap_a,
     const __grid_constant__ CUtensorMap tmap_b,
@@ -973,8 +1154,8 @@ __global__ __launch_bounds__(384, 1) void k_v3_mine_ws_tma(
             }
             tma::mbarrier_arrive_expect_tx(&meta->tma_full[prod_st], uint32_t(SA_BYTES + SB_BYTES));
             tma::load_2d(sA + prod_st * SA_BYTES, &tmap_a, kt << 6, bm, &meta->tma_full[prod_st]);
-            tma::load_2d(sB + prod_st * SB_BYTES, &tmap_b, kt << 6, bn, &meta->tma_full[prod_st]);
-            tma::load_2d(sB + prod_st * SB_BYTES + 8192, &tmap_b, kt << 6, bn + 128, &meta->tma_full[prod_st]);
+            tma::load_2d_evict_first(sB + prod_st * SB_BYTES, &tmap_b, kt << 6, bn, &meta->tma_full[prod_st]);
+            tma::load_2d_evict_first(sB + prod_st * SB_BYTES + 8192, &tmap_b, kt << 6, bn + 128, &meta->tma_full[prod_st]);
             ++prod_step;
             if (++prod_st == STAGES) {
               prod_st = 0;
@@ -1196,12 +1377,36 @@ __global__ __launch_bounds__(384, 1) void k_v3_mine_ws_tma(
   }
 }
 
+template <int STAGES, int GROUP_N>
+inline void launch_v3_mine_ws_tma_g(
+    int ws_grid, size_t smem_ws, cudaStream_t stream,
+    const CUtensorMap& tmap_a, const CUtensorMap& tmap_b,
+    const uint32_t* d_a_noise_seed, const uint32_t* d_bound_le,
+    V3HitRecord* d_hit, int m, int n, int k) {
+  static bool attr_ws_set = false;
+  if (!attr_ws_set) {
+    cudaFuncSetAttribute(k_v3_mine_ws_tma<STAGES, GROUP_N>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_ws));
+    attr_ws_set = true;
+  }
+  k_v3_mine_ws_tma<STAGES, GROUP_N><<<ws_grid, 384, smem_ws, stream>>>(
+      tmap_a, tmap_b, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
+}
+
 }  // namespace
 
 void launch_v3_fill_i8(int8_t* dst, int rows, int k, uint64_t seed, cudaStream_t stream) {
   size_t n_vec = ((size_t)rows * k) >> 4;
   int blocks = int(std::min<size_t>((n_vec + 255) / 256, 2048));
   k_v3_fill_i8<<<blocks, 256, 0, stream>>>(reinterpret_cast<uint4*>(dst), n_vec, seed);
+  {
+    std::lock_guard<std::mutex> lk(v3_nowrite_mu());
+    auto& st = v3_code_buf_map()[dst];
+    st.seed = seed;
+    st.rows = rows;
+    st.k = k;
+    st.written = true;
+  }
 }
 
 void launch_v3_fill_i8_merkle(int8_t* dst, int rows, int k, uint64_t seed,
@@ -1213,11 +1418,33 @@ void launch_v3_fill_i8_merkle(int8_t* dst, int rows, int k, uint64_t seed,
     launch_merkle_root_1024(reinterpret_cast<const uint8_t*>(dst), num_bytes, d_key8, d_scratch_u32, d_root8, stream);
     return;
   }
+  bool skip_write = false;
+  if (v3_nowrite_idle_a_enabled() && ((k & 15) == 0)) {
+    std::lock_guard<std::mutex> lk(v3_nowrite_mu());
+    auto& st = v3_code_buf_map()[dst];
+    skip_write = st.is_known_a;
+    st.seed = seed;
+    st.rows = rows;
+    st.k = k;
+    st.written = !skip_write;
+  } else {
+    std::lock_guard<std::mutex> lk(v3_nowrite_mu());
+    auto& st = v3_code_buf_map()[dst];
+    st.seed = seed;
+    st.rows = rows;
+    st.k = k;
+    st.written = true;
+  }
   size_t num_leaves = num_bytes >> 10;
   int blocks = int((num_leaves + 127ull) / 128ull);
-  k_v3_fill_i8_merkle_leaves<<<blocks, 128, 0, stream>>>(
-      reinterpret_cast<uint4*>(dst), num_leaves, seed, d_key8,
-      (num_leaves == 1ull) ? d_root8 : d_scratch_u32);
+  uint32_t* leaves_out = (num_leaves == 1ull) ? d_root8 : d_scratch_u32;
+  if (skip_write) {
+    k_v3_fill_i8_merkle_leaves_nowrite<<<blocks, 128, 0, stream>>>(
+        num_leaves, seed, d_key8, leaves_out);
+  } else {
+    k_v3_fill_i8_merkle_leaves<<<blocks, 128, 0, stream>>>(
+        reinterpret_cast<uint4*>(dst), num_leaves, seed, d_key8, leaves_out);
+  }
   if (num_leaves > 1ull) {
     launch_merkle_reduce_leaves(d_scratch_u32, num_leaves, d_key8, d_root8, stream);
   }
@@ -1236,8 +1463,36 @@ void launch_v3_noise_add(const int8_t* src, int8_t* dst, uint16_t* d_perm_scratc
   int pblocks = (n_hashes + 127) / 128;
   k_v3_gen_perm<<<pblocks, 128, 0, stream>>>(d_noise_seed, d_perm_scratch, k, is_a);
   size_t smem = (size_t)k * sizeof(uint16_t) + 16 * 128;
-  k_v3_noise_add_16rows<<<(rows + 15) / 16, 256, smem, stream>>>(
-      src, dst, d_perm_scratch, d_noise_seed, rows, k, is_a);
+
+  bool gen_from_seed = false;
+  uint64_t a_seed = 0ull;
+  {
+    std::lock_guard<std::mutex> lk(v3_nowrite_mu());
+    auto it = v3_code_buf_map().find(src);
+    if (is_a) {
+      if (it != v3_code_buf_map().end()) {
+        it->second.is_known_a = true;
+        if (v3_nowrite_idle_a_enabled() && !it->second.written &&
+            it->second.rows == rows && it->second.k == k && ((k & 15) == 0)) {
+          gen_from_seed = true;
+          a_seed = it->second.seed;
+        }
+      }
+      v3_noised_buf_map()[dst] = V3NoisedBufState{
+          gen_from_seed ? const_cast<int8_t*>(src) : nullptr,
+          a_seed, rows, k, gen_from_seed};
+    } else if (it != v3_code_buf_map().end()) {
+      it->second.is_known_a = false;
+    }
+  }
+
+  if (gen_from_seed) {
+    k_v3_noise_add_16rows<true><<<(rows + 15) / 16, 256, smem, stream>>>(
+        nullptr, dst, d_perm_scratch, d_noise_seed, rows, k, is_a, a_seed);
+  } else {
+    k_v3_noise_add_16rows<false><<<(rows + 15) / 16, 256, smem, stream>>>(
+        src, dst, d_perm_scratch, d_noise_seed, rows, k, is_a, 0ull);
+  }
 }
 
 void launch_v3_mine_sm121(const int8_t* a_noised, const int8_t* b_noised,
@@ -1245,49 +1500,74 @@ void launch_v3_mine_sm121(const int8_t* a_noised, const int8_t* b_noised,
                           V3HitRecord* d_hit, int m, int n, int k, cudaStream_t stream) {
   constexpr int STAGES = 3;
   int total_ctas = (m / 128) * (n / 128);
+  bool launched = false;
   if (tma::enabled() && m >= 128 && (m & 127) == 0 && n >= 128 && (n & 127) == 0 &&
       k >= 128 && (k & 127) == 0) {
     CUtensorMap tmap_a, tmap_b;
-    if (tma::get_tmap_2d_u8_sw64(a_noised, m, k, 64u, 128u, tmap_a) &&
-        tma::get_tmap_2d_u8_sw64(b_noised, n, k, 64u, 128u, tmap_b)) {
+    if (v3_get_tmap_2d_u8_sw64_l2_256(a_noised, m, k, 64u, 128u, tmap_a) &&
+        v3_get_tmap_2d_u8_sw64_l2_256(b_noised, n, k, 64u, 128u, tmap_b)) {
       if (v3_ws_enabled() && n >= 256 && (n & 255) == 0) {
         constexpr size_t smem_ws = STAGES * (8192 + 16384) + 256 * 17 * 4 + 512;  // 91,648 B (89.5 KB, 1 persistent CTA/SM)
-        static bool attr_ws_set = false;
-        if (!attr_ws_set) {
-          cudaFuncSetAttribute(k_v3_mine_ws_tma<STAGES, 8>,
-                               cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_ws));
-          attr_ws_set = true;
-        }
         const int ws_tiles = (m / 128) * (n / 256);
         const int sm_cnt = v3_sm_count();
         const int ws_grid = (ws_tiles < sm_cnt) ? ws_tiles : sm_cnt;
         if (ws_grid > 0) {
-          k_v3_mine_ws_tma<STAGES, 8><<<ws_grid, 384, smem_ws, stream>>>(
-              tmap_a, tmap_b, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
-          return;
+          const int gn = v3_idle_group_n();
+          if (gn == 2) {
+            launch_v3_mine_ws_tma_g<STAGES, 2>(
+                ws_grid, smem_ws, stream, tmap_a, tmap_b, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
+          } else if (gn == 8) {
+            launch_v3_mine_ws_tma_g<STAGES, 8>(
+                ws_grid, smem_ws, stream, tmap_a, tmap_b, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
+          } else if (gn == 16) {
+            launch_v3_mine_ws_tma_g<STAGES, 16>(
+                ws_grid, smem_ws, stream, tmap_a, tmap_b, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
+          } else {
+            launch_v3_mine_ws_tma_g<STAGES, 4>(
+                ws_grid, smem_ws, stream, tmap_a, tmap_b, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
+          }
+          launched = true;
         }
       }
-      constexpr size_t smem_tma = STAGES * 16384 + 64;  // 49,216 B (2 CTAs/SM!)
-      static bool attr_tma_set = false;
-      if (!attr_tma_set) {
-        cudaFuncSetAttribute(k_v3_mine_128x128x64_tma<STAGES, 16>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_tma));
-        attr_tma_set = true;
+      if (!launched) {
+        constexpr size_t smem_tma = STAGES * 16384 + 64;  // 49,216 B (2 CTAs/SM!)
+        static bool attr_tma_set = false;
+        if (!attr_tma_set) {
+          cudaFuncSetAttribute(k_v3_mine_128x128x64_tma<STAGES, 16>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_tma));
+          attr_tma_set = true;
+        }
+        k_v3_mine_128x128x64_tma<STAGES, 16><<<total_ctas, 128, smem_tma, stream>>>(
+            tmap_a, tmap_b, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
+        launched = true;
       }
-      k_v3_mine_128x128x64_tma<STAGES, 16><<<total_ctas, 128, smem_tma, stream>>>(
-          tmap_a, tmap_b, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
-      return;
     }
   }
-  constexpr size_t smem_bytes = STAGES * 16384;
-  static bool attr_set = false;
-  if (!attr_set) {
-    cudaFuncSetAttribute(k_pearl_v3_mine_128x128x64_2x2<STAGES, 16>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes));
-    attr_set = true;
+  if (!launched) {
+    constexpr size_t smem_bytes = STAGES * 16384;
+    static bool attr_set = false;
+    if (!attr_set) {
+      cudaFuncSetAttribute(k_pearl_v3_mine_128x128x64_2x2<STAGES, 16>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes));
+      attr_set = true;
+    }
+    k_pearl_v3_mine_128x128x64_2x2<STAGES, 16><<<total_ctas, 128, smem_bytes, stream>>>(
+        a_noised, b_noised, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
   }
-  k_pearl_v3_mine_128x128x64_2x2<STAGES, 16><<<total_ctas, 128, smem_bytes, stream>>>(
-      a_noised, b_noised, d_a_noise_seed, d_bound_le, d_hit, m, n, k);
+
+  // If PEARL_V3_NOWRITE_IDLE_A=1 skipped writing d_ia_codes, materialize exact int8 codes on GPU ONLY if hit!
+  V3NoisedBufState ns{};
+  {
+    std::lock_guard<std::mutex> lk(v3_nowrite_mu());
+    auto it = v3_noised_buf_map().find(a_noised);
+    if (it != v3_noised_buf_map().end()) ns = it->second;
+  }
+  if (ns.needs_hit_materialize && ns.raw_src != nullptr && ns.rows == m && ns.k == k && ((k & 15) == 0)) {
+    const size_t n_vec = ((size_t)m * (size_t)k) >> 4;
+    const int blocks_hit = int(std::min<size_t>((n_vec + 255) / 256, 96));
+    k_v3_fill_i8_if_hit<<<blocks_hit, 256, 0, stream>>>(
+        reinterpret_cast<uint4*>(ns.raw_src), n_vec, ns.seed, d_hit);
+  }
 }
 
 }  // namespace pearl

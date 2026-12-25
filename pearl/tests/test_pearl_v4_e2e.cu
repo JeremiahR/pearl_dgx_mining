@@ -747,8 +747,8 @@ static void test_infer_wqb_row_fp8_and_bench() {
   CUDA_CHECK(cudaFree(d_rbc)); CUDA_CHECK(cudaFree(d_rbs)); CUDA_CHECK(cudaFree(d_scr));
 }
 
-static void bench_idle_throughput() {
-  printf("\n=== Test 5: GB10 Idle Mining Variant & Shape Sweep ===\n");
+static void bench_idle_throughput(bool run_zk) {
+  printf("\n=== Test 5: GB10 Idle Mining Variant & Fused V4 E2E Sweep (with ZK-PoW Verification) ===\n");
   struct Shape { int M, N, K; };
   const Shape shapes[] = {
       {2048, 8192, 2048},
@@ -756,53 +756,105 @@ static void bench_idle_throughput() {
       {2048, 12288, 2048},
       {2048, 8192, 4096},
       {4096, 8192, 4096},
+      {4096, 16384, 4096},
   };
   const char* vnames[5] = {"128x128x64(8x1)", "128x256x64(8x2)", "128x128x128(s2)", "128x128x64(4x2)", "128x128x64(2x2)"};
+  bool zk_checked = false;
   for (const auto& s : shapes) {
     int M = s.M, N = s.N, K = s.K;
-    int8_t *d_ac, *d_bc;
+    int8_t *d_ac[2], *d_ac_snap, *d_bc;
     uint16_t *d_as, *d_bs;
-    float *d_assq, *d_aamax, *d_bssq, *d_bamax;
-    uint8_t *d_ap, *d_bp, *d_fa, *d_fb;
-    uint32_t *d_ka, *d_sb, *d_nkb, *d_hb, *d_bnd, *d_rac, *d_ras, *d_scr;
-    pearl::DeviceAKeys* d_ak;
+    float *d_assq[2], *d_aamax[2], *d_bssq, *d_bamax;
+    uint8_t *d_ap[2], *d_bp, *d_fa, *d_fb;
+    uint32_t *d_ka, *d_kb, *d_sb, *d_nkb, *d_hb, *d_bnd, *d_rac[2], *d_ras, *d_rbc, *d_rbs, *d_scr, *d_hit_lock;
+    int32_t* d_merkle_cnt;
+    pearl::DeviceAKeys* d_ak[2];
     pearl::HitRecord* d_hit;
     size_t ab = (size_t)M * K, bb = (size_t)N * K;
-    size_t asc = (size_t)M * (K / 8);
-    size_t ml = (ab + 1023) / 1024;
-    CUDA_CHECK(cudaMalloc(&d_ac, ab)); CUDA_CHECK(cudaMalloc(&d_bc, bb));
-    CUDA_CHECK(cudaMalloc(&d_as, asc * 2)); CUDA_CHECK(cudaMalloc(&d_bs, (size_t)N * (K / 8) * 2));
-    CUDA_CHECK(cudaMalloc(&d_assq, M * 4)); CUDA_CHECK(cudaMalloc(&d_aamax, M * 4));
-    CUDA_CHECK(cudaMalloc(&d_bssq, N * 4)); CUDA_CHECK(cudaMalloc(&d_bamax, N * 4));
-    CUDA_CHECK(cudaMalloc(&d_ap, ab)); CUDA_CHECK(cudaMalloc(&d_bp, bb));
-    CUDA_CHECK(cudaMalloc(&d_fa, (size_t)K * 32)); CUDA_CHECK(cudaMalloc(&d_fb, (size_t)K * 32));
-    CUDA_CHECK(cudaMalloc(&d_ka, 32)); CUDA_CHECK(cudaMalloc(&d_sb, 32));
-    CUDA_CHECK(cudaMalloc(&d_nkb, 32)); CUDA_CHECK(cudaMalloc(&d_hb, 32));
+    size_t asc = (size_t)M * (K / 8), bsc = (size_t)N * (K / 8);
+    size_t ml = (std::max(ab, bb) + 1023) / 1024;
+    for (int sl = 0; sl < 2; ++sl) {
+      CUDA_CHECK(cudaMalloc(&d_ac[sl], ab));
+      CUDA_CHECK(cudaMalloc(&d_assq[sl], M * 4));
+      CUDA_CHECK(cudaMalloc(&d_aamax[sl], M * 4));
+      CUDA_CHECK(cudaMalloc(&d_ap[sl], ab));
+      CUDA_CHECK(cudaMalloc(&d_rac[sl], 32));
+      CUDA_CHECK(cudaMalloc(&d_ak[sl], sizeof(pearl::DeviceAKeys)));
+    }
+    CUDA_CHECK(cudaMalloc(&d_ac_snap, ab));
+    CUDA_CHECK(cudaMalloc(&d_bc, bb));
+    CUDA_CHECK(cudaMalloc(&d_as, asc * 2));
+    CUDA_CHECK(cudaMalloc(&d_bs, bsc * 2));
+    CUDA_CHECK(cudaMalloc(&d_bssq, N * 4));
+    CUDA_CHECK(cudaMalloc(&d_bamax, N * 4));
+    CUDA_CHECK(cudaMalloc(&d_bp, bb));
+    CUDA_CHECK(cudaMalloc(&d_fa, (size_t)K * 32));
+    CUDA_CHECK(cudaMalloc(&d_fb, (size_t)K * 32));
+    CUDA_CHECK(cudaMalloc(&d_ka, 32));
+    CUDA_CHECK(cudaMalloc(&d_kb, 32));
+    CUDA_CHECK(cudaMalloc(&d_sb, 32));
+    CUDA_CHECK(cudaMalloc(&d_nkb, 32));
+    CUDA_CHECK(cudaMalloc(&d_hb, 32));
     CUDA_CHECK(cudaMalloc(&d_bnd, 32));
-    CUDA_CHECK(cudaMalloc(&d_rac, 32)); CUDA_CHECK(cudaMalloc(&d_ras, 32));
+    CUDA_CHECK(cudaMalloc(&d_ras, 32));
+    CUDA_CHECK(cudaMalloc(&d_rbc, 32));
+    CUDA_CHECK(cudaMalloc(&d_rbs, 32));
     CUDA_CHECK(cudaMalloc(&d_scr, 2 * ml * 32));
-    CUDA_CHECK(cudaMalloc(&d_ak, sizeof(pearl::DeviceAKeys)));
-    CUDA_CHECK(cudaMallocHost(&d_hit, sizeof(pearl::HitRecord)));
+    CUDA_CHECK(cudaMalloc(&d_merkle_cnt, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_hit_lock, sizeof(uint32_t)));
+    CUDA_CHECK(cudaHostAlloc(&d_hit, sizeof(pearl::HitRecord), cudaHostAllocMapped));
     memset(d_hit, 0, sizeof(pearl::HitRecord));
+    CUDA_CHECK(cudaMemset(d_merkle_cnt, 0, sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_hit_lock, 0, sizeof(uint32_t)));
+
+    // Build real Cert-V4 job keys so fused V4 idle path is verified end-to-end against Rust zk-pow!
+    const uint32_t nbits = 0x1e0fffffu;
+    uint8_t parent108[108], proposed76[76], ka_h[32], kb_h[32], target32[32], easy_bnd[32];
+    make_linked_headers(nbits, parent108, proposed76);
+    pearl_v4_key_a(proposed76, ka_h);
+    pearl_v4_key_b(parent108, kb_h);
+    pearl_v4_nbits_to_target(nbits, target32);
+    pearl_v4_compute_bound(target32, 4, 128, K, easy_bnd);
+    CUDA_CHECK(cudaMemcpy(d_ka, ka_h, 32, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_kb, kb_h, 32, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(d_bnd, 0, 32));
 
     pearl::launch_fill_unit_scales(d_as, asc, 0);
-    pearl::launch_fill_idle_a(d_bc, d_bssq, d_bamax, N, K, 1234, 0);
+    pearl::launch_fill_unit_scales(d_bs, bsc, 0);
+    pearl::launch_fill_idle_a_merkle(d_bc, d_bssq, d_bamax, N, K, 1234, d_kb, d_scr, d_rbc, 0, d_merkle_cnt);
+    pearl::launch_merkle_root_1024(d_bs, bsc * 2, d_kb, d_scr, d_rbs, 0);
+    pearl::launch_merkle_root_1024(d_as, asc * 2, d_ka, d_scr, d_ras, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    uint8_t h_rbc[32], h_rbs[32], hb_h[32], sb_h[32], nkb_h[32];
+    CUDA_CHECK(cudaMemcpy(h_rbc, d_rbc, 32, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_rbs, d_rbs, 32, cudaMemcpyDeviceToHost));
+    pearl_v4_operand_digest(h_rbc, h_rbs, kb_h, hb_h);
+    pearl_v4_seed_b(hb_h, kb_h, K, 32, N, pearl::kHashId1024, 128, sb_h, nkb_h);
+    CUDA_CHECK(cudaMemcpy(d_hb, hb_h, 32, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_sb, sb_h, 32, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_nkb, nkb_h, 32, cudaMemcpyHostToDevice));
+
     pearl::launch_generate_noise_lines(d_nkb, 0, 1, d_fa, K, 0);
     pearl::launch_generate_noise_lines(d_nkb, 1, 1, d_fb, K, 0);
     pearl::launch_noisy_quant(d_bc, nullptr, d_bssq, d_bamax, d_nkb, 1, d_fb, nullptr,
                               d_bp, nullptr, nullptr, nullptr, N, K, 0);
-    pearl::launch_fill_idle_a(d_ac, d_assq, d_aamax, M, K, 5678, 0);
-    pearl::launch_merkle_root_1024(d_ac, ab, d_ka, d_scr, d_rac, 0);
-    pearl::launch_merkle_root_1024(d_as, asc * 2, d_ka, d_scr, d_ras, 0);
-    pearl::launch_finalize_a_keys(d_rac, d_ras, d_ka, d_sb, M, pearl::kHashId1024, 4, d_ak, 0);
-    pearl::launch_noisy_quant(d_ac, nullptr, d_assq, d_aamax, d_ak->noise_key_a, 0, d_fa, nullptr,
-                              d_ap, nullptr, nullptr, nullptr, M, K, 0);
+    pearl::launch_fill_idle_a_merkle(d_ac[0], d_assq[0], d_aamax[0], M, K, 5678, d_ka, d_scr, d_rac[0], 0, d_merkle_cnt);
+    pearl::launch_finalize_a_keys(d_rac[0], d_ras, d_ka, d_sb, M, pearl::kHashId1024, 4, d_ak[0], 0);
+    pearl::launch_noisy_quant(d_ac[0], nullptr, d_assq[0], d_aamax[0], d_ak[0]->noise_key_a, 0, d_fa, nullptr,
+                              d_ap[0], nullptr, nullptr, nullptr, M, K, 0);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    cudaEvent_t t0, t1;
+    cudaStream_t gemm_st = nullptr, prep_st = nullptr;
+    cudaEvent_t t0, t1, ev_a_ready[2], ev_gemm_done[2];
+    CUDA_CHECK(cudaStreamCreateWithFlags(&gemm_st, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&prep_st, cudaStreamNonBlocking));
     CUDA_CHECK(cudaEventCreate(&t0));
     CUDA_CHECK(cudaEventCreate(&t1));
+    for (int sl = 0; sl < 2; ++sl) {
+      CUDA_CHECK(cudaEventCreateWithFlags(&ev_a_ready[sl], cudaEventDisableTiming));
+      CUDA_CHECK(cudaEventCreateWithFlags(&ev_gemm_done[sl], cudaEventDisableTiming));
+    }
     const int iters = 25;
     const double flops = 2.0 * double(M) * double(N) * double(K);
 
@@ -810,13 +862,13 @@ static void bench_idle_throughput() {
     double best_gemm = 0;
     for (int v = 0; v < 5; ++v) {
       // warmup
-      pearl::launch_mine_gemm_sm121_variant(v, d_ap, d_bp, M, N, K, d_ak, d_hb, d_bnd, 0, 0xFFFFFFFFu, d_hit, nullptr, nullptr, 0);
-      CUDA_CHECK(cudaDeviceSynchronize());
-      CUDA_CHECK(cudaEventRecord(t0));
+      pearl::launch_mine_gemm_sm121_variant(v, d_ap[0], d_bp, M, N, K, d_ak[0], d_hb, d_bnd, 0, 0xFFFFFFFFu, d_hit, nullptr, nullptr, gemm_st);
+      CUDA_CHECK(cudaStreamSynchronize(gemm_st));
+      CUDA_CHECK(cudaEventRecord(t0, gemm_st));
       for (int i = 0; i < iters; ++i) {
-        pearl::launch_mine_gemm_sm121_variant(v, d_ap, d_bp, M, N, K, d_ak, d_hb, d_bnd, i, 0xFFFFFFFFu, d_hit, nullptr, nullptr, 0);
+        pearl::launch_mine_gemm_sm121_variant(v, d_ap[0], d_bp, M, N, K, d_ak[0], d_hb, d_bnd, i, 0xFFFFFFFFu, d_hit, nullptr, nullptr, gemm_st);
       }
-      CUDA_CHECK(cudaEventRecord(t1));
+      CUDA_CHECK(cudaEventRecord(t1, gemm_st));
       CUDA_CHECK(cudaEventSynchronize(t1));
       float ms = 0;
       CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
@@ -825,36 +877,177 @@ static void bench_idle_throughput() {
       if (tf > best_gemm) { best_gemm = tf; best_v = v; }
     }
 
-    // E2E with best variant
-    CUDA_CHECK(cudaEventRecord(t0));
-    for (int i = 0; i < iters; ++i) {
-      pearl::launch_fill_idle_a(d_ac, d_assq, d_aamax, M, K, 10000 + i, 0);
-      pearl::launch_merkle_root_1024(d_ac, ab, d_ka, d_scr, d_rac, 0);
-      pearl::launch_finalize_a_keys(d_rac, d_ras, d_ka, d_sb, M, pearl::kHashId1024, 4, d_ak, 0);
-      pearl::launch_noisy_quant(d_ac, nullptr, d_assq, d_aamax, d_ak->noise_key_a, 0, d_fa, nullptr,
-                                d_ap, nullptr, nullptr, nullptr, M, K, 0);
-      pearl::launch_mine_gemm_sm121_variant(best_v, d_ap, d_bp, M, N, K, d_ak, d_hb, d_bnd, i, 0xFFFFFFFFu, d_hit, nullptr, nullptr, 0);
-    }
-    CUDA_CHECK(cudaEventRecord(t1));
-    CUDA_CHECK(cudaEventSynchronize(t1));
-    float e2e_ms = 0;
-    CUDA_CHECK(cudaEventElapsedTime(&e2e_ms, t0, t1));
-    double e2e_tf = (flops * iters) / (e2e_ms * 1e9);
-    printf("  %4dx%-5dx%-4d [BEST E2E %-15s] = %.3f ms -> %5.1f TFLOP/s (4x Sparks: %5.1f TFLOP/s)\n",
-           M, N, K, vnames[best_v], e2e_ms / iters, e2e_tf, 4.0 * e2e_tf);
+    const bool nw_idle = pearl::nowrite_idle_a_env_enabled() && (K % 1024 == 0);
 
+    // Verify fused V4 idle path (including NOWRITE_IDLE_A bit-exactness + d_merkle_cnt self-close + best_v) with ZK-PoW!
+    if (!zk_checked) {
+      zk_checked = true;
+      const uint64_t zk_seed = 0xF05ED1D1E0001ULL;
+      CUDA_CHECK(cudaMemcpy(d_bnd, easy_bnd, 32, cudaMemcpyHostToDevice));
+      memset(d_hit, 0, sizeof(pearl::HitRecord));
+      CUDA_CHECK(cudaMemset(d_hit_lock, 0, sizeof(uint32_t)));
+      if (nw_idle) {
+        // Compute reference materialized path in slot 1 and compare bit-exact against NOWRITE_IDLE_A in slot 0!
+        pearl::launch_fill_idle_a_merkle(d_ac[1], d_assq[1], d_aamax[1], M, K, zk_seed,
+                                         d_ka, d_scr, d_rac[1], gemm_st, d_merkle_cnt);
+        pearl::launch_finalize_a_keys(d_rac[1], d_ras, d_ka, d_sb, M, pearl::kHashId1024, 4, d_ak[1], gemm_st);
+        pearl::launch_noisy_quant(d_ac[1], nullptr, d_assq[1], d_aamax[1], d_ak[1]->noise_key_a, 0, d_fa, nullptr,
+                                  d_ap[1], nullptr, nullptr, nullptr, M, K, gemm_st);
+
+        pearl::launch_fill_idle_a_merkle(nullptr, d_assq[0], d_aamax[0], M, K, zk_seed,
+                                         d_ka, d_scr, d_rac[0], gemm_st, d_merkle_cnt);
+        pearl::launch_finalize_a_keys(d_rac[0], d_ras, d_ka, d_sb, M, pearl::kHashId1024, 4, d_ak[0], gemm_st);
+        pearl::launch_noisy_quant_idle_from_seed(zk_seed, d_assq[0], d_aamax[0], d_ak[0]->noise_key_a, d_fa,
+                                                 d_ap[0], M, K, gemm_st);
+        CUDA_CHECK(cudaStreamSynchronize(gemm_st));
+
+        uint32_t h_rac0[8], h_rac1[8];
+        std::vector<uint8_t> h_ap0(ab), h_ap1(ab);
+        CUDA_CHECK(cudaMemcpy(h_rac0, d_rac[0], 32, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_rac1, d_rac[1], 32, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_ap0.data(), d_ap[0], ab, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_ap1.data(), d_ap[1], ab, cudaMemcpyDeviceToHost));
+        if (std::memcmp(h_rac0, h_rac1, 32) != 0 || std::memcmp(h_ap0.data(), h_ap1.data(), ab) != 0) {
+          fprintf(stderr, "  [FAIL] NOWRITE_IDLE_A mismatch vs materialized path (%dx%dx%d)!\n", M, N, K);
+          exit(1);
+        }
+        printf("  [PASS] NOWRITE_IDLE_A (%dx%dx%d) bit-exact vs materialized path (Merkle root + A')!\n", M, N, K);
+      } else {
+        pearl::launch_fill_idle_a_merkle(d_ac[0], d_assq[0], d_aamax[0], M, K, zk_seed,
+                                         d_ka, d_scr, d_rac[0], gemm_st, d_merkle_cnt);
+        pearl::launch_finalize_a_keys(d_rac[0], d_ras, d_ka, d_sb, M, pearl::kHashId1024, 4, d_ak[0], gemm_st);
+        pearl::launch_noisy_quant(d_ac[0], nullptr, d_assq[0], d_aamax[0], d_ak[0]->noise_key_a, 0, d_fa, nullptr,
+                                  d_ap[0], nullptr, nullptr, nullptr, M, K, gemm_st);
+      }
+      pearl::launch_mine_gemm_sm121_variant(best_v, d_ap[0], d_bp, M, N, K, d_ak[0], d_hb, d_bnd,
+                                            1u, 0xFFFFFFFFu, d_hit,
+                                            nw_idle ? nullptr : d_ac_snap, nw_idle ? nullptr : d_ac[0],
+                                            gemm_st, d_hit_lock);
+      CUDA_CHECK(cudaStreamSynchronize(gemm_st));
+      if (!d_hit->found) {
+        fprintf(stderr, "  [FAIL] Fused V4 idle ZK check got no hit at nbits=0x%08x!\n", nbits);
+        exit(1);
+      }
+      if (nw_idle) {
+        // Reconstruct winning A codes from seed on rare hit (matches production PearlRuntime::run_idle_slice)
+        pearl::launch_fill_idle_a(d_ac_snap, d_assq[0], d_aamax[0], M, K, zk_seed, gemm_st);
+        CUDA_CHECK(cudaStreamSynchronize(gemm_st));
+      }
+      std::vector<int8_t> h_ac(ab), h_bc(bb);
+      std::vector<uint16_t> h_as(asc, 0x3F80u), h_bs(bsc, 0x3F80u);
+      CUDA_CHECK(cudaMemcpy(h_ac.data(), d_ac_snap, ab, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(h_bc.data(), d_bc, bb, cudaMemcpyDeviceToHost));
+      PearlV4ProofRequest req{};
+      req.proposed_header76 = proposed76;
+      req.ancestor_headers = parent108;
+      req.num_ancestors = 1;
+      req.ancestor_index = 0;
+      req.nbits_override = nbits;
+      req.m = M; req.n = N; req.k = K; req.r = 32;
+      req.hash_id_a = pearl::kHashId1024;
+      req.hash_id_b = pearl::kHashId1024;
+      req.tile_rows = 4; req.tile_cols = 128;
+      req.tile_row_idx = d_hit->tile_row;
+      req.tile_col_idx = d_hit->tile_col;
+      req.a_codes = h_ac.data();
+      req.a_scales = h_as.data();
+      req.b_codes = h_bc.data();
+      req.b_scales = h_bs.data();
+      req.run_zk_prove_test = run_zk ? 1 : 0;
+      char *b64 = nullptr, *err = nullptr;
+      int rc = pearl_v4_build_and_verify_proof(&req, &b64, &err);
+      if (rc != 0) {
+        fprintf(stderr, "  [FAIL] Fused V4 idle ZK-PoW verification failed: %s\n", err ? err : "(null)");
+        exit(1);
+      }
+      pearl_v4_free_string(b64);
+      printf("  [PASS] Fused V4 idle path (%dx%dx%d, self_close=1, nw_idle=%d, %s) zk-pow%s VERIFIED!\n",
+             M, N, K, nw_idle ? 1 : 0, vnames[best_v], run_zk ? "+PLONKY2" : "");
+      CUDA_CHECK(cudaMemset(d_bnd, 0, 32));
+    }
+
+    auto prep_fused_a = [&](int sl, uint64_t seed, cudaStream_t pst) {
+      if (nw_idle) {
+        pearl::launch_fill_idle_a_merkle(nullptr, d_assq[sl], d_aamax[sl], M, K, seed,
+                                         d_ka, d_scr, d_rac[sl], pst, d_merkle_cnt);
+        pearl::launch_finalize_a_keys(d_rac[sl], d_ras, d_ka, d_sb, M, pearl::kHashId1024, 4, d_ak[sl], pst);
+        pearl::launch_noisy_quant_idle_from_seed(seed, d_assq[sl], d_aamax[sl], d_ak[sl]->noise_key_a, d_fa,
+                                                 d_ap[sl], M, K, pst);
+      } else {
+        pearl::launch_fill_idle_a_merkle(d_ac[sl], d_assq[sl], d_aamax[sl], M, K, seed,
+                                         d_ka, d_scr, d_rac[sl], pst, d_merkle_cnt);
+        pearl::launch_finalize_a_keys(d_rac[sl], d_ras, d_ka, d_sb, M, pearl::kHashId1024, 4, d_ak[sl], pst);
+        pearl::launch_noisy_quant(d_ac[sl], nullptr, d_assq[sl], d_aamax[sl], d_ak[sl]->noise_key_a, 0, d_fa, nullptr,
+                                  d_ap[sl], nullptr, nullptr, nullptr, M, K, pst);
+      }
+    };
+
+    // 1-Stream Fused V4 Idle E2E (launch_fill_idle_a_merkle with self-closing d_merkle_cnt + NOWRITE_IDLE_A)
+    CUDA_CHECK(cudaEventRecord(t0, gemm_st));
+    for (int i = 0; i < iters; ++i) {
+      prep_fused_a(0, 10000 + i, gemm_st);
+      pearl::launch_mine_gemm_sm121_variant(best_v, d_ap[0], d_bp, M, N, K, d_ak[0], d_hb, d_bnd,
+                                            i, 0xFFFFFFFFu, d_hit, nullptr, nullptr, gemm_st);
+    }
+    CUDA_CHECK(cudaEventRecord(t1, gemm_st));
+    CUDA_CHECK(cudaEventSynchronize(t1));
+    float e2e1_ms = 0;
+    CUDA_CHECK(cudaEventElapsedTime(&e2e1_ms, t0, t1));
+    double e2e1_tf = (flops * iters) / (e2e1_ms * 1e9);
+
+    // 2-Stream Ping-Pong Fused V4 Idle E2E (matches production PearlRuntime::run_idle_slice!)
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaEventRecord(t0, gemm_st));
+    prep_fused_a(0, 20000, prep_st);
+    CUDA_CHECK(cudaEventRecord(ev_a_ready[0], prep_st));
+    for (int i = 0; i < iters; ++i) {
+      const int cur = i & 1;
+      const int nxt = cur ^ 1;
+      CUDA_CHECK(cudaStreamWaitEvent(gemm_st, ev_a_ready[cur], 0));
+      pearl::launch_mine_gemm_sm121_variant(best_v, d_ap[cur], d_bp, M, N, K, d_ak[cur], d_hb, d_bnd,
+                                            i, 0xFFFFFFFFu, d_hit, nullptr, nullptr, gemm_st);
+      CUDA_CHECK(cudaEventRecord(ev_gemm_done[cur], gemm_st));
+      if (i + 1 < iters) {
+        if (i >= 1) CUDA_CHECK(cudaStreamWaitEvent(prep_st, ev_gemm_done[nxt], 0));
+        prep_fused_a(nxt, 20001 + i, prep_st);
+        CUDA_CHECK(cudaEventRecord(ev_a_ready[nxt], prep_st));
+      }
+    }
+    CUDA_CHECK(cudaEventRecord(t1, gemm_st));
+    CUDA_CHECK(cudaEventSynchronize(t1));
+    CUDA_CHECK(cudaStreamSynchronize(prep_st));
+    float e2e2_ms = 0;
+    CUDA_CHECK(cudaEventElapsedTime(&e2e2_ms, t0, t1));
+    double e2e2_tf = (flops * iters) / (e2e2_ms * 1e9);
+
+    printf("  %4dx%-5dx%-4d [FUSED 1-ST nw=%d %-15s] = %.3f ms -> %5.1f TFLOP/s (4x Sparks: %5.1f TFLOP/s)\n",
+           M, N, K, nw_idle ? 1 : 0, vnames[best_v], e2e1_ms / iters, e2e1_tf, 4.0 * e2e1_tf);
+    printf("  %4dx%-5dx%-4d [FUSED 2-ST nw=%d %-15s] = %.3f ms -> %5.1f TFLOP/s (4x Sparks: %5.1f TFLOP/s)\n",
+           M, N, K, nw_idle ? 1 : 0, vnames[best_v], e2e2_ms / iters, e2e2_tf, 4.0 * e2e2_tf);
+
+    for (int sl = 0; sl < 2; ++sl) {
+      CUDA_CHECK(cudaEventDestroy(ev_a_ready[sl]));
+      CUDA_CHECK(cudaEventDestroy(ev_gemm_done[sl]));
+      CUDA_CHECK(cudaFree(d_ac[sl]));
+      CUDA_CHECK(cudaFree(d_assq[sl]));
+      CUDA_CHECK(cudaFree(d_aamax[sl]));
+      CUDA_CHECK(cudaFree(d_ap[sl]));
+      CUDA_CHECK(cudaFree(d_rac[sl]));
+      CUDA_CHECK(cudaFree(d_ak[sl]));
+    }
     CUDA_CHECK(cudaEventDestroy(t0)); CUDA_CHECK(cudaEventDestroy(t1));
-    CUDA_CHECK(cudaFree(d_ac)); CUDA_CHECK(cudaFree(d_bc));
+    CUDA_CHECK(cudaStreamDestroy(gemm_st)); CUDA_CHECK(cudaStreamDestroy(prep_st));
+    CUDA_CHECK(cudaFree(d_ac_snap)); CUDA_CHECK(cudaFree(d_bc));
     CUDA_CHECK(cudaFree(d_as)); CUDA_CHECK(cudaFree(d_bs));
-    CUDA_CHECK(cudaFree(d_assq)); CUDA_CHECK(cudaFree(d_aamax));
     CUDA_CHECK(cudaFree(d_bssq)); CUDA_CHECK(cudaFree(d_bamax));
-    CUDA_CHECK(cudaFree(d_ap)); CUDA_CHECK(cudaFree(d_bp));
+    CUDA_CHECK(cudaFree(d_bp));
     CUDA_CHECK(cudaFree(d_fa)); CUDA_CHECK(cudaFree(d_fb));
-    CUDA_CHECK(cudaFree(d_ka)); CUDA_CHECK(cudaFree(d_sb));
+    CUDA_CHECK(cudaFree(d_ka)); CUDA_CHECK(cudaFree(d_kb)); CUDA_CHECK(cudaFree(d_sb));
     CUDA_CHECK(cudaFree(d_nkb)); CUDA_CHECK(cudaFree(d_hb));
-    CUDA_CHECK(cudaFree(d_bnd)); CUDA_CHECK(cudaFree(d_rac));
-    CUDA_CHECK(cudaFree(d_ras)); CUDA_CHECK(cudaFree(d_scr));
-    CUDA_CHECK(cudaFree(d_ak)); CUDA_CHECK(cudaFreeHost(d_hit));
+    CUDA_CHECK(cudaFree(d_bnd)); CUDA_CHECK(cudaFree(d_ras));
+    CUDA_CHECK(cudaFree(d_rbc)); CUDA_CHECK(cudaFree(d_rbs));
+    CUDA_CHECK(cudaFree(d_scr)); CUDA_CHECK(cudaFree(d_merkle_cnt));
+    CUDA_CHECK(cudaFree(d_hit_lock)); CUDA_CHECK(cudaFreeHost(d_hit));
   }
 }
 
@@ -1543,13 +1736,13 @@ static void test_wave_a_nowrite_a_bit_exact_and_zk(bool run_zk) {
       CUDA_CHECK(cudaMalloc(&d_rc1, 32)); CUDA_CHECK(cudaMalloc(&d_rs1, 32));
       CUDA_CHECK(cudaMalloc(&d_scr, 2 * (ml + mls) * 32));
       CUDA_CHECK(cudaMalloc(&d_mcnt, sizeof(int32_t)));
-      CUDA_CHECK(cudaMalloc(&d_nqp, 4ull * 512ull * 32ull * sizeof(float)));
-      CUDA_CHECK(cudaMalloc(&d_nqc, 64ull * sizeof(uint32_t)));
+      CUDA_CHECK(cudaMalloc(&d_nqp, 8192ull * 32ull * sizeof(float)));
+      CUDA_CHECK(cudaMalloc(&d_nqc, 128ull * sizeof(uint32_t)));
       CUDA_CHECK(cudaMalloc(&d_ak0, sizeof(pearl::DeviceAKeys)));
       CUDA_CHECK(cudaMalloc(&d_ak1, sizeof(pearl::DeviceAKeys)));
       CUDA_CHECK(cudaMemset(d_mcnt, 0, sizeof(int32_t)));
-      CUDA_CHECK(cudaMemset(d_nqp, 0, 4ull * 512ull * 32ull * sizeof(float)));
-      CUDA_CHECK(cudaMemset(d_nqc, 0, 64ull * sizeof(uint32_t)));
+      CUDA_CHECK(cudaMemset(d_nqp, 0, 8192ull * 32ull * sizeof(float)));
+      CUDA_CHECK(cudaMemset(d_nqc, 0, 128ull * sizeof(uint32_t)));
       CUDA_CHECK(cudaMemcpy(dA_fp8, hA_fp8.data(), ab, cudaMemcpyHostToDevice));
       CUDA_CHECK(cudaMemcpy(dA_sc, hA_sc.data(), uec, cudaMemcpyHostToDevice));
 
@@ -2138,7 +2331,7 @@ int main(int argc, char** argv) {
   test_wave_a_nowrite_a_bit_exact_and_zk(run_zk);
   test_wave_a_cat4_split4_bit_exact_and_zk(run_zk);
   test_wave_b_decode_bn32_bit_exact_and_zk(run_zk);
-  bench_idle_throughput();
+  bench_idle_throughput(run_zk);
   printf("\nALL TESTS PASSED!\n");
   return 0;
 }

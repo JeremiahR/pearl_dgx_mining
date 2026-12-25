@@ -53,7 +53,7 @@ struct RuntimeConfig {
   bool fuse_wq_wkv = true;               // fused [wq_a; wkv] cat2 InferLayer (1792x5120, PEARL_FUSE_WQ_WKV, default 1)
   bool fuse_toa_wqb = true;              // fused 4x TOA wq_b cat4 InferLayer (32768x1280, PEARL_FUSE_TOA_WQB, default 1)
   bool nowrite_a = true;                 // skip d_fa_codes/d_fa_scales DRAM writes on FP8 prefill (PEARL_NOWRITE_A, default 1)
-  bool prestage = true;                  // async comm-shadow A-prep pre-staging on infer_prep_st (PEARL_PRESTAGE, default 1)
+  int prestage = 1;                      // async comm-shadow A-prep pre-staging: 0=off, 1=smart (m<=512, default), 2=all (PEARL_PRESTAGE)
   bool infer_decode = true;
   int infer_decode_stride = 2;
   int infer_decode_max_m = 12;        // skip c=4+ batched R>=16 decode to avoid latency dilation

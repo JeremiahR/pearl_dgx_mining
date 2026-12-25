@@ -46,6 +46,31 @@ def build_html(data: dict) -> str:
     usd_mtf = data["usd_per_1m_tf"]
     capex_ceil = data["capex_ceiling_usd_per_1m_tf"]
     gpu_name = data["gpu"]["name"]
+    m0 = models[0]
+    pf_ov = m0["bal_v010_med"]["prefill_ov_pct"]
+    e2e_ov = m0["bal_v010_med"]["e2e_ov_pct"]
+    pf_ov_92 = m0["bal_v092_med"]["prefill_ov_pct"]
+    e2e_ov_92 = m0["bal_v092_med"]["e2e_ov_pct"]
+    n_tot = len(models)
+    n_bal_med = sum(1 for x in models if x["bal_v010_med"]["soldout_discount_pct"] > 0)
+    n_bal_min = sum(1 for x in models if x["bal_v010_min"]["soldout_discount_pct"] > 0)
+    n_dis_med = sum(1 for x in models if x["dis_v010_med"]["soldout_discount_pct"] > 0)
+    n_dis_min = sum(1 for x in models if x["dis_v010_min"]["soldout_discount_pct"] > 0)
+    max_cap_dis = max(x["dis_v010_capex_min"]["soldout_discount_pct"] for x in models)
+    rc1 = data.get("rc1_measured")
+    spark_strip = ""
+    if rc1:
+        spark_strip = (
+            f'<div class="spark-strip">'
+            f'<span><strong>Measured v0.10.0 on 4× DGX Spark (Same-Engine OFF vs ON):</strong></span>'
+            f'<span>64K Prefill <strong>+1.57%</strong> (-60%)</span>'
+            f'<span>92K TTFT <strong>+3.56%</strong> (-25%)</span>'
+            f'<span>C=8 Mixed <strong>+1.87%</strong> (-53%)</span>'
+            f'<span>C=8 64K Burst <strong>+4.26%</strong> (-35%)</span>'
+            f'<span>6-Day Weighted <strong>+0.25%</strong></span>'
+            f'<span>Idle <strong>744.2 TF/s</strong> (+6%)</span>'
+            f'</div>'
+        )
 
     bal_rows = []
     for item in models:
@@ -153,8 +178,22 @@ def build_html(data: dict) -> str:
     padding: 9px 14px;
     font-size: 12.5px;
     color: #334155;
-    margin-bottom: 16px;
+    margin-bottom: 12px;
   }}
+  .spark-strip {{
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    flex-wrap: wrap;
+    background: #ecfdf5;
+    border: 1px solid #86efac;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 12.3px;
+    color: #065f46;
+    margin-bottom: 12px;
+  }}
+  .spark-strip strong {{ color: #052e16; }}
   .legend-item {{ display: inline-flex; align-items: center; gap: 6px; }}
   .swatch {{
     width: 12px; height: 12px; border-radius: 3px; display: inline-block;
@@ -259,15 +298,17 @@ def build_html(data: dict) -> str:
     <div>
       <h1>Pearl v0.10.0 — Dense Open-Source Model Economics (Live OpenRouter)</h1>
       <div class="subtitle">
-        <strong>{html.escape(gpu_name)}</strong> · 100% Lossless FP8 PoUW (<strong>2.14%</strong> prefill / <strong>0.60%</strong> E2E overhead vs v0.9.2's 4.76% / 1.33%)<br>
+        <strong>{html.escape(gpu_name)}</strong> · Measured 100% Lossless FP8 PoUW (<strong>{pf_ov:.2f}%</strong> prefill / <strong>{e2e_ov:.2f}%</strong> E2E vs v0.9.2's {pf_ov_92:.2f}% / {e2e_ov_92:.2f}%)<br>
         Anchored to <strong>$1.61/PRL</strong>, <strong>105.1 E-MAC/s</strong> (<strong>${usd_mtf:.4f} / 1M TF</strong> today) &amp; <strong>$0.06/kWh</strong> · Live OpenRouter API Dec 25, 2026
       </div>
     </div>
     <div class="badge-box">
-      <div class="badge-big">10 / 10 Dense Models Profitable</div>
-      <div class="badge-sub">Pure-Duplex Positive at 100% Saturation TODAY</div>
+      <div class="badge-big">{n_bal_med} / {n_tot} Dense Models Profitable</div>
+      <div class="badge-sub">Pure-Duplex Positive at 100% Saturation TODAY ({n_bal_min}/{n_tot} Cheapest)</div>
     </div>
   </div>
+
+  {spark_strip}
 
   <div class="legend">
     <span class="legend-item"><span class="swatch sw-green"></span><strong>Green = Profitable</strong> (net API discount / extra margin AFTER electricity &amp; slowdown cost)</span>
@@ -299,7 +340,7 @@ def build_html(data: dict) -> str:
 
   <div class="section-title">
     <span>2. Disaggregated Prefill GPU (100% Prefill) — Today (${usd_mtf:.4f}/1M TF) vs ${capex_ceil:.3f} Capex Ceiling</span>
-    <span class="section-note">Flips 7/10 median &amp; 9/10 cheapest providers positive TODAY · up to +19.7% pure-duplex cut at Capex Ceiling</span>
+    <span class="section-note">Flips {n_dis_med}/{n_tot} median &amp; {n_dis_min}/{n_tot} cheapest providers positive TODAY · up to +{max_cap_dis:.1f}% pure-duplex cut at Capex Ceiling</span>
   </div>
   <table>
     <thead>
