@@ -1,6 +1,6 @@
 # `pearl_dgx_mining` Benchmarks — `v0.9.2` Same-Engine Actively-Mining Overhead & Historical Progression
 
-*Reproduce every table below directly from committed JSON traces via **`python3 scripts/report_release_overhead.py`**. Zero `0 TF` / unmined rows are included in headline mining tables.*
+*Default benchmark standard: [`DEFAULT_BENCHMARK.md`](DEFAULT_BENCHMARK.md). Reproduce every table below directly from committed JSON traces via **`python3 scripts/report_release_overhead.py --strict-tf`**. Zero `0 TF` / unmined rows are included in headline mining tables.*
 
 ## 0. Latest `v0.9.2` Live (`PEARL_DECODE_MINE=0`) — Strictly vs. Same-Engine Best Non-Mining (`Mia v1.9.1 + ds41-fast Tier A` OFF)
 
