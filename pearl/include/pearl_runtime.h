@@ -52,6 +52,8 @@ struct RuntimeConfig {
   bool infer_shared_shadow_only = false; // mine ONLY background sh(B) on p.cs (PEARL_INFER_SHARED_SHADOW_ONLY=1)
   bool fuse_wq_wkv = true;               // fused [wq_a; wkv] cat2 InferLayer (1792x5120, PEARL_FUSE_WQ_WKV, default 1)
   bool fuse_toa_wqb = true;              // fused 4x TOA wq_b cat4 InferLayer (32768x1280, PEARL_FUSE_TOA_WQB, default 1)
+  bool fuse_wob_k = true;                // fused wo_b cat3_K (6144) + sum2 & cat4_K (8192) (PEARL_FUSE_WOB_K, default 1)
+  int int8_peel_mode = 0;                // tiled INT8 rank-64 peel: 0=off(BF16), 1=cat4/K<=1280, 2=all prefill (PEARL_INT8_PEEL)
   bool nowrite_a = true;                 // skip d_fa_codes/d_fa_scales DRAM writes on FP8 prefill (PEARL_NOWRITE_A, default 1)
   int prestage = 1;                      // async comm-shadow A-prep pre-staging: 0=off, 1=smart (m<=512, default), 2=all (PEARL_PRESTAGE)
   bool infer_decode = true;
@@ -135,6 +137,12 @@ class PearlRuntime {
   int register_infer_layer_fp8_cat4(const std::string& name, const uint8_t* d_b_fp8, const uint8_t* d_b_scale,
                                     int n_total, int k, int n_slice = 8192);
 
+  // Register `k_slices` horizontally-concatenated Mia L1 FP8 weight matrices (each [n, k_slice] stored contiguously
+  // back-to-back at d_l1_fp8_base, e.g. wo_b cat3_K [5120x6144] or cat4_K [5120x8192]) as ONE logical [n, k_slices*k_slice]
+  // Pearl V4 InferLayer (100% lossless, 100% consensus-legal since K <= 65536, 0 extra weight VRAM copy!).
+  int register_infer_layer_l1_fp8_catk(int layer_id, const uint8_t* d_l1_fp8_base, const uint8_t* d_ue8m0_base,
+                                       int n, int k_slice, int k_slices, cudaStream_t st);
+
   // Async comm-shadow pre-stage of A-prep (prequant+Merkle+noisy_quant) on infer_prep_st after wait_st completes.
   // When the immediately following try_infer_gemm_fp8* / split4 / pipelined matches (handle, d_x_fp8, d_x_ue8m0, m),
   // it waits on ev_prestage_ready and jumps straight into launch_infer_gemm_sm121* (0 us prep on critical path!).
@@ -155,6 +163,14 @@ class PearlRuntime {
   bool try_infer_gemm_fp8_sum4(int handle, const uint8_t* d_x_fp8, const uint8_t* d_x_ue8m0,
                                __nv_bfloat16* d_out_bf16, int m,
                                const __nv_bfloat16* d_sum3_part, size_t sum3_slot, cudaStream_t st);
+
+  // Run a fused K-concatenated Pearl-mined V4 FP8 inference GEMM (e.g. wo_b cat3_K K=6144 + sum2(p.part[0]),
+  // or wo_b cat4_K K=8192 with d_sum_part == nullptr!).
+  // Reads `k / 2048` horizontal 2048-col FP8 activation slices spaced by `slice_stride_rows` rows in (d_x_fp8, d_x_ue8m0)
+  // with ZERO extra copy, and optionally fuses + d_sum_part[m, n] (sum2) directly into d_out_bf16!
+  bool try_infer_gemm_fp8_catk(int handle, const uint8_t* d_x_fp8_base, const uint8_t* d_x_ue8m0_base,
+                               size_t slice_stride_rows, __nv_bfloat16* d_out_bf16, int m,
+                               const __nv_bfloat16* d_sum_part, cudaStream_t st);
 
   // Run a fused dual-output Pearl-mined V4 FP8 inference GEMM (e.g. cat2 [wq_a; wkv] with N=1280+512=1792, K=5120).
   // Runs prequant+Merkle, noisy_quant, and infer_gemm ONCE, routing cols [0, split_n) -> d_out_0 [m, split_n]
@@ -249,6 +265,7 @@ class PearlRuntime {
   int decode_layer_stride() const;
   int decode_max_m() const;
   bool fuse_toa_wqb() const;
+  bool fuse_wob_k() const;
   bool infer_shared_shadow_only() const;
 
   // True if a live V3 or V4 mining job is active.

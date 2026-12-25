@@ -54,6 +54,7 @@ HISTORICAL_RELEASES: list[tuple[str, Optional[str], Optional[str], Optional[str]
     ("v0.9.0/1", "v090_ds41fast_c1c8_ai_off.json",  "v090_ds41fast_c1c8_pearl_on.json",   "v090_ds41fast_sparkdash_ai_off.json", "v090_ds41fast_sparkdash_pearl_on.json", True),
     ("v0.9.2",   "v092_ds41fast_c1c8_ai_off.json",  "v092_ds41fast_c1c8_pearl_on.json",   "v092_ds41fast_sparkdash_ai_off.json", "v092_ds41fast_sparkdash_pearl_on.json", False),
     ("v0.10.0",  "v0100_ds41fast_c1c8_ai_off.json", "v0100_ds41fast_c1c8_pearl_on.json",  "v0100_ds41fast_sparkdash_ai_off.json", "v0100_ds41fast_sparkdash_pearl_on.json", False),
+    ("v0.11.0",  "v0110_ds41fast_c1c8_ai_off.json", "v0110_ds41fast_c1c8_pearl_on.json",  "v0110_ds41fast_sparkdash_ai_off.json", "v0110_ds41fast_sparkdash_pearl_on.json", False),
 ]
 
 
@@ -279,11 +280,11 @@ def build_report(args: argparse.Namespace) -> tuple[str, list[str]]:
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Default pearl_dgx_mining benchmark & historical progression report")
-    ap.add_argument("--release", default="v0.10.0", help="Release label for Table 1 (default: v0.10.0)")
-    ap.add_argument("--sparkdash-off", default="v0100_ds41fast_sparkdash_ai_off.json")
-    ap.add_argument("--sparkdash-on", default="v0100_ds41fast_sparkdash_pearl_on.json")
-    ap.add_argument("--c1c8-off", default="v0100_ds41fast_c1c8_ai_off.json")
-    ap.add_argument("--c1c8-on", default="v0100_ds41fast_c1c8_pearl_on.json")
+    ap.add_argument("--release", default="v0.11.0", help="Release label for Table 1 (default: v0.11.0)")
+    ap.add_argument("--sparkdash-off", default="v0110_ds41fast_sparkdash_ai_off.json")
+    ap.add_argument("--sparkdash-on", default="v0110_ds41fast_sparkdash_pearl_on.json")
+    ap.add_argument("--c1c8-off", default="v0110_ds41fast_c1c8_ai_off.json")
+    ap.add_argument("--c1c8-on", default="v0110_ds41fast_c1c8_pearl_on.json")
     ap.add_argument("--idle-tfs", type=float, default=744.2, help="4x exclusive V4 idle TF/s (0 to omit)")
     ap.add_argument("--decode-mined", action="store_true", help="Set if decode mining was enabled in the tested release")
     ap.add_argument("--profile", default="dgx_6day_traffic_profile.json", help="Real traffic profile JSON")

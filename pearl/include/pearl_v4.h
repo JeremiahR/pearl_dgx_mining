@@ -13,8 +13,21 @@ constexpr int kPeelCols = 2 * kRank;  // 64
 // Packed MXFP8 rank-64 peel layout inside existing [rows * 128B] d_a_peel / d_b_peel buffers (zero extra VRAM!):
 //   - Bytes [0, rows * 64):                      uint8_t  peel_fp8[rows][64] (E4M3: 0..31 = half 0, 32..63 = half 1)
 //   - Bytes [peel_ue_offset(rows), + rows * 2):  uint16_t peel_ue[rows]      (lo = ue8m0 half 0, hi = ue8m0 half 1)
-// Post-lottery ONLY (0 consensus / 0 Plonky2 ZK impact): halves peel DRAM/TMA traffic & 4x fewer peel TC cycles.
+//
+// Packed INT8 rank-64 peel layout inside existing [rows * 128B] d_a_peel / d_b_peel buffers (zero extra VRAM!):
+//   - Bytes [0, rows * 64):                      int8_t   peel_i8[rows][64]  (0..31 = half 0, 32..63 = half 1)
+//   - Bytes [peel_i8_scale_offset(rows), + rows * 8): float2 peel_sc[rows]   (.x = max_abs0/127, .y = max_abs1/127)
+// Post-lottery ONLY (0 consensus / 0 Plonky2 ZK impact): 2x less peel DRAM/SMEM + 4x fewer peel TC cycles vs BF16,
+// with 7-bit mantissa + exact FP32 per-half scale (rel_L2 ~ 0.0008, ~10x more accurate than MXFP8 peel!).
+constexpr int kPeelModeBf16 = 0;
+constexpr int kPeelModeMxfp8 = 1;
+constexpr int kPeelModeInt8 = 2;
+
 __host__ __device__ inline size_t peel_ue_offset(int rows) {
+  return (((size_t)rows * 64ull) + 255ull) & ~size_t(255);
+}
+
+__host__ __device__ inline size_t peel_i8_scale_offset(int rows) {
   return (((size_t)rows * 64ull) + 255ull) & ~size_t(255);
 }
 
@@ -28,8 +41,27 @@ inline bool mxfp8_peel_env_enabled() {
   return on;
 }
 
+// 0 = off (BF16 peel, default), 1 = K<=1280 (cat4 TOA wq_b), 2 = all prefill-only layers
+inline int int8_peel_env_mode() {
+  static const int mode = []() -> int {
+    if (const char* v = std::getenv("PEARL_INT8_PEEL")) {
+      int m = std::atoi(v);
+      return (m <= 0) ? 0 : (m >= 2 ? 2 : 1);
+    }
+    return 0;
+  }();
+  return mode;
+}
+
+inline int resolve_peel_mode(int mode, int k = 0) {
+  if (mode >= 0) return mode;
+  const int i8m = int8_peel_env_mode();
+  if (i8m >= 2 || (i8m == 1 && k > 0 && k <= 1280)) return kPeelModeInt8;
+  return mxfp8_peel_env_enabled() ? kPeelModeMxfp8 : kPeelModeBf16;
+}
+
 inline bool resolve_mxfp8_peel(int mode) {
-  return (mode < 0) ? mxfp8_peel_env_enabled() : (mode != 0);
+  return resolve_peel_mode(mode) == kPeelModeMxfp8;
 }
 constexpr int kBlockScaleGroup = 8;
 constexpr int kChunkLen128 = 128;
@@ -208,10 +240,21 @@ void launch_prequant_mia_l1_fp8_cat2(const uint8_t* d_l1_fp8_0, const uint8_t* d
                                      int8_t* d_codes, uint16_t* d_scales,
                                      float* d_sumsq, float* d_amax, int n, int k, cudaStream_t st);
 
+// 4a-k. Pre-quantize `k_slices` horizontally-concatenated Mia L1 tiled FP8 matrices (each [n, k_slice] stored
+//       contiguously back-to-back in d_l1_fp8 and [n/32, k_slice/32] in d_ue8m0) into a single logical
+//       [n, k_slices * k_slice] Pearl int8 + BF16 scales buffer with ZERO extra weight copy!
+//       Used for wo_b cat3_K (5120x6144) and cat4_K (5120x8192). Requires k_slice % 64 == 0, k == k_slices * k_slice.
+void launch_prequant_mia_l1_fp8_catk(const uint8_t* d_l1_fp8_base, const uint8_t* d_ue8m0_base,
+                                     int k_slice, int k_slices,
+                                     int8_t* d_codes, uint16_t* d_scales,
+                                     float* d_sumsq, float* d_amax, int n, int k, cudaStream_t st);
+
 // 4b. Pre-quantize row-major FP8 E4M3 activations [M][K] + row-major ue8m0 [M][K/32] scales into Pearl int8 + BF16 scales.
+//     If slice_stride_rows > 0, reads k/2048 horizontal 2048-col slices spaced by slice_stride_rows rows each!
 void launch_prequant_row_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_row,
                              int8_t* d_codes, uint16_t* d_scales,
-                             float* d_sumsq, float* d_amax, int rows, int k, cudaStream_t st);
+                             float* d_sumsq, float* d_amax, int rows, int k, cudaStream_t st,
+                             size_t slice_stride_rows = 0);
 
 // 4c. Fused SwiGLU + BF16 round + per-32 act_quant (bit-exact with ds41f kEpiSwiglu):
 //     Reads d_w13_bf16 [m][2 * n_inter] (cols [0, n_inter) = gate w1*x, cols [n_inter, 2*n_inter) = up w3*x),
@@ -257,7 +300,8 @@ void launch_prequant_row_fp8_merkle(const uint8_t* d_row_fp8, const uint8_t* d_u
                                     uint8_t hash_id_a = kHashId1024, uint32_t h = 4,
                                     DeviceAKeys* d_a_keys_out = nullptr,
                                     int32_t* d_merkle_cnt = nullptr,
-                                    bool write_codes = true);
+                                    bool write_codes = true,
+                                    size_t slice_stride_rows = 0);
 
 // 6d. Fused decode A-prep: prequant_row_fp8 + dual Merkle + finalize_a_keys + noisy_quant_a.
 //     Supports m <= 16 (m % 4 == 0) and (m * k) <= 32768 (covers all decode wq_b/wo_b M=4..16 and wq_a M=4).
@@ -338,17 +382,22 @@ void launch_noisy_quant(const int8_t* d_codes, const uint16_t* d_scales,
                         float* d_splitk_partials = nullptr,
                         uint32_t* d_splitk_cnt = nullptr,
                         const float* d_gram_g32 = nullptr,
-                        int mxfp8_peel_mode = -1);  // -1=env(PEARL_MXFP8_PEEL), 0=BF16, 1=MXFP8
+                        int peel_mode = -1);  // -1=env, 0=BF16, 1=MXFP8, 2=INT8
 
 // 9a. Convert an existing [rows, 64] BF16 peel buffer into packed MXFP8 peel ([rows, 64] E4M3 + [rows] uint16 ue8m0)
 //     in a destination buffer (may alias src only via out-of-place scratch; use out-of-place or in-kernel emission).
 void launch_quantize_peel_mxfp8(const __nv_bfloat16* d_peel_bf16, void* d_peel_mxfp8_out,
                                 int rows, cudaStream_t st);
 
+// 9a-i8. Convert an existing [rows, 64] BF16 peel buffer into packed INT8 peel ([rows, 64] int8 + [rows] float2 scale).
+void launch_quantize_peel_int8(const __nv_bfloat16* d_peel_bf16, void* d_peel_i8_out,
+                               int rows, cudaStream_t st);
+
 // 9b. Zero-materialization NoisyQuant for A-side (side == 0) directly from L2-hot row-FP8 activations!
 //     Reads d_row_fp8 (with streaming .cs evict_first hint) + d_ue8m0_row, recomputes block-16 prequant
 //     codes/scales in registers (zero DRAM materialization of d_codes/d_scales), mixes alpha*X + beta*(E@F),
 //     and writes d_prime_out with L2-allocating stores so infer_gemm hits L2 on A'.
+//     If slice_stride_rows > 0, reads k/2048 horizontal 2048-col slices spaced by slice_stride_rows rows each!
 void launch_noisy_quant_from_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m0_row,
                                  const float* d_sumsq, const float* d_amax,
                                  const uint32_t* d_noise_key8,
@@ -362,7 +411,8 @@ void launch_noisy_quant_from_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m
                                  bool f_other_tiled_t = false,
                                  float* d_splitk_partials = nullptr,
                                  uint32_t* d_splitk_cnt = nullptr,
-                                 int mxfp8_peel_mode = -1);  // -1=env(PEARL_MXFP8_PEEL), 0=BF16, 1=MXFP8
+                                 int peel_mode = -1,  // -1=env, 0=BF16, 1=MXFP8, 2=INT8
+                                 size_t slice_stride_rows = 0);
 
 // 9c. Zero-materialization V4 idle NoisyQuant (side == 0, unit scales, no peel):
 //     Regenerates exact bit-identical centered triangular int8 codes in registers from `seed`
@@ -426,8 +476,10 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                              int split_n = 0,
                              uint32_t* d_hit_lock = nullptr,
                              const uint32_t* d_seed_b8 = nullptr,
-                             int mxfp8_peel_mode = -1,
-                             int ws_n256_mode = -1);  // -1=env, 0=off, 1=force on
+                             int peel_mode = -1,
+                             int ws_n256_mode = -1,     // -1=env, 0=off, 1=force on
+                             int sum_parts = 3,         // 1=sum2 (d_sum3_part[0] only), 3=sum4 (d_sum3_part[0..2])
+                             uint32_t a_slice_stride_rows = 0);  // >0 for strided raw-FP8 catK hit snapshotting
 
 // 11b. Fused 4-output Inference SM121 FP8 NoisyGEMM (e.g. cat4 TOA wq_b 32768x1280 with split_stride=8192).
 //      Routes cols [s * split_stride, (s + 1) * split_stride) -> d_out_s [m, out_ld_per_slice] CTA-uniformly
@@ -449,7 +501,7 @@ void launch_infer_gemm_sm121_split4(const uint8_t* d_a_prime, const uint8_t* d_b
                                     DecodeStats* d_dec_stats = nullptr,
                                     uint32_t* d_hit_lock = nullptr,
                                     const uint32_t* d_seed_b8 = nullptr,
-                                    int mxfp8_peel_mode = -1,
+                                    int peel_mode = -1,
                                     int ws_n256_mode = -1);  // -1=env, 0=off, 1=force on
 
 // 12. Dedicated small-M (m = 4, 8, 12, 16) SM121 Decode Mining GEMM (BM=16, BN=128, BK=64, 1x4 warps).

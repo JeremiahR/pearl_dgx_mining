@@ -1,0 +1,19 @@
+==========================================================================================================================================================
+Pearl V4 v0.11.0 Microbench & ZK-PoW Verification: #1 wo_b cat3_K/cat4_K + #2 Tiled INT8 Rank-64 Peel (sm_121a GB10, iters=25)
+==========================================================================================================================================================
+wo_b cat3_K+sum2 (128)    128x5120x6144 | unfused:  325.8 | catK:  259.3 (pq= 26.7 nq= 20.7 gemm= 188.8 nw=0) | save:  +66.5 us (+20.4%) | rl=0.0621 FAIL zk=PASS
+wo_b cat3_K+sum2 (1536)  1536x5120x6144 | unfused: 1155.3 | catK:  804.1 (pq=101.9 nq=107.0 gemm= 569.8 nw=0) | save: +351.2 us (+30.4%) | rl=0.0621 FAIL zk=PASS
+wo_b cat3_K+sum2 (2048)  2048x5120x6144 | unfused: 1419.7 | catK: 1075.7 (pq=118.4 nq=137.7 gemm= 758.3 nw=1) | save: +344.0 us (+24.2%) | rl=0.0621 FAIL
+wo_b cat4_K (128)         128x5120x8192 | unfused:  406.9 | catK:  481.5 (pq= 33.0 nq= 30.8 gemm= 373.1 nw=0) | save:  -74.6 us (-18.3%) | rl=0.0622 FAIL zk=PASS
+wo_b cat4_K (512)         512x5120x8192 | unfused:  635.3 | catK:  573.6 (pq= 43.3 nq= 33.4 gemm= 485.6 nw=0) | save:  +61.7 us ( +9.7%) | rl=0.0623 FAIL
+wo_b cat4_K (1536)       1536x5120x8192 | unfused: 1464.6 | catK: 1049.9 (pq=111.0 nq=117.0 gemm= 735.7 nw=1) | save: +414.7 us (+28.3%) | rl=0.0622 FAIL
+wo_b cat4_K (2048)       2048x5120x8192 | unfused: 1801.3 | catK: 1390.8 (pq=143.6 nq=194.8 gemm=1042.9 nw=1) | save: +410.5 us (+22.8%) | rl=0.0622 FAIL
+
+--- #2 Tiled INT8 Rank-64 Peel vs BF16 Peel (2x TC rate, 2-half FP32 scales, 0 extra VRAM) ---
+cat4 TOA wq_b (3072)     3072x32768x1280 | gemm bf16:1710.7 i8:1981.1 (-270.4 us, -15.8%) | tot bf16:1868.3 i8:2120.0 (-251.7 us) | rl=0.00568 FAIL
+cat4 TOA wq_b (2056)     2056x32768x1280 | gemm bf16:1171.8 i8:1157.6 ( +14.2 us,  +1.2%) | tot bf16:1279.6 i8:1276.3 (  +3.3 us) | rl=0.00570 FAIL zk=PASS
+TOA wq_b (128)            128x 8192x1280 | gemm bf16:  31.1 i8:  31.1 (  +0.0 us,  +0.0%) | tot bf16:  60.9 i8:  60.9 (  -0.0 us) | rl=0.00571 FAIL zk=PASS
+wo_b cat3_K (1536)       1536x 5120x6144 | gemm bf16: 538.9 i8: 522.9 ( +15.9 us,  +3.0%) | tot bf16: 780.7 i8: 765.1 ( +15.7 us) | rl=0.00572 FAIL
+wq_wkv (3072)            3072x 1792x5120 | gemm bf16: 322.2 i8: 319.9 (  +2.3 us,  +0.7%) | tot bf16: 635.2 i8: 662.8 ( -27.6 us) | rl=0.00572 FAIL
+
+v0.11.0 overall: FAIL
