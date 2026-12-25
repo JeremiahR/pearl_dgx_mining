@@ -1623,6 +1623,210 @@ def main() -> None:
         "PEARL_V4_WAVE_AB",
     )
 
+    # 15. Wave C: Comm-shadow prestage_infer_a_fp8 for fused [wq_a; wkv] (prefill_paired C0 after boundary_p +
+    #     single-chunk ffn_p after boundary_p) and wo_b Half-1 Slice-0 (split Half-1 gemm_woa_fp8_pq_grouped_p
+    #     ahead of run_abnd_gate(0) + launch_ag(0) in ffn_p plan.ab and ffn_front_ab_p).
+    #     Uses distinct marker "PEARL_V4_WAVE_C" so it applies cleanly to both fresh and PEARL_V4_WAVE_AB trees.
+    prefill_cu_post_ab = prefill_cu_path.read_text()
+    wave_c_replacements: list[tuple[str, str]] = [
+        (
+            "    const int nL = L + 1 < kLayers && !next_is_engram ? L + 1 : -1;\n"
+            "    boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,\n"
+            "               p.a_comb);",
+            "    const int nL = L + 1 < kLayers && !next_is_engram ? L + 1 : -1;\n"
+            "    boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,\n"
+            "               p.a_comb);\n"
+            "    if (allow_pre_engram && bos2 < 0 && pearl_rt && nL >= 0 && nL < 20 && (n & ~3) > 0) {  // PEARL_V4_WAVE_C\n"
+            "      const int wq_pre_h = (pearl_wq_wkv_handles[nL] >= 0) ? pearl_wq_wkv_handles[nL] : pearl_wqa_handles[nL];\n"
+            "      if (wq_pre_h >= 0) {\n"
+            "        pearl_rt->prestage_infer_a_fp8(wq_pre_h, p.yq + (size_t)r0 * kDim,\n"
+            "                                       p.ys + (size_t)r0 * (kDim / 32), n & ~3, st);\n"
+            "      }\n"
+            "    }",
+        ),
+        (
+            "  const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;\n"
+            "  boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,\n"
+            "             p.a_comb);",
+            "  const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;\n"
+            "  boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,\n"
+            "             p.a_comb);\n"
+            "  if (allow_pre_engram && bos2 < 0 && pearl_rt && nL >= 0 && nL < 20 && (n & ~3) > 0) {\n"
+            "    const int wq_pre_h = (pearl_wq_wkv_handles[nL] >= 0) ? pearl_wq_wkv_handles[nL] : pearl_wqa_handles[nL];\n"
+            "    if (wq_pre_h >= 0) {\n"
+            "      pearl_rt->prestage_infer_a_fp8(wq_pre_h, p.yq + (size_t)r0 * kDim,\n"
+            "                                     p.ys + (size_t)r0 * (kDim / 32), n & ~3, st);\n"
+            "    }\n"
+            "  }",
+        ),
+    ]
+    # ffn_p (plan.ab) Half-1 wo_b Slice-0 comm-shadow pre-stage (disjoint p.oq/p.os rows [k*n + Qh .. k*n + Qh + nh1))
+    ffn_ab_wo_def_old = (
+        "    auto run_wo_grouped_pq_half = [&](int h) {\n"
+        "      const PLayer& g = p.pl[L];\n"
+        "      const int off = h * Qh;\n"
+        "      const int nh = std::max(0, std::min(Qh, n - off));\n"
+        "      if (nh <= 0) return;\n"
+        "      const uint8_t* const oq_all = reinterpret_cast<const uint8_t*>(p.o);\n"
+        "      const size_t oq_all_sz = ((size_t)kRanks * n * kQ + 255) & ~size_t(255);\n"
+        "      const uint8_t* const os_all = oq_all + oq_all_sz;\n"
+        "      const int nslices = kRanks - plan.k0;\n"
+        "      dsk::gemm_woa_fp8_pq_grouped_p(oq_all, os_all, n, off, nh, g.woa, g.soa, kOPart, kWoaK, kOGroupRows,\n"
+        "                                     plan.k0, nslices, p.oq, p.os, st);"
+    )
+    ffn_ab_wo_def_new = (
+        "    auto run_wo_grouped_pq_half = [&](int h, bool woa_done = false) {\n"
+        "      const PLayer& g = p.pl[L];\n"
+        "      const int off = h * Qh;\n"
+        "      const int nh = std::max(0, std::min(Qh, n - off));\n"
+        "      if (nh <= 0) return;\n"
+        "      const uint8_t* const oq_all = reinterpret_cast<const uint8_t*>(p.o);\n"
+        "      const size_t oq_all_sz = ((size_t)kRanks * n * kQ + 255) & ~size_t(255);\n"
+        "      const uint8_t* const os_all = oq_all + oq_all_sz;\n"
+        "      const int nslices = kRanks - plan.k0;\n"
+        "      if (!woa_done) {\n"
+        "        dsk::gemm_woa_fp8_pq_grouped_p(oq_all, os_all, n, off, nh, g.woa, g.soa, kOPart, kWoaK, kOGroupRows,\n"
+        "                                       plan.k0, nslices, p.oq, p.os, st);\n"
+        "      }"
+    )
+    ffn_ab_wo_call_old = (
+        "    if (plan.grouped_pq) run_wo_grouped_pq_half(0);\n"
+        "    else if (plan.legacy_wo) run_wo_half(0);\n"
+        "    else if (plan.legacy_wob3) run_wob3_half(0);\n"
+        "    run_abnd_gate(0);\n"
+        "    if (prof && (plan.legacy_wo || plan.grouped_pq)) pev_rec(4, st);\n"
+        "    cs_after(p, st, 0);\n"
+        "    launch_ag(0);\n"
+        "    if (plan.grouped_pq) run_wo_grouped_pq_half(1);"
+    )
+    ffn_ab_wo_call_new = (
+        "    bool wo1_pre = false;\n"
+        "    if (plan.grouped_pq) {\n"
+        "      run_wo_grouped_pq_half(0);\n"
+        "      const int nh1 = std::max(0, std::min(Qh, n - Qh));\n"
+        "      const int nh1_4 = nh1 & ~3;\n"
+        "      if (pearl_rt && pearl_rt->infer_mine_enabled() && L < 20 && nh1_4 > 0 && pearl_wob_handles[L][plan.k0] >= 0) {\n"
+        "        const PLayer& g = p.pl[L];\n"
+        "        const uint8_t* const oq_all = reinterpret_cast<const uint8_t*>(p.o);\n"
+        "        const size_t oq_all_sz = ((size_t)kRanks * n * kQ + 255) & ~size_t(255);\n"
+        "        const uint8_t* const os_all = oq_all + oq_all_sz;\n"
+        "        const int nslices = kRanks - plan.k0;\n"
+        "        dsk::gemm_woa_fp8_pq_grouped_p(oq_all, os_all, n, Qh, nh1, g.woa, g.soa, kOPart, kWoaK, kOGroupRows,\n"
+        "                                       plan.k0, nslices, p.oq, p.os, st);\n"
+        "        const size_t oq_base1 = (size_t)plan.k0 * n + Qh;\n"
+        "        pearl_rt->prestage_infer_a_fp8(pearl_wob_handles[L][plan.k0], p.oq + oq_base1 * kOPart,\n"
+        "                                       p.os + oq_base1 * (kOPart / 32), nh1_4, st);\n"
+        "        wo1_pre = true;\n"
+        "      }\n"
+        "    }\n"
+        "    else if (plan.legacy_wo) run_wo_half(0);\n"
+        "    else if (plan.legacy_wob3) run_wob3_half(0);\n"
+        "    run_abnd_gate(0);\n"
+        "    if (prof && (plan.legacy_wo || plan.grouped_pq)) pev_rec(4, st);\n"
+        "    cs_after(p, st, 0);\n"
+        "    launch_ag(0);\n"
+        "    if (plan.grouped_pq) run_wo_grouped_pq_half(1, wo1_pre);"
+    )
+    if ffn_ab_wo_def_old in prefill_cu_post_ab and ffn_ab_wo_call_old in prefill_cu_post_ab:
+        wave_c_replacements.append((ffn_ab_wo_def_old, ffn_ab_wo_def_new))
+        wave_c_replacements.append((ffn_ab_wo_call_old, ffn_ab_wo_call_new))
+
+    # ffn_front_ab_p (prefill_paired) Half-1 wo_b Slice-0 comm-shadow pre-stage
+    front_ab_wo_def_old = (
+        "\n  auto run_wo_grouped_pq_half = [&](int h) {\n"
+        "    const PLayer& g = p.pl[L];\n"
+        "    const int off = h * Qh;\n"
+        "    const int nh = std::max(0, std::min(Qh, n - off));\n"
+        "    if (nh <= 0) return;\n"
+        "    const uint8_t* const oq_all = reinterpret_cast<const uint8_t*>(p.o);\n"
+        "    const size_t oq_all_sz = ((size_t)kRanks * n * kQ + 255) & ~size_t(255);\n"
+        "    const uint8_t* const os_all = oq_all + oq_all_sz;\n"
+        "    const int nslices = kRanks - plan.k0;\n"
+        "    dsk::gemm_woa_fp8_pq_grouped_p(oq_all, os_all, n, off, nh, g.woa, g.soa, kOPart, kWoaK, kOGroupRows,\n"
+        "                                   plan.k0, nslices, p.oq, p.os, st);"
+    )
+    front_ab_wo_def_new = (
+        "\n  auto run_wo_grouped_pq_half = [&](int h, bool woa_done = false) {\n"
+        "    const PLayer& g = p.pl[L];\n"
+        "    const int off = h * Qh;\n"
+        "    const int nh = std::max(0, std::min(Qh, n - off));\n"
+        "    if (nh <= 0) return;\n"
+        "    const uint8_t* const oq_all = reinterpret_cast<const uint8_t*>(p.o);\n"
+        "    const size_t oq_all_sz = ((size_t)kRanks * n * kQ + 255) & ~size_t(255);\n"
+        "    const uint8_t* const os_all = oq_all + oq_all_sz;\n"
+        "    const int nslices = kRanks - plan.k0;\n"
+        "    if (!woa_done) {\n"
+        "      dsk::gemm_woa_fp8_pq_grouped_p(oq_all, os_all, n, off, nh, g.woa, g.soa, kOPart, kWoaK, kOGroupRows,\n"
+        "                                     plan.k0, nslices, p.oq, p.os, st);\n"
+        "    }"
+    )
+    front_ab_wo_call_old = (
+        "\n  if (plan.grouped_pq) run_wo_grouped_pq_half(0);\n"
+        "  else if (plan.legacy_wo) run_wo_half(0);\n"
+        "  else if (plan.legacy_wob3) run_wob3_half(0);\n"
+        "  run_abnd_gate(0);\n"
+        "  cs_after(p, st, 0);\n"
+        "  launch_ag(0);\n"
+        "  if (plan.grouped_pq) run_wo_grouped_pq_half(1);"
+    )
+    front_ab_wo_call_new = (
+        "\n  bool wo1_pre = false;\n"
+        "  if (plan.grouped_pq) {\n"
+        "    run_wo_grouped_pq_half(0);\n"
+        "    const int nh1 = std::max(0, std::min(Qh, n - Qh));\n"
+        "    const int nh1_4 = nh1 & ~3;\n"
+        "    if (pearl_rt && pearl_rt->infer_mine_enabled() && L < 20 && nh1_4 > 0 && pearl_wob_handles[L][plan.k0] >= 0) {\n"
+        "      const PLayer& g = p.pl[L];\n"
+        "      const uint8_t* const oq_all = reinterpret_cast<const uint8_t*>(p.o);\n"
+        "      const size_t oq_all_sz = ((size_t)kRanks * n * kQ + 255) & ~size_t(255);\n"
+        "      const uint8_t* const os_all = oq_all + oq_all_sz;\n"
+        "      const int nslices = kRanks - plan.k0;\n"
+        "      dsk::gemm_woa_fp8_pq_grouped_p(oq_all, os_all, n, Qh, nh1, g.woa, g.soa, kOPart, kWoaK, kOGroupRows,\n"
+        "                                     plan.k0, nslices, p.oq, p.os, st);\n"
+        "      const size_t oq_base1 = (size_t)plan.k0 * n + Qh;\n"
+        "      pearl_rt->prestage_infer_a_fp8(pearl_wob_handles[L][plan.k0], p.oq + oq_base1 * kOPart,\n"
+        "                                     p.os + oq_base1 * (kOPart / 32), nh1_4, st);\n"
+        "      wo1_pre = true;\n"
+        "    }\n"
+        "  }\n"
+        "  else if (plan.legacy_wo) run_wo_half(0);\n"
+        "  else if (plan.legacy_wob3) run_wob3_half(0);\n"
+        "  run_abnd_gate(0);\n"
+        "  cs_after(p, st, 0);\n"
+        "  launch_ag(0);\n"
+        "  if (plan.grouped_pq) run_wo_grouped_pq_half(1, wo1_pre);"
+    )
+    if front_ab_wo_def_old in prefill_cu_post_ab and front_ab_wo_call_old in prefill_cu_post_ab:
+        wave_c_replacements.append((front_ab_wo_def_old, front_ab_wo_def_new))
+        wave_c_replacements.append((front_ab_wo_call_old, front_ab_wo_call_new))
+
+    # prefill_paired C0 [wq_a; wkv] comm-shadow pre-stage (hides C0 nL A-prep behind C1 DMR+RS+boundary_p!)
+    paired_c0_bnd_old = (
+        "    use_half(0);\n"
+        "    if (!dsk::moe_down_p24a_dmr_paired(ch, p.moe_ws, M0, M1, 0, kExperts, Q0, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1],\n"
+        "                                       true, hq_perm0))\n"
+        "      die(\"prefill_paired: dmr(C0) declined\");\n"
+        "    boundary_p(p.n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, p.x, nL, 0, p.a_pre, p.a_post, p.a_comb);"
+    )
+    paired_c0_bnd_new = (
+        "    use_half(0);\n"
+        "    if (!dsk::moe_down_p24a_dmr_paired(ch, p.moe_ws, M0, M1, 0, kExperts, Q0, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1],\n"
+        "                                       true, hq_perm0))\n"
+        "      die(\"prefill_paired: dmr(C0) declined\");\n"
+        "    boundary_p(p.n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, p.x, nL, 0, p.a_pre, p.a_post, p.a_comb);\n"
+        "    if (pearl_rt && nL >= 0 && nL < 20 && (p.n & ~3) > 0) {\n"
+        "      const int wq_pre_h = (pearl_wq_wkv_handles[nL] >= 0) ? pearl_wq_wkv_handles[nL] : pearl_wqa_handles[nL];\n"
+        "      if (wq_pre_h >= 0) {\n"
+        "        pearl_rt->prestage_infer_a_fp8(wq_pre_h, p.yq + (size_t)p.r0 * kDim,\n"
+        "                                       p.ys + (size_t)p.r0 * (kDim / 32), p.n & ~3, st);\n"
+        "      }\n"
+        "    }"
+    )
+    if paired_c0_bnd_old in prefill_cu_post_ab:
+        wave_c_replacements.append((paired_c0_bnd_old, paired_c0_bnd_new))
+
+    patch_file(prefill_cu_path, wave_c_replacements, "PEARL_V4_WAVE_C")
+
     print("All ds41f patches applied cleanly!")
 
 

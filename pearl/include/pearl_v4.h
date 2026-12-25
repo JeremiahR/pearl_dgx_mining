@@ -1,12 +1,36 @@
 #pragma once
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace pearl {
 
 constexpr int kRank = 32;
 constexpr int kPeelCols = 2 * kRank;  // 64
+
+// Packed MXFP8 rank-64 peel layout inside existing [rows * 128B] d_a_peel / d_b_peel buffers (zero extra VRAM!):
+//   - Bytes [0, rows * 64):                      uint8_t  peel_fp8[rows][64] (E4M3: 0..31 = half 0, 32..63 = half 1)
+//   - Bytes [peel_ue_offset(rows), + rows * 2):  uint16_t peel_ue[rows]      (lo = ue8m0 half 0, hi = ue8m0 half 1)
+// Post-lottery ONLY (0 consensus / 0 Plonky2 ZK impact): halves peel DRAM/TMA traffic & 4x fewer peel TC cycles.
+__host__ __device__ inline size_t peel_ue_offset(int rows) {
+  return (((size_t)rows * 64ull) + 255ull) & ~size_t(255);
+}
+
+inline bool mxfp8_peel_env_enabled() {
+  static const bool on = []() -> bool {
+    if (const char* v = std::getenv("PEARL_MXFP8_PEEL")) {
+      return std::atoi(v) != 0;
+    }
+    return false;
+  }();
+  return on;
+}
+
+inline bool resolve_mxfp8_peel(int mode) {
+  return (mode < 0) ? mxfp8_peel_env_enabled() : (mode != 0);
+}
 constexpr int kBlockScaleGroup = 8;
 constexpr int kChunkLen128 = 128;
 constexpr int kChunkLen256 = 256;
@@ -282,7 +306,13 @@ void launch_noisy_quant(const int8_t* d_codes, const uint16_t* d_scales,
                         bool f_other_tiled_t = false,
                         float* d_splitk_partials = nullptr,
                         uint32_t* d_splitk_cnt = nullptr,
-                        const float* d_gram_g32 = nullptr);
+                        const float* d_gram_g32 = nullptr,
+                        int mxfp8_peel_mode = -1);  // -1=env(PEARL_MXFP8_PEEL), 0=BF16, 1=MXFP8
+
+// 9a. Convert an existing [rows, 64] BF16 peel buffer into packed MXFP8 peel ([rows, 64] E4M3 + [rows] uint16 ue8m0)
+//     in a destination buffer (may alias src only via out-of-place scratch; use out-of-place or in-kernel emission).
+void launch_quantize_peel_mxfp8(const __nv_bfloat16* d_peel_bf16, void* d_peel_mxfp8_out,
+                                int rows, cudaStream_t st);
 
 // 9b. Zero-materialization NoisyQuant for A-side (side == 0) directly from L2-hot row-FP8 activations!
 //     Reads d_row_fp8 (with streaming .cs evict_first hint) + d_ue8m0_row, recomputes block-16 prequant
@@ -300,7 +330,8 @@ void launch_noisy_quant_from_fp8(const uint8_t* d_row_fp8, const uint8_t* d_ue8m
                                  int rows, int k, cudaStream_t st,
                                  bool f_other_tiled_t = false,
                                  float* d_splitk_partials = nullptr,
-                                 uint32_t* d_splitk_cnt = nullptr);
+                                 uint32_t* d_splitk_cnt = nullptr,
+                                 int mxfp8_peel_mode = -1);  // -1=env(PEARL_MXFP8_PEEL), 0=BF16, 1=MXFP8
 
 // 10. High-throughput SM121 FP8 Mining GEMM (idle mode — NO peel, NO output store!).
 //     Computes A' @ B'^T with Blackwell unit-scale kind::mxf8f6f4 (2x FP8 Tensor Core rate),
@@ -350,7 +381,9 @@ void launch_infer_gemm_sm121(const uint8_t* d_a_prime, const uint8_t* d_b_prime,
                              __nv_bfloat16* d_out_1 = nullptr,
                              int split_n = 0,
                              uint32_t* d_hit_lock = nullptr,
-                             const uint32_t* d_seed_b8 = nullptr);
+                             const uint32_t* d_seed_b8 = nullptr,
+                             int mxfp8_peel_mode = -1,
+                             int ws_n256_mode = -1);  // -1=env, 0=off, 1=force on
 
 // 11b. Fused 4-output Inference SM121 FP8 NoisyGEMM (e.g. cat4 TOA wq_b 32768x1280 with split_stride=8192).
 //      Routes cols [s * split_stride, (s + 1) * split_stride) -> d_out_s [m, out_ld_per_slice] CTA-uniformly
@@ -371,7 +404,9 @@ void launch_infer_gemm_sm121_split4(const uint8_t* d_a_prime, const uint8_t* d_b
                                     cudaStream_t st,
                                     DecodeStats* d_dec_stats = nullptr,
                                     uint32_t* d_hit_lock = nullptr,
-                                    const uint32_t* d_seed_b8 = nullptr);
+                                    const uint32_t* d_seed_b8 = nullptr,
+                                    int mxfp8_peel_mode = -1,
+                                    int ws_n256_mode = -1);  // -1=env, 0=off, 1=force on
 
 // 12. Dedicated small-M (m = 4, 8, 12, 16) SM121 Decode Mining GEMM (BM=16, BN=128, BK=64, 1x4 warps).
 //     Saturates GB10 SMs & DRAM bandwidth with zero wasted M-tiles, exact 4x128 lottery, BF16 peel, CUDA-graph-safe!
