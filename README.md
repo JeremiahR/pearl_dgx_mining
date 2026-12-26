@@ -2,7 +2,7 @@
 
 **Mine Pearl at home on your 4× NVIDIA DGX Spark AI cluster — turning idle GPU hours into live `mainnet` V3 shares and fusing Blackwell `sm_121a` V4 FP8 Proof-of-Useful-Work (PoUW) directly into [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) TP=4 inference.**
 
-[![Version](https://img.shields.io/badge/Release-v0.9.2-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.9.2)
+[![Version](https://img.shields.io/badge/Release-v0.11.0-c084fc?style=flat-square)](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.11.0)
 [![Release Pages](https://img.shields.io/badge/Release%20Pages-v0.1.0%20%E2%86%92%20v0.9.2-34d399?style=flat-square)](docs/releases/README.md)
 [![Changelog](https://img.shields.io/badge/Changelog-CHANGELOG.md-38bdf8?style=flat-square)](CHANGELOG.md)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash--1214-ffd21e?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
@@ -20,32 +20,36 @@ If you already run a 4× NVIDIA DGX Spark desk cluster for local coding and chat
 
 > **Built on open community work:** [`pearl-research-labs/pearl`](https://github.com/pearl-research-labs/pearl) (`miner-optimizations` / `simplify-miner` / `zk-pow`), [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) & [`MiaAI-Lab/sparkDash`](https://github.com/MiaAI-Lab/sparkDash), and [`knapcio/ds41-fast`](https://github.com/knapcio/ds41-fast) — see full per-optimization attribution in [Acknowledgments](#acknowledgments--speedup-attribution) and [`docs/acknowledgements.json`](docs/acknowledgements.json).
 
-> **Latest Release — [`v0.9.2`](docs/releases/v0.9.2.md) (Wave A+B Zero-Materialization Prefill Prep, Bug A/B/C Fixes, Comm-Shadow Pre-Stage, Mia `v1.9.1` Rebase & Prefill-Only Default `PEARL_DECODE_MINE=0`):** Clean same-engine A/B on Mia `v1.9.1` + `ds41-fast` Tier A (100% full TF coverage verified: `92K = 345.20 TF`, `C=8 64K = 2,761.6 TF @ 48.1 TF/s`): `92K` TTFT **`+4.72%`** (`7.05 s` vs `6.73 s`, `$0.32/hr`), `92K` full turn **`+1.90%`** (`+303 ms`, `$0.34/hr`), `C=8` mixed **`+4.01%`** (`685.6 TF`), output decode **`0.00%`** (`DECODE=0`), and real 6-day DGX history (`1.53B` input @ `94.8%` cache hit / `9.52M` output) weighted overhead **`+0.32%` (`+5.4 min` across `28.2 hrs`, `$0.24/hr`, keeping `98.1%` of infer PoUW TF)**. Exclusive 4× V4 idle hits **`702.3 TFLOP/s` (`+5.9%`)**; **100% Plonky2 ZK bit-exact**. See [`docs/releases/v0.9.2.md`](docs/releases/v0.9.2.md).
+> **Latest Release — [`v0.11.0`](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.11.0) (Lossless `wo_b` `cat3_K+sum2` / `cat4_K` Fusion, Zero-Sync TMA, BLAKE3-in-Peel & `744.2 TF/s` Idle):** Cuts same-engine prefill mining overhead to **`+1.31%`** on `64K` cold prefill (`+90 ms`, `$0.80/hr`), **`+3.31%`** on `92K` frozen code TTFT (`+223 ms`, `345.2 TF`, `$0.46/hr`), **`+3.58%`** on `8× 64K` burst (`2,761.6 TF @ 49.5 TF/s`, `$0.42/hr`), **`+2.30%`** on `8×` concurrent mixed (`685.6 TF`), and **`+0.19%` total (`+3.2 min` across `28.24 hrs`, `$0.41/hr`, `98.1%` TF retained)** on real 6-day DGX traffic (`1.53B` input / `9.5M` output, `PEARL_DECODE_MINE=0`). Exclusive 4× V4 idle reaches **`744.2 TF/s`** (`+12.2%` vs `v0.9.1`). **100% Plonky2 ZK-PoW bit-exact.** Built directly on [`v0.10.0`](https://github.com/JeremiahR/pearl_dgx_mining/releases/tag/v0.10.0) (zero-sync TMA, BLAKE3-in-Peel, smart pre-stage, idle L2/NOWRITE_A) — reproduce with `python3 scripts/report_release_overhead.py --strict-tf`.
+
+> **Prior Release — [`v0.9.2`](docs/releases/v0.9.2.md) (Wave A+B Zero-Materialization Prefill Prep, Bug A/B/C Fixes, Comm-Shadow Pre-Stage, Mia `v1.9.1` Rebase & Prefill-Only Default `PEARL_DECODE_MINE=0`):** Clean same-engine A/B on Mia `v1.9.1` + `ds41-fast` Tier A (100% full TF coverage verified: `92K = 345.20 TF`, `C=8 64K = 2,761.6 TF @ 48.1 TF/s`): `92K` TTFT **`+4.72%`** (`7.05 s` vs `6.73 s`, `$0.32/hr`), `92K` full turn **`+1.90%`** (`+303 ms`, `$0.34/hr`), `C=8` mixed **`+4.01%`** (`685.6 TF`), output decode **`0.00%`** (`DECODE=0`), and real 6-day DGX history (`1.53B` input @ `94.8%` cache hit / `9.52M` output) weighted overhead **`+0.32%` (`+5.4 min` across `28.2 hrs`, `$0.24/hr`, keeping `98.1%` of infer PoUW TF)**. Exclusive 4× V4 idle hits **`702.3 TFLOP/s` (`+5.9%`)**; **100% Plonky2 ZK bit-exact**. See [`docs/releases/v0.9.2.md`](docs/releases/v0.9.2.md).
 
 > **Prior Release — [`v0.9.1`](docs/releases/v0.9.1.md) / [`v0.9.0`](docs/releases/v0.9.0.md) (`[PEARL]` `miner-optimizations` `289.59 T-MAC/s` 75W Idle + `[AI]` `ds41-fast` Tier A Synergy & `[OPS]` Cost Compare TEE + Mining Revenue):** Ports upstream `pearl-research-labs/pearl` (`origin/miner-optimizations@14db064a`, PR `#597`/`#598`), lifting 4-Spark `75 W` `mainnet` V3 idle (`PEARL_V3_WS=1`) to **`289.59 T-MAC/s` (`579.2 TOP/s`, `2.00 TOP/s/W`, `+11.6%` vs `v0.5.0`, `77.2°C`, Plonky2 ZK PASS)** and V4 idle to **`663.0 TFLOP/s` 4× E2E**. Paired with our cleanly separated 15-file **`[AI]` `knapcio/ds41-fast` (`v0.17.0`) Tier A patch** ([`patches/ds41-fast-tier-a.patch`](patches/ds41-fast-tier-a.patch), **3/3 greedy SHA-256 bit-exact parity** vs Stock Mia `v1.7` OFF), even benchmarked strictly against our **fastest non-mining codebase per workload** (`best(ds41-fast Tier A OFF, Stock Mia v1.7 OFF)`), Pearl-ON cold prefill overhead is **`-3.5% to -5.4%`** across `4K–128K` (`+0.03%` at `256K` `n=1` with `977.7 TF`), frozen **`92K` TTFT `+5.67%`** (`+432 ms`, `345.8 TF`), **`c8_prefill_64k_1 +6.20%`** (`45.35 TF/s`), earning **`$0.21–$0.38/hr` of wait**. Also upgrades `sparkDash` **Cost Compare** to default **Auto — Best TEE** attribution + live **Pearl Mining Revenue So Far** (`paid + unpaid @ 30d avg`). Full strictly-attributed tables in [`benchmarks/README.md`](benchmarks/README.md) & [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md).
 
 ---
 
-## Latest Benchmarks (`v0.9.2` Live): Actively-Mining Overhead vs. Same-Engine Best Non-Mining & Release Progression
+## Latest Benchmarks (`v0.11.0` Live): Actively-Mining Overhead vs. Same-Engine Best Non-Mining & Release Progression
 
-*Every row compares the exact same **`v0.9.2` (`Mia v1.9.1 + ds41-fast Tier A`)** binary ON vs OFF on isolated `:8899` (`--disk-gib 0 --session-gib 0`, `idle = 0%`, `reused = 0`, **100% Plonky2 ZK bit-exact**), priced at **`$1.61/PRL`** 30d avg (`$0.0819 / 1M TF`). Pure decode-only benchmarks (`0 TF`) are intentionally omitted because `PEARL_DECODE_MINE=0` (live default) skips memory-bound output decode (`0.00 ms` tax) while keeping **`98.1%`** of real-world inference PoUW FLOPs from input prefill. Reproduce anytime with `python3 scripts/report_release_overhead.py`.*
+![Pearl v0.11.0 Canonical Benchmarks on 4× DGX Spark](benchmarks/v011_benchmark_card.png)
 
-| Actively Mining Benchmark (4× DGX Spark) | Best Non-Mining (`OFF`) | **`v0.9.2` Pearl ON** | Overhead & Extra Wait | Mined (`TF`) | **Paid / Hr of Wait** |
+*Every row compares the exact same **`v0.11.0` (`Mia v1.9.1 + ds41-fast Tier A`)** binary ON vs OFF on isolated `:8899` (`--disk-gib 0 --session-gib 0`, `idle = 0%`, `reused = 0`, **100% Plonky2 ZK bit-exact**), priced at **`$1.61/PRL`** 30d avg (`$0.0819 / 1M TF`). Zero-mining (`0 TF`) decode-only rows are intentionally omitted because `PEARL_DECODE_MINE=0` (live default) skips memory-bound output decode (`0.00 ms` tax) while keeping **`98.1%`** of real-world inference PoUW FLOPs from input prefill. Reproduce anytime with `python3 scripts/report_release_overhead.py --strict-tf` (spec in [`benchmarks/DEFAULT_BENCHMARK.md`](benchmarks/DEFAULT_BENCHMARK.md)).*
+
+| Actively Mining Benchmark (4× DGX Spark) | Best Non-Mining (`v0.11.0` OFF) | **`v0.11.0` Pearl ON** | Overhead & Extra Wait | Mined (`TF`) | **Paid / Hr of Wait** |
 |---|---:|---:|---:|---:|---:|
-| **`4K` Cold Input Prefill** | `13,303 ptok/s` (`402 ms`) | **`12,109 ptok/s`** (`434 ms`) | **`+8.0%`** (`+32 ms`) | `10.9 TF` | `$0.10/hr` |
-| **`8K` Cold Input Prefill** | `13,568 ptok/s` (`698 ms`) | **`12,520 ptok/s`** (`749 ms`) | **`+7.4%`** (`+52 ms`) | `25.5 TF` | `$0.15/hr` |
-| **`16K` Cold Input Prefill** | `13,907 ptok/s` (`1.27 s`) | **`13,139 ptok/s`** (`1.34 s`) | **`+5.5%`** (`+71 ms`) | `50.9 TF` | `$0.21/hr` |
-| **`32K` Cold Input Prefill** | `14,339 ptok/s` (`2.38 s`) | **`13,791 ptok/s`** (`2.47 s`) | **`+3.9%`** (`+92 ms`) | `131.3 TF` | **`$0.42/hr`** |
-| **`64K` Cold Input Prefill** | `6.72 s` (`14,293` peak) | **`6.99 s`** (`13,726` peak) | **`+4.0%`** (`+267 ms`) | `246.8 TF` | **`$0.27/hr`** |
-| **`32K` Mixed (`C=1`, +512 out)**‡ | `8.01 s` (`3.42 s` TTFT) | **`8.18 s`** (`3.57 s` TTFT) | **`+2.1%` wall** (`+170 ms`) | `170.7 TF` | **`$0.30/hr`** |
-| **`92K` Frozen Code TTFT** | `6.73 s` (`13,773 ptok/s`) | **`7.05 s`** (`13,152 ptok/s`) | **`+4.72%`** (`+318 ms`) | **`345.2 TF`** | **`$0.32/hr`** |
-| **`92K` Full Turn (+1k out)**‡ | `15.97 s` | **`16.27 s`** | **`+1.90%`** (`+303 ms`) | **`345.2 TF`** | **`$0.34/hr`** |
-| **`8×` Concurrent Mixed (`16K+512`)**‡ | `79.33 s` (`51.6 tok/s`) | **`82.51 s`** (`49.7 tok/s`) | **`+4.01%`** (`+3.18 s`) | `685.6 TF` (`8.3 TF/s`) | `$0.06/hr` |
-| **`8×` `64K` Input Burst (`8×92K`)** | `53.89 s` (`13,767 ptok/s`) | **`57.40 s`** (`12,926 ptok/s`) | **`+6.51%`** (`+3.51 s`) | **`2,761.6 TF`** (`48.1 TF/s`) | **`$0.23/hr`** |
-| **`4×` Exclusive V4 Idle** | — | **`702.3 TF/s`** | `0 ms` (idle only) | `702.3 TF/s` | **`$0.21/hr`** gross |
-| **Real 6-Day History (`1.53B` in / `9.5M` out)**†‡ | `28.24 hrs` active (`2.2h` PF / `26.0h` out) | **`28.33 hrs`** active†‡ | **`+4.1%` PF / `+0.32%` total** (**`+5.4 min`** / 6d) | **`267,697 TF`** (`98.1%`) | **`$0.24/hr`** |
+| **`4K` Cold Input Prefill** | `12,844 ptok/s` (`412 ms`) | **`12,367 ptok/s`** (`427 ms`) | **`+3.6%`** (`+15 ms`) | `16.0 TF` | **`$0.32/hr`** |
+| **`8K` Cold Input Prefill** | `13,830 ptok/s` (`685 ms`) | **`13,526 ptok/s`** (`701 ms`) | **`+2.4%`** (`+16 ms`) | `30.6 TF` | **`$0.56/hr`** |
+| **`16K` Cold Input Prefill** | `13,988 ptok/s` (`1.26 s`) | **`13,569 ptok/s`** (`1.30 s`) | **`+3.1%`** (`+39 ms`) | `55.9 TF` | **`$0.42/hr`** |
+| **`32K` Cold Input Prefill** | `14,332 ptok/s` (`2.38 s`) | **`13,916 ptok/s`** (`2.45 s`) | **`+3.0%`** (`+71 ms`) | `127.2 TF` | **`$0.53/hr`** |
+| **`64K` Cold Input Prefill** | `9,739 ptok/s` (`6.82 s`) | **`9,614 ptok/s`** (`6.91 s`) | **`+1.3%`** (`+90 ms`) | `243.9 TF` | **`$0.80/hr`** |
+| **`32K` Mixed (`C=1`, +512 out)**‡ | `8.04 s` | **`8.09 s`** | **`+0.55%` wall** (`+0.04 s`) | `170.7 TF` (`21.1 TF/s`) | **`$1.13/hr`** |
+| **`92K` Frozen Code TTFT** | `6.74 s` | **`6.96 s`** | **`+3.31%`** (`+223 ms`) | **`345.2 TF`** | **`$0.46/hr`** |
+| **`92K` Full Turn (+1k out)**‡ | `15.67 s` | **`16.50 s`** | **`+5.30%`** (`+830 ms`) | **`345.2 TF`** | `$0.12/hr` |
+| **`8×` Concurrent Mixed (`16K+512`)**‡ | `79.82 s` | **`81.66 s`** | **`+2.30%`** (`+1.84 s`) | `685.6 TF` (`8.4 TF/s`) | `$0.11/hr` |
+| **`8×` `64K` Input Burst (`8×92K`)** | `53.84 s` | **`55.77 s`** | **`+3.58%`** (`+1.93 s`) | **`2,761.6 TF`** (`49.5 TF/s`) | **`$0.42/hr`** |
+| **`4×` Exclusive V4 Idle** | — | **`744.2 TF/s`** | `0 ms` (idle only) | `744.2 TF/s` | **`$0.22/hr`** gross |
+| **Real 6-Day History (`1.53B` in / `9.5M` out)**†‡ | `28.24 hrs` (`2.2h` PF / `26.0h` out) | **`28.30 hrs`**†‡ | **`+2.4%` PF / `+0.19%` total** (**`+3.2 min`** / 6d) | **`267,697 TF`** (`98.1%`) | **`$0.41/hr`** |
 
-### Historical Release Progression (`v0.3.4 → v0.9.2`, Each Release Strictly vs. Its Own Same-Session OFF)
+### Historical Release Progression (`v0.3.4 → v0.11.0`, Each Release Strictly vs. Its Own Same-Session OFF)
 
 | Release | 92K TTFT | 64K Prefill | C=8 64K Burst | C=8 Mixed | Output Decode | **6-Day Weighted (As Shipped)** | **6-Day Weighted (Prefill-Only)** |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -55,9 +59,11 @@ If you already run a 4× NVIDIA DGX Spark desk cluster for local coding and chat
 | **`v0.7.0`** *(cat4 + L2PF)* | `+10.17%` | `+3.45%` | `+6.63%` | `+6.64%` | `+2.36%` *(mined)* | **`+2.96%`** | **`+0.78%`** |
 | **`v0.8.0`** *(Quad BLAKE3)* | `+7.68%` | `+5.13%` | `+6.22%` | `+3.54%` | `+2.95%` *(mined)* | **`+3.31%`** | **`+0.59%`** |
 | **`v0.9.0/1`** *(Tier A)* | `+5.67%` | `+1.76%` | `+6.20%` | `+4.88%` | `+3.95%` *(mined)* | **`+4.08%`** | **`+0.44%`** |
-| **`v0.9.2`** *(Wave A+B, `DECODE=0`‡)* | **`+4.72%`** | **`+3.97%`** | **`+6.51%`** | **`+4.01%`** | *off (`0 TF`)*‡ | **`+0.33%`** (`-92%`) | **`+0.33%`** (`-25%` vs v0.9.1) |
+| **`v0.9.2`** *(Wave A+B, `DECODE=0`‡)* | `+4.72%` | `+3.97%` | `+6.51%` | `+4.01%` | *off (`0 TF`)*‡ | **`+0.33%`** | **`+0.33%`** |
+| **`v0.10.0`** *(Zero-sync TMA + B3-in-Peel)* | `+3.56%` | `+1.57%` | `+4.26%` | `+1.87%` | *off (`0 TF`)*‡ | **`+0.25%`** | **`+0.25%`** |
+| **`v0.11.0`** *(Lossless `cat3_K`/`cat4_K`)* | **`+3.31%`** | **`+1.31%`** | **`+3.58%`** | **`+2.30%`** | *off (`0 TF`)*‡ | **`+0.23%`** | **`+0.23%`** |
 
-*†Real 6-day profile ([`benchmarks/dgx_6day_traffic_profile.json`](benchmarks/dgx_6day_traffic_profile.json)): `1,529.3M` input (`94.83%` cached = `79.0M` uncached) + `9.52M` output @ `105.9 tok/s` avg. ‡`PEARL_DECODE_MINE=0`: `0 TF` and `0.00 ms` tax during output generation.*
+*†Real 6-day profile ([`benchmarks/dgx_6day_traffic_profile.json`](benchmarks/dgx_6day_traffic_profile.json), `2026-12-19..2026-12-24`): `1,529.3M` input (`94.83%` cached = `79.0M` uncached) + `9.52M` output @ `101.5 tok/s` avg (`7.8%` prefill / `92.2%` output GPU time). ‡`PEARL_DECODE_MINE=0`: `0 TF` and `0.00 ms` tax during output generation.*
 
 ---
 
